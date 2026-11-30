@@ -374,8 +374,8 @@ struct Select {
     lines: i32,
     /// Options left out (bit per option).
     mask: u32,
-    /// Default keys (set by a command not ported yet).
-    numdef: i32,
+    /// The answer the cancel button picks (an option index).
+    cancel: Option<i32>,
     alpha: i32,
     options: Option<MessageText>,
 }
@@ -1142,6 +1142,16 @@ impl MessageManager {
         self.update_choices(view);
     }
 
+    /// Have button `key` pick option `index` of the next choice.
+    pub fn set_select_key(&mut self, handle: i32, key: i32, index: i32) {
+        if key != PAD_CANCEL as i32 {
+            return log::warn!("choices by button {key} are not ported");
+        }
+        if let Some(i) = self.inst(handle) {
+            i.select.cancel = Some(index);
+        }
+    }
+
     /// The choice command: show selection `n` and wait for the player's choice. Returns the chosen option
     /// once done.
     pub fn select_command(&mut self, handle: i32, n: i32, env: &mut MessageEnv) -> Option<i32> {
@@ -1321,7 +1331,7 @@ impl MessageManager {
                     mask >>= 1;
                 }
                 i.select.select = k;
-                i.select.numdef = 0;
+                i.select.cancel = None;
                 i.stat = (i.stat & !0x10) | SELECT_CHOSEN;
                 i.select.alpha = 0x80;
                 i.select.phase = 3;
@@ -1371,6 +1381,26 @@ impl MessageManager {
             // Mouse decisions are not ported: a pad or keyboard decision is always valid.
             env.sounds.push(SE_DECIDE);
             return true;
+        }
+        let cancel = self.inst(handle).and_then(|i| Some((i.select.cancel?, i.select.mask, i.select.select)));
+        if input.cancel
+            && let Some((option, mask, select)) = cancel
+        {
+            // The option's place among the visible ones.
+            let hidden = (0..option.clamp(0, 31)).filter(|b| mask >> b & 1 != 0).count() as i32;
+            let shown = (0..32).contains(&option) && mask >> option & 1 == 0;
+            if shown {
+                let index = option - hidden;
+                env.sounds.push(SE_DECIDE);
+                if index != select {
+                    self.change_selection(env.view, select, false, western);
+                    self.change_selection(env.view, index, true, western);
+                    if let Some(i) = self.inst(handle) {
+                        i.select.select = index;
+                    }
+                }
+                return true;
+            }
         }
         false
     }

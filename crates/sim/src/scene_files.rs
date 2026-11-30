@@ -196,6 +196,27 @@ pub struct FieldFace {
     pub corners: Vec<[f32; 3]>,
 }
 
+/// The shape of an area on the ground, around its point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AreaShape {
+    /// Within this distance.
+    Ball(f32),
+    /// An upright rectangle to walk through: height and width.
+    Wall([f32; 2]),
+    /// A box: sizes along its point's axes.
+    Box([f32; 3]),
+}
+
+/// An area on the ground where something happens.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroundArea {
+    /// The number of its point.
+    pub point: usize,
+    /// The script procedure it starts.
+    pub script: Option<String>,
+    pub shape: AreaShape,
+}
+
 /// What a field's object file places.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FieldObjects {
@@ -204,15 +225,19 @@ pub struct FieldObjects {
     pub cameras: Vec<FieldCamera>,
     pub paths: Vec<FieldPath>,
     pub points: Vec<Placement>,
+    pub areas: Vec<GroundArea>,
     /// The collision objects' faces.
     pub collision: Vec<Vec<FieldFace>>,
 }
 
 const TABLE_COLLISION: u32 = 3;
 const TABLE_CAMERAS: u32 = 4;
+const TABLE_EVENTS: u32 = 6;
 const TABLE_PATHS: u32 = 9;
 const TABLE_POINTS: u32 = 10;
 const RECORD: usize = 0x24;
+/// Kinds of points: one with an area.
+const POINT_AREA: u32 = 1;
 const COLLISION_FACES: u32 = 0;
 const FACE: usize = 0x24;
 const FACE_CORNERS: usize = 0x0C;
@@ -227,6 +252,8 @@ impl FieldObjects {
         let area = u32_at(d, 0x1C)? as usize;
         let start_script = name_at(d, u32_at(d, area + 4)? as usize)?;
         let mut out = Self { start_script, ..Self::default() };
+        let mut events = Vec::new();
+        let mut areas = Vec::new();
         for t in 0..tables {
             let o = at + 12 * t;
             let (kind, count, start) =
@@ -240,12 +267,50 @@ impl FieldObjects {
                         out.cameras.push(FieldCamera { place: Self::placement(d, r)?, fovy });
                     }
                     TABLE_PATHS => out.paths.push(Self::path(d, r)?),
-                    TABLE_POINTS => out.points.push(Self::placement(d, r)?),
+                    TABLE_EVENTS => {
+                        let data = u32_at(d, r + 0x20)? as usize;
+                        events.push(name_at(d, u32_at(d, data + 4)? as usize)?);
+                    }
+                    TABLE_POINTS => {
+                        if let Some(a) = Self::area(d, r)? {
+                            areas.push((out.points.len(), a));
+                        }
+                        out.points.push(Self::placement(d, r)?);
+                    }
                     k => log::debug!("field object table {k} is not ported"),
                 }
             }
         }
+        out.areas = areas
+            .into_iter()
+            .map(|(point, (event, shape))| {
+                let script = usize::try_from(event).ok().and_then(|e| events.get(e)).cloned();
+                GroundArea { point, script, shape }
+            })
+            .collect();
         Ok(out)
+    }
+
+    /// The area of a point: its event (negative: none) and its shape.
+    fn area(d: &[u8], r: usize) -> Result<Option<(i32, AreaShape)>> {
+        let data = u32_at(d, r + 0x20)? as usize;
+        if data == 0 || u32_at(d, data)? != POINT_AREA {
+            return Ok(None);
+        }
+        let event = u32_at(d, data + 4)? as i32;
+        let o = u32_at(d, data + 12)? as usize;
+        let f = |i: usize| f32_at(d, o + 4 * i);
+        // The sizes come height first.
+        let shape = match u32_at(d, o)? & 0xFFFF {
+            0 => AreaShape::Ball(f(1)?),
+            1 => AreaShape::Wall([f(1)?, f(2)?]),
+            2 => AreaShape::Box([f(2)?, f(1)?, f(3)?]),
+            k => {
+                log::warn!("area shape {k} is not ported");
+                return Ok(None);
+            }
+        };
+        Ok(Some((event, shape)))
     }
 
     fn placement(d: &[u8], r: usize) -> Result<Placement> {

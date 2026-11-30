@@ -99,6 +99,8 @@ pub struct Walk {
     collision: Collision,
     body: Body,
     pub pos: Vec3,
+    /// Where the player was a tick before.
+    pub old: Vec3,
     shown: Vec3,
     pub heading: f32,
     heading_goal: f32,
@@ -288,6 +290,7 @@ impl Walk {
 
     /// One tick of the player under control (`free`: no scripted camera is active).
     pub fn tick_player(&mut self, input: &WalkInput, free: bool) -> MotionChange {
+        self.old = self.pos;
         if self.no_input > 0 {
             self.no_input -= 1;
         }

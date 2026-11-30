@@ -11,6 +11,13 @@ const NAME_BYTES: usize = 12;
 
 /// How a door is used: by returning from an event or battle.
 pub const DOOR_AFTER_EVENT: u8 = 8;
+/// Doors walked through, and those that are something else.
+pub const DOOR: u8 = 1;
+pub const DOOR_RUN: u8 = 2;
+pub const DOOR_FALL: u8 = 3;
+pub const DOOR_JUMP: u8 = 4;
+pub const DOOR_LADDER: u8 = 5;
+pub const DOOR_WARP: u8 = 10;
 /// What a door leads to: a field.
 pub const LEADS_TO_FIELD: u8 = 0;
 
@@ -20,8 +27,14 @@ pub struct Door {
     pub kind: u8,
     /// Event flag that must be set (0: none).
     pub flag: i16,
-    /// The event it continues from.
+    /// The area it is in and the name of its point.
+    pub from: i16,
+    pub name: String,
+    /// The event it continues from; for other doors, how their two leaves move.
     pub event: i16,
+    pub leaves: i16,
+    /// The sound of its opening.
+    pub sound: i16,
     pub leads_to: u8,
     /// Damage zone.
     pub zone: u8,
@@ -55,7 +68,11 @@ pub fn parse_doors(d: &[u8]) -> Result<Vec<Door>> {
         .map(|r| Door {
             kind: r[0],
             flag: i16_at(r, 2),
+            from: i16_at(r, 4),
+            name: name(&r[6..6 + NAME_BYTES]),
             event: i16_at(r, 18),
+            leaves: i16_at(r, 20),
+            sound: i16_at(r, 22),
             leads_to: r[48],
             zone: r[49],
             field: i16_at(r, 50),

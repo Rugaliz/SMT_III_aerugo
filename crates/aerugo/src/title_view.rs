@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use aerugo_sim::mode_select::{self, ModeSelectView};
 use aerugo_sim::title::{MENU_ITEMS, PRESS_ANIMATOR, TITLE_SPRITES, TitleView};
-use aerugo_ui::{Canvas, Color, NodeId, Sprite, UiTree, load_sprites};
+use aerugo_ui::{Canvas, Color, NodeId, Prefab, Sprite, UiTree, load_sprites};
 
 use crate::assets::Assets;
 
@@ -100,6 +100,7 @@ pub struct TitleScreens {
     pub(crate) talk: Option<crate::talk_view::TalkNodes>,
     /// The name entry screen, while it exists.
     pub(crate) names: Option<crate::name_view::NameNodes>,
+    pub(crate) prompt: Option<NodeId>,
     pub(crate) place_title: Option<crate::field_view::PlaceTitle>,
     /// Sprites of language textures already read (bundle, container path).
     switched_sprites: HashMap<(String, String), Option<Vec<Sprite>>>,
@@ -118,6 +119,7 @@ impl TitleScreens {
             modes: None,
             talk: None,
             names: None,
+            prompt: None,
             place_title: None,
         }
     }
@@ -148,30 +150,38 @@ impl TitleScreens {
     pub(crate) fn instantiate(&mut self, bundle: &str, dir: &str, name: &str) -> Option<NodeId> {
         let prefab = self.assets.borrow_mut().prefab(bundle, dir, name);
         match prefab {
-            Ok(p) => {
-                let root = self.ui.instantiate(&p, self.ui.root());
-                // Images marked for it take their language's texture as they are created.
-                let (assets, cache) = (&self.assets, &mut self.switched_sprites);
-                let mut load = |bundle: &str, path: &str| {
-                    cache
-                        .entry((bundle.to_string(), path.to_string()))
-                        .or_insert_with(|| {
-                            let mut a = assets.borrow_mut();
-                            a.bundle(bundle)
-                                .and_then(|ar| load_sprites(ar, bundle, path))
-                                .inspect_err(|e| log::error!("language texture {path}: {e:#}"))
-                                .ok()
-                        })
-                        .clone()
-                };
-                self.ui.switch_textures(root, self.language, &mut load);
-                Some(root)
-            }
+            Ok(p) => Some(self.place_prefab(&p)),
             Err(e) => {
                 log::error!("{bundle}/{dir}/{name}: {e:#}");
                 None
             }
         }
+    }
+
+    /// Put a copy of the scene's object at `path` (names from the canvas on) on the interface.
+    pub(crate) fn instantiate_scene(&mut self, path: &[&str]) -> Option<NodeId> {
+        let prefab = self.assets.borrow_mut().scene_prefab(path);
+        prefab.inspect_err(|e| log::error!("{}: {e:#}", path.join("/"))).ok().map(|p| self.place_prefab(&p))
+    }
+
+    fn place_prefab(&mut self, p: &Prefab) -> NodeId {
+        let root = self.ui.instantiate(p, self.ui.root());
+        // Images marked for it take their language's texture as they are created.
+        let (assets, cache) = (&self.assets, &mut self.switched_sprites);
+        let mut load = |bundle: &str, path: &str| {
+            cache
+                .entry((bundle.to_string(), path.to_string()))
+                .or_insert_with(|| {
+                    let mut a = assets.borrow_mut();
+                    a.bundle(bundle)
+                        .and_then(|ar| load_sprites(ar, bundle, path))
+                        .inspect_err(|e| log::error!("language texture {path}: {e:#}"))
+                        .ok()
+                })
+                .clone()
+        };
+        self.ui.switch_textures(root, self.language, &mut load);
+        root
     }
 
     fn set_shown(&mut self, node: Option<NodeId>, shown: bool) {

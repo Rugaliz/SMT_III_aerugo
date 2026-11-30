@@ -180,6 +180,8 @@ impl TextRenderer {
                         material = Some(at);
                     }
                 }
+                // A text that switches to its language's font uses that font's material.
+                None if t.change_font => {}
                 None => log::warn!("text material in file {} is not supported yet", r.file),
             }
         }

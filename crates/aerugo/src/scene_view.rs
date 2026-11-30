@@ -19,6 +19,8 @@ use anyhow::{Context, Result};
 
 use crate::assets::Assets;
 
+/// How demons' models are named.
+const DEMON: &str = "devil_";
 /// The scene camera's near and far plane.
 const NEAR: f32 = 0.16;
 const FAR: f32 = 800.0;
@@ -593,8 +595,13 @@ impl SceneView for SceneScreen {
 
     fn play_motion(&mut self, id: i32, motion: i32, blend: f32) {
         let Some(u) = self.units.get_mut(&id) else { return };
-        let name = format!("{motion:02}");
+        // Demons' states are named apart, and follow the motion parameter.
+        let demon = u.prefab.starts_with(DEMON);
+        let name = if demon { format!("b{motion:02}") } else { format!("{motion:02}") };
         for (_, a) in &mut u.instance.animators {
+            if demon {
+                a.set_motion(motion);
+            }
             if a.has_state(0, &name) {
                 a.cross_fade(0, &name, blend);
             }

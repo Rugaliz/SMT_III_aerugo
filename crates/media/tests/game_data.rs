@@ -36,7 +36,7 @@ fn every_movie_demuxes_to_its_frame_count() {
                     res["m_Size"].as_u64().unwrap(),
                 )
                 .unwrap();
-            let asf = Asf::parse(data).unwrap_or_else(|e| panic!("{name} {asset}: {e:#}"));
+            let asf = Asf::parse(&data).unwrap_or_else(|e| panic!("{name} {asset}: {e:#}"));
             let objects = asf.objects().unwrap_or_else(|e| panic!("{name} {asset}: {e:#}"));
             let video = objects.iter().filter(|o| asf.kind(o.stream) == Some(StreamKind::Video)).count();
             // The clip's frame count comes from its duration times its frame rate, so it can exceed the stored
@@ -69,7 +69,7 @@ fn print_audio_formats() {
             res["m_Size"].as_u64().unwrap(),
         )
         .unwrap();
-    let asf = Asf::parse(data).unwrap();
+    let asf = Asf::parse(&data).unwrap();
     println!("{:?}", asf.audio);
     println!("{:?} {:?}", asf.video[0].1.fourcc, asf.video[0].1.extra);
     // Every movie's video format.
@@ -92,7 +92,7 @@ fn print_audio_formats() {
                     res["m_Size"].as_u64().unwrap(),
                 )
                 .unwrap();
-            let asf = Asf::parse(data).unwrap();
+            let asf = Asf::parse(&data).unwrap();
             let f = &asf.video[0].1;
             let first: Vec<u8> = asf
                 .objects()
@@ -131,7 +131,7 @@ fn dump_movie_audio() {
             res["m_Size"].as_u64().unwrap(),
         )
         .unwrap();
-    let asf = Asf::parse(data).unwrap();
+    let asf = Asf::parse(&data).unwrap();
     let (num, fmt) = &asf.audio[0];
     let mut dec = aerugo_media::WmaDecoder::new(fmt).unwrap();
     let mut pcm = Vec::new();
@@ -189,7 +189,7 @@ fn every_movie_audio_decodes_to_its_duration() {
                     res["m_Size"].as_u64().unwrap(),
                 )
                 .unwrap();
-            let asf = Asf::parse(data).unwrap();
+            let asf = Asf::parse(&data).unwrap();
             let (num, fmt) = &asf.audio[0];
             let mut dec = aerugo_media::WmaDecoder::new(fmt).unwrap();
             let mut frames = 0;
@@ -229,7 +229,7 @@ fn dump_movie_video() {
             res["m_Size"].as_u64().unwrap(),
         )
         .unwrap();
-    let asf = Asf::parse(data).unwrap();
+    let asf = Asf::parse(&data).unwrap();
     let (num, fmt) = &asf.video[0];
     let mut dec = aerugo_media::Vc1Decoder::new(fmt).unwrap();
     let crc_only = out == "crc";
@@ -286,7 +286,7 @@ fn every_movie_starts_decoding() {
                     res["m_Size"].as_u64().unwrap(),
                 )
                 .unwrap();
-            let asf = Asf::parse(data).unwrap();
+            let asf = Asf::parse(&data).unwrap();
             let (num, fmt) = &asf.video[0];
             let mut dec =
                 aerugo_media::Vc1Decoder::new(fmt).unwrap_or_else(|e| panic!("{name} {asset}: {e:#}"));

@@ -9,6 +9,7 @@ pub mod fade;
 pub mod field;
 pub mod field_files;
 pub mod global;
+pub mod ground;
 pub mod input;
 pub mod kernel;
 pub mod message;
@@ -33,6 +34,7 @@ pub mod sound_ids;
 mod test_support;
 pub mod tick;
 pub mod title;
+pub mod unit_models;
 pub mod walk;
 pub mod word_wrap;
 

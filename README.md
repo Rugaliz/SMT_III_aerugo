@@ -46,7 +46,8 @@ back to "press start". NEW GAME leads to the difficulty select and its confirmat
 its script runs and its dialogue appears in the message window, revealed character by character and paged with
 the confirm button, with its choices and the name entry screen (western languages). It runs to its end with its
 3D scene, music, effects and voices, and leads into the field: the train announcement, the arrival at the
-station, and walking around it with the camera following. Leaving the station is not possible yet.
+station, and walking around it with the camera following. Talking to the
+staff and leaving the station work too; the overview of the town it leads to is not ported yet.
 
 Useful while developing:
 

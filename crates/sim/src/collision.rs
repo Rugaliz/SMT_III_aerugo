@@ -81,7 +81,18 @@ pub struct Face {
 }
 
 impl Face {
-    fn new(f: &FieldFace) -> Self {
+    /// The height of `p` over the face's plane.
+    pub fn height(&self, p: Vec3) -> f32 {
+        self.plane.height(p)
+    }
+
+    /// Whether `p`, seen along the face's axis, is on the face.
+    pub fn covers(&self, mut p: Vec3) -> bool {
+        p[self.axis] = 0.0;
+        self.edges.iter().all(|e| e.height(p) >= 0.0)
+    }
+
+    pub fn new(f: &FieldFace) -> Self {
         let c = &f.corners;
         let n = normal(c[0], c[1], c[2]);
         let [x, y, z] = n.map(f32::abs);

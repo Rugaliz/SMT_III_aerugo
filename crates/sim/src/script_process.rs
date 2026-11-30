@@ -30,6 +30,16 @@ mod cmd {
     pub const NEXT_FRAME: u16 = 13;
     pub const SELECT_CAMERA_ZOOMED: u16 = 25;
     pub const WALK: u16 = 23;
+    pub const SHOW_UNIT_NUMBERED: u16 = 21;
+    pub const PROMPT: u16 = 94;
+    pub const FACES_AREA: u16 = 95;
+    pub const ADD_ITEM: u16 = 112;
+    pub const SELECT_KEY: u16 = 316;
+    pub const ENTER_DOOR: u16 = 514;
+    pub const PRELOAD_DOOR: u16 = 515;
+    pub const OPEN_DOOR: u16 = 516;
+    pub const DOOR_TIME: u16 = 524;
+    pub const DOOR_CAMERA: u16 = 525;
     pub const RESET_CAMERA: u16 = 164;
     pub const WAIT_UNIT: u16 = 73;
     pub const PLAYER: u16 = 104;
@@ -236,6 +246,7 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
                 let id = self.ctx.scene().search(&name);
                 work.set_return(id);
             }
+            cmd::SELECT_CAMERA if i[0] < 0 => self.ctx.scene().select_follow_camera(),
             cmd::SELECT_CAMERA => self.ctx.scene().select_camera(i[0]),
             cmd::MOVE_CAMERA => self.ctx.scene().move_camera(i[0], i[1]),
             cmd::LOOP_PATH => self.ctx.scene().loop_path(i[0]),
@@ -464,6 +475,54 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 } else {
                     self.ctx.scene().select_camera(id);
                 }
+                true
+            }
+            cmd::SHOW_UNIT_NUMBERED => {
+                let (kind, number) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                let id = scene::add_numbered_unit(self.ctx, kind, number);
+                work.set_return(id);
+                true
+            }
+            cmd::PROMPT => {
+                let message = work.int_arg(self, 0);
+                let confirmed = field::prompt(self.ctx, self.me, message);
+                work.set_return(i32::from(confirmed));
+                true
+            }
+            cmd::FACES_AREA => {
+                let faces = field::faces_area(self.ctx, self.me);
+                work.set_return(i32::from(faces));
+                true
+            }
+            cmd::ADD_ITEM => {
+                let (id, n) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                self.ctx.global().add_item(id, n);
+                true
+            }
+            cmd::SELECT_KEY => {
+                let (key, index) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                if handle >= 0 {
+                    self.messages(|m, _| m.set_select_key(handle, key, index));
+                }
+                true
+            }
+            cmd::ENTER_DOOR => {
+                field::enter_door(self.ctx, self.s, self.me);
+                true
+            }
+            // Files are read when they are needed.
+            cmd::PRELOAD_DOOR => true,
+            cmd::OPEN_DOOR => {
+                field::open_door(self.ctx, self.me);
+                true
+            }
+            cmd::DOOR_TIME => {
+                let ticks = field::door_time(self.ctx);
+                work.set_return(ticks);
+                true
+            }
+            cmd::DOOR_CAMERA => {
+                field::door_camera(self.ctx, self.me);
                 true
             }
             cmd::RESET_CAMERA => {

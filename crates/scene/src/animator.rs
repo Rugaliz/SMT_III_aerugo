@@ -14,6 +14,39 @@ pub struct StateDef {
     pub name: u32,
     pub clip: Option<usize>,
     pub speed: f32,
+    /// Transitions by the motion parameter.
+    pub next: Vec<Transition>,
+}
+
+/// A change to another state when the controller's motion parameter has a value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transition {
+    pub to: usize,
+    pub value: i32,
+    /// Seconds.
+    pub duration: f32,
+}
+
+/// The motion parameter, and the condition that a parameter equals a value.
+const MOTION: &str = "anim";
+const EQUALS: u64 = 6;
+
+/// The transitions of a list the motion parameter causes.
+fn transitions(list: &Value) -> Vec<Transition> {
+    let one = |t: &Value| {
+        let t = &t["data"];
+        let conditions = t["m_ConditionConstantArray"].as_array()?;
+        let [c] = conditions.as_slice() else { return None };
+        let c = &c["data"];
+        let ours = c["m_EventID"].as_u64() == Some(u64::from(crc32(MOTION.as_bytes())))
+            && c["m_ConditionMode"].as_u64() == Some(EQUALS);
+        ours.then_some(Transition {
+            to: t["m_DestinationState"].as_u64()? as usize,
+            value: c["m_EventThreshold"].as_f64()? as i32,
+            duration: t["m_TransitionDuration"].as_f64()? as f32,
+        })
+    };
+    list.as_array().into_iter().flatten().filter_map(one).collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -50,6 +83,7 @@ impl Controller {
                     name: s["m_NameID"].as_u64().context("state name")? as u32,
                     clip,
                     speed: s["m_Speed"].as_f64().unwrap_or(1.0) as f32,
+                    next: transitions(&s["m_TransitionConstantArray"]),
                 });
             }
             layers.push(LayerDef {
@@ -98,6 +132,7 @@ pub trait Target {
 #[derive(Clone, Debug)]
 pub struct Animator {
     pub def: Rc<Controller>,
+    motion: Option<i32>,
     layers: Vec<LayerState>,
 }
 
@@ -112,7 +147,7 @@ impl Animator {
                 wanted: None,
             })
             .collect();
-        Self { def, layers }
+        Self { def, motion: None, layers }
     }
 
     fn state(&self, layer: usize, name: &str) -> Option<usize> {
@@ -142,6 +177,11 @@ impl Animator {
             self.layers[layer].next = Some((Playing { state, time: 0.0 }, 0.0, duration));
             self.layers[layer].wanted = None;
         }
+    }
+
+    /// Set the motion parameter: the states' transitions follow it.
+    pub fn set_motion(&mut self, motion: i32) {
+        self.motion = Some(motion);
     }
 
     /// Change to a state, fading over `duration` seconds, once no other fade is under way.
@@ -183,6 +223,11 @@ impl Animator {
                     l.current = *p;
                     l.next = None;
                 }
+            }
+            if let (None, Some(motion), Some(state)) = (&l.next, self.motion, def.states.get(l.current.state))
+                && let Some(t) = state.next.iter().find(|t| t.value == motion)
+            {
+                l.wanted = Some((t.to, t.duration));
             }
             if l.next.is_none()
                 && let Some((state, duration)) = l.wanted.take()

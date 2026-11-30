@@ -20,7 +20,17 @@ pub struct GlobalWork {
     pub floats: [f32; GLOBAL_VARIABLES],
     pub event_flags: [u32; EVENT_FLAG_WORDS],
     pub names: Names,
+    /// How many of each item the party carries.
+    pub items: [u8; ITEMS],
 }
+
+/// Number of kinds of items.
+pub const ITEMS: usize = 256;
+/// Items numbered below this are counted; the others are flags from [`ITEM_FLAGS`] on.
+const COUNTED_ITEMS: i32 = 0x70;
+const ITEM_FLAGS: i32 = 0x360;
+/// The most the party carries of an item.
+const MOST: i32 = 99;
 
 /// Access to the game's global work.
 pub trait GlobalHost {
@@ -34,6 +44,7 @@ impl Default for GlobalWork {
             floats: [0.0; GLOBAL_VARIABLES],
             event_flags: [0; EVENT_FLAG_WORDS],
             names: Names::default(),
+            items: [0; ITEMS],
         }
     }
 }
@@ -47,6 +58,14 @@ fn flag_position(n: i32) -> (i32, u32) {
 }
 
 impl GlobalWork {
+    /// Give the party `n` of item `id` (or take them, when negative).
+    pub fn add_item(&mut self, id: i32, n: i32) {
+        match usize::try_from(id).ok().and_then(|i| self.items.get_mut(i)) {
+            Some(have) if id < COUNTED_ITEMS => *have = (i32::from(*have) + n).clamp(0, MOST) as u8,
+            _ => self.set_flag(ITEM_FLAGS + id),
+        }
+    }
+
     /// Event flag `n` as stored.
     pub fn stored_flag(&self, n: i32) -> bool {
         let (word, bit) = flag_position(n);
@@ -119,5 +138,15 @@ mod tests {
         g.set_flag(0x74F);
         assert!(!g.flag(0x74F));
         assert!(g.stored_flag(0x74F));
+    }
+
+    #[test]
+    fn items_are_counted_or_flags() {
+        let mut g = GlobalWork::default();
+        g.add_item(15, 98);
+        g.add_item(15, 5);
+        assert_eq!(g.items[15], 99);
+        g.add_item(0x80, 1);
+        assert!(g.stored_flag(0x3E0));
     }
 }

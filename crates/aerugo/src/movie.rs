@@ -64,7 +64,7 @@ impl MoviePlayer {
             res["m_Offset"].as_u64().context("clip offset")?,
             res["m_Size"].as_u64().context("clip size")?,
         )?;
-        MovieStream::open(data)
+        MovieStream::open(&data)
     }
 
     /// Follow the sound clock. Call once per frame, before the game ticks.

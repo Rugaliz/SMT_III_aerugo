@@ -119,6 +119,20 @@ impl<'a> File<'a> {
         Ok(Some(AssetRef { file, path_id }))
     }
 
+    /// The file (node of `ar`) and id of the object a reference names; `None` for null.
+    fn resolve(&self, ar: &Archive, v: &Value) -> Result<Option<ObjRef>> {
+        let Some(r) = self.asset_ref(v)? else { return Ok(None) };
+        let node = if r.file == self.name {
+            Some(self.node)
+        } else {
+            ar.bundle.nodes.iter().position(|n| n.path == *r.file)
+        };
+        let (file, id) = (&r.file, r.path_id);
+        let node =
+            node.with_context(|| format!("reference to object {id} of {file} is not supported yet"))?;
+        Ok(Some(ObjRef { node, path_id: id }))
+    }
+
     /// Class name and value of a local object.
     fn read(&self, path_id: i64) -> Result<(String, Value)> {
         let o =
@@ -216,17 +230,10 @@ pub fn load_sprites(ar: &Archive, bundle: &str, asset_path: &str) -> Result<Vec<
     let want = asset_path.to_lowercase();
     let refs: Vec<_> = ar.container.iter().filter(|(p, _)| *p == want).map(|(_, r)| *r).collect();
     let first = refs.first().with_context(|| format!("{bundle}: no asset {asset_path}"))?;
-    let file = File::new(ar, first.node)?;
-    let mut loader = Loader {
-        file: &file,
-        bundle: Rc::from(bundle),
-        prefab: Prefab::default(),
-        sprites: HashMap::new(),
-        materials: HashMap::new(),
-    };
+    let mut loader = Loader::new(ar, bundle, first.node)?;
     for r in refs.iter().filter(|r| r.node == first.node) {
-        if file.read(r.path_id)?.0 == "Sprite" {
-            loader.sprite(r.path_id)?;
+        if loader.file.read(r.path_id)?.0 == "Sprite" {
+            loader.sprite(*r)?;
         }
     }
     Ok(loader.prefab.sprites)
@@ -243,28 +250,116 @@ impl Prefab {
             .find(|(p, _)| *p == want)
             .map(|(_, r)| *r)
             .with_context(|| format!("{bundle}: no asset {asset_path}"))?;
-        let file = File::new(ar, root.node)?;
-        let mut loader = Loader {
-            file: &file,
-            bundle: Rc::from(bundle),
-            prefab: Prefab::default(),
-            sprites: HashMap::new(),
-            materials: HashMap::new(),
-        };
+        let mut loader = Loader::new(ar, bundle, root.node)?;
         loader.game_object(root.path_id, None)?;
+        Ok(loader.prefab)
+    }
+
+    /// Load the object named `path` (its parents' names first, from the canvas on) of the scene file `node` of
+    /// `ar`, which was opened under the name `bundle`. Its parents below the canvas come along as plain
+    /// objects.
+    pub fn load_scene_object(ar: &Archive, bundle: &str, node: usize, path: &[&str]) -> Result<Prefab> {
+        let mut loader = Loader::new(ar, bundle, node)?;
+        let ids = loader.scene_object(path).with_context(|| format!("no object {}", path.join("/")))?;
+        let (id, parents) = ids.split_last().context("empty scene path")?;
+        let mut parent = None;
+        for (&id, name) in parents.iter().zip(path).skip(1) {
+            let transform = loader.transform(id)?;
+            let index = loader.prefab.nodes.len();
+            loader.prefab.nodes.push(PrefabNode::new(name, parent, Vec::new(), transform));
+            loader.add_child(parent, index);
+            parent = Some(index);
+        }
+        let index = loader.game_object(*id, parent)?;
+        loader.add_child(parent, index);
         Ok(loader.prefab)
     }
 }
 
-struct Loader<'f, 'a> {
-    file: &'f File<'a>,
+struct Loader<'a> {
+    ar: &'a Archive,
+    /// The file of the objects, and the others they refer to.
+    file: Rc<File<'a>>,
+    files: HashMap<usize, Rc<File<'a>>>,
     bundle: Rc<str>,
     prefab: Prefab,
-    sprites: HashMap<i64, usize>,
-    materials: HashMap<i64, ImageMaterial>,
+    sprites: HashMap<ObjRef, usize>,
+    materials: HashMap<ObjRef, ImageMaterial>,
 }
 
-impl Loader<'_, '_> {
+impl<'a> Loader<'a> {
+    fn new(ar: &'a Archive, bundle: &str, node: usize) -> Result<Self> {
+        Ok(Self {
+            ar,
+            file: Rc::new(File::new(ar, node)?),
+            files: HashMap::new(),
+            bundle: Rc::from(bundle),
+            prefab: Prefab::default(),
+            sprites: HashMap::new(),
+            materials: HashMap::new(),
+        })
+    }
+
+    /// The file an object is in.
+    fn file_of(&mut self, r: ObjRef) -> Result<Rc<File<'a>>> {
+        if r.node == self.file.node {
+            return Ok(self.file.clone());
+        }
+        if let Some(f) = self.files.get(&r.node) {
+            return Ok(f.clone());
+        }
+        let f = Rc::new(File::new(self.ar, r.node)?);
+        self.files.insert(r.node, f.clone());
+        Ok(f)
+    }
+
+    fn add_child(&mut self, parent: Option<usize>, child: usize) {
+        if let Some(p) = parent {
+            self.prefab.nodes[p].children.push(child);
+        }
+    }
+
+    /// A game object's transform.
+    fn transform(&self, go: i64) -> Result<RectTransform> {
+        let (_, v) = self.file.read(go)?;
+        for c in v["m_Component"].as_array().into_iter().flatten() {
+            let Some(id) = local_ref(&c["component"])? else { continue };
+            let (class, v) = self.file.read(id)?;
+            if class == "RectTransform" || class == "Transform" {
+                return transform(&class, &v);
+            }
+        }
+        bail!("object {go} has no transform")
+    }
+
+    /// The game objects along `path` of a scene.
+    fn scene_object(&self, path: &[&str]) -> Option<Vec<i64>> {
+        let transforms = self.file.sf.objects.iter().filter(|o| {
+            let class = self.file.sf.class_name(o);
+            class == "RectTransform" || class == "Transform"
+        });
+        let mut at: Vec<i64> = Vec::new();
+        for o in transforms {
+            let v = self.file.read(o.path_id).ok()?.1;
+            if v["m_Father"]["m_PathID"].as_i64() == Some(0) {
+                at.push(o.path_id);
+            }
+        }
+        let mut found = Vec::new();
+        for name in path {
+            let (go, children) = at.iter().find_map(|&t| {
+                let v = self.file.read(t).ok()?.1;
+                let go = local_ref(&v["m_GameObject"]).ok()??;
+                let named = self.file.read(go).ok()?.1["m_Name"].as_str() == Some(*name);
+                let children = v["m_Children"].as_array()?.iter().filter_map(|c| local_ref(c).ok()?);
+                named.then(|| (go, children.collect::<Vec<_>>()))
+            })?;
+            found.push(go);
+            at = children;
+        }
+        Some(found)
+    }
+
     fn game_object(&mut self, id: i64, parent: Option<usize>) -> Result<usize> {
         let (class, go) = self.file.read(id)?;
         if class != "GameObject" {
@@ -421,21 +516,17 @@ impl Loader<'_, '_> {
         AnimatorDef::load(v, &controller, &clips)
     }
 
-    /// Class name of a component's script, if the script is in this file.
-    fn script_name(&self, v: &Value) -> Result<Option<String>> {
-        let s = &v["m_Script"];
-        if s["m_FileID"].as_i64() != Some(0) {
-            return Ok(None);
-        }
-        let Some(id) = local_ref(s)? else { return Ok(None) };
-        let (_, sv) = self.file.read(id)?;
+    /// Class name of a component's script, if the script's file is open.
+    fn script_name(&mut self, v: &Value) -> Result<Option<String>> {
+        let Ok(Some(r)) = self.file.resolve(self.ar, &v["m_Script"]) else { return Ok(None) };
+        let (_, sv) = self.file_of(r)?.read(r.path_id)?;
         Ok(sv["m_ClassName"].as_str().map(str::to_string))
     }
 
     fn image(&mut self, v: &Value) -> Result<Image> {
         let c = &v["m_Color"];
-        let sprite = match local_ref(&v["m_Sprite"])? {
-            Some(id) => Some(self.sprite(id)?),
+        let sprite = match self.file.resolve(self.ar, &v["m_Sprite"])? {
+            Some(r) => Some(self.sprite(r)?),
             None => None,
         };
         let flag = |k: &str| v[k].as_u64().map(|x| x != 0).or_else(|| v[k].as_bool()).unwrap_or(false);
@@ -448,23 +539,25 @@ impl Loader<'_, '_> {
             use_sprite_mesh: flag("m_UseSpriteMesh"),
             fill_center: flag("m_FillCenter"),
             pixels_per_unit_multiplier: v["m_PixelsPerUnitMultiplier"].as_f64().map_or(1.0, |x| x as f32),
-            material: match local_ref(&v["m_Material"])? {
-                Some(id) => self.material(id)?,
+            material: match self.file.resolve(self.ar, &v["m_Material"])? {
+                Some(r) => self.material(r)?,
                 None => ImageMaterial::default(),
             },
         })
     }
 
     /// What an image's material changes. Materials of shaders not ported yet draw like the default one.
-    fn material(&mut self, id: i64) -> Result<ImageMaterial> {
-        if let Some(&m) = self.materials.get(&id) {
+    fn material(&mut self, r: ObjRef) -> Result<ImageMaterial> {
+        if let Some(&m) = self.materials.get(&r) {
             return Ok(m);
         }
-        let (_, v) = self.file.read(id)?;
+        let file = self.file_of(r)?;
+        let (_, v) = file.read(r.path_id)?;
         let name = v["m_Name"].as_str().unwrap_or_default();
-        let shader = match local_ref(&v["m_Shader"])? {
+        let shader = match file.resolve(self.ar, &v["m_Shader"])? {
             Some(s) => {
-                self.file.read(s)?.1["m_ParsedForm"]["m_Name"].as_str().unwrap_or_default().to_string()
+                let (_, v) = self.file_of(s)?.read(s.path_id)?;
+                v["m_ParsedForm"]["m_Name"].as_str().unwrap_or_default().to_string()
             }
             None => String::new(),
         };
@@ -485,7 +578,7 @@ impl Loader<'_, '_> {
         } else {
             log::debug!("image material {name}: shader {shader} is not drawn yet");
         }
-        self.materials.insert(id, out);
+        self.materials.insert(r, out);
         Ok(out)
     }
 
@@ -537,11 +630,12 @@ impl Loader<'_, '_> {
         })
     }
 
-    fn sprite(&mut self, id: i64) -> Result<usize> {
-        if let Some(&i) = self.sprites.get(&id) {
+    fn sprite(&mut self, r: ObjRef) -> Result<usize> {
+        if let Some(&i) = self.sprites.get(&r) {
             return Ok(i);
         }
-        let (class, s) = self.file.read(id)?;
+        let (file, id) = (self.file_of(r)?, r.path_id);
+        let (class, s) = file.read(id)?;
         if class != "Sprite" {
             bail!("object {id} is a {class}, not a Sprite");
         }
@@ -552,7 +646,7 @@ impl Loader<'_, '_> {
             bail!("sprite {id}: rotated atlas packing is not supported yet");
         }
         let tex_id = local_ref(&rd["texture"])?.with_context(|| format!("sprite {id} has no texture"))?;
-        let (tclass, t) = self.file.read(tex_id)?;
+        let (tclass, t) = file.read(tex_id)?;
         if tclass != "Texture2D" {
             bail!("sprite {id}: texture is a {tclass}");
         }
@@ -560,7 +654,7 @@ impl Loader<'_, '_> {
             name: s["m_Name"].as_str().unwrap_or("").to_string(),
             texture: TextureRef {
                 bundle: self.bundle.clone(),
-                obj: ObjRef { node: self.file.node, path_id: tex_id },
+                obj: ObjRef { node: file.node, path_id: tex_id },
             },
             texture_size: [f32_of(&t["m_Width"])?, f32_of(&t["m_Height"])?],
             rect: rect(&s["m_Rect"])?,
@@ -575,7 +669,7 @@ impl Loader<'_, '_> {
         };
         let i = self.prefab.sprites.len();
         self.prefab.sprites.push(sprite);
-        self.sprites.insert(id, i);
+        self.sprites.insert(r, i);
         Ok(i)
     }
 }

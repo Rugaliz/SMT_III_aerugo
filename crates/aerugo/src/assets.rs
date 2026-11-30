@@ -7,6 +7,10 @@ use aerugo_ui::Prefab;
 use aerugo_unity::{Archive, ReadOpts};
 use anyhow::{Context, Result, bail};
 
+/// The game's scene and the files its objects refer to.
+const SCENE: &str = "level1";
+const SCENE_FILES: [&str; 3] = [SCENE, "sharedassets1.assets", "globalgamemanagers.assets"];
+
 #[derive(Debug)]
 pub struct Assets {
     game: PathBuf,
@@ -72,6 +76,16 @@ impl Assets {
         let want = format!("assets/assetbundle/assetdata/{path}.{extension}").to_lowercase();
         let ar = self.bundle(bundle).ok()?;
         ar.container.iter().find(|(p, _)| p.to_lowercase() == want).map(|(_, r)| *r)
+    }
+
+    /// The object at `path` of the game's scene (its parents' names first, from the canvas on).
+    pub fn scene_prefab(&mut self, path: &[&str]) -> Result<Prefab> {
+        if !self.bundles.contains_key(SCENE) {
+            let dir = self.game.join("smt3hd_Data");
+            let ar = Archive::loose(&dir, &SCENE_FILES, self.bundle("common")?).context("scene")?;
+            self.bundles.insert(SCENE.to_string(), ar);
+        }
+        Prefab::load_scene_object(&self.bundles[SCENE], SCENE, 0, path)
     }
 
     /// The prefab `name` in folder `dir` of bundle `bundle`.

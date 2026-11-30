@@ -24,7 +24,29 @@ pub struct PlaceTitle {
     card: Option<NodeId>,
 }
 
+/// The prompt in the game's scene, and its text.
+const PROMPT: [&str; 3] = ["Canvas_UI", "fieldUI", "fannounce"];
+const PROMPT_TEXT: &str = "guidetext/TextTM";
+
 impl FieldView for TitleScreens {
+    fn show_prompt(&mut self, text: &str) {
+        if self.prompt.is_none() {
+            let root = self.instantiate_scene(&PROMPT);
+            self.prompt = root.and_then(|r| self.ui.child(r, PROMPT[2]));
+        }
+        let Some(p) = self.prompt else { return };
+        self.ui.set_active(p, true);
+        if let Some(t) = self.ui.find(p, PROMPT_TEXT) {
+            self.ui.set_text(t, text);
+        }
+    }
+
+    fn hide_prompt(&mut self) {
+        if let Some(p) = self.prompt {
+            self.ui.set_active(p, false);
+        }
+    }
+
     fn create_place_title(&mut self) -> bool {
         self.destroy_place_title();
         let Some(root) = self.instantiate(BUNDLE, DIR, PREFAB) else { return false };

@@ -1,12 +1,15 @@
 //! An opened asset bundle: container lookup, object values, resource streams, Texture2D.
 
-use std::path::Path;
+use std::borrow::Cow;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use crate::bundle::Bundle;
-use crate::serialized::SerializedFile;
+use crate::bundle::{Bundle, BundleNode};
+use crate::serialized::{SerializedFile, TypeTreeRegistry};
 use crate::typetree::{ReadOpts, ValueReader};
 
 /// Reference to an object inside a bundle: serialized node index + path ID.
@@ -21,7 +24,12 @@ pub struct Archive {
     pub bundle: Bundle,
     /// AssetBundle `m_Container` entries: asset path → object.
     pub container: Vec<(String, ObjRef)>,
+    /// For loose files: type trees they are saved without, and their folder.
+    loose: Option<(TypeTreeRegistry, PathBuf)>,
 }
+
+/// Node flag of serialized files.
+const SERIALIZED: u32 = 4;
 
 /// The Unity `TextureFormat` values the game uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +96,7 @@ impl Archive {
         let bundle = Bundle::parse(&raw)?;
         let mut container = Vec::new();
         for (node, n) in bundle.nodes.iter().enumerate() {
-            if n.flags & 4 == 0 {
+            if n.flags & SERIALIZED == 0 {
                 continue;
             }
             let sf = SerializedFile::parse(bundle.node_data(n))?;
@@ -108,11 +116,38 @@ impl Archive {
                 }
             }
         }
-        Ok(Self { bundle, container })
+        Ok(Self { bundle, container, loose: None })
+    }
+
+    /// Open the serialized files `names` of folder `dir` together, reading what they are saved without (type
+    /// trees) from `trees`.
+    pub fn loose(dir: &Path, names: &[&str], trees: &Archive) -> Result<Self> {
+        let mut reg = TypeTreeRegistry::new();
+        for n in trees.bundle.serialized_nodes() {
+            reg.add_file(&SerializedFile::parse(trees.bundle.node_data(n))?);
+        }
+        let (mut nodes, mut data) = (Vec::new(), Vec::new());
+        for name in names {
+            let path = dir.join(name);
+            let d = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+            nodes.push(BundleNode {
+                path: name.to_string(),
+                offset: data.len() as u64,
+                size: d.len() as u64,
+                flags: SERIALIZED,
+            });
+            data.extend_from_slice(&d);
+        }
+        let bundle = Bundle { format: 0, unity_version: String::new(), flags: 0, nodes, data };
+        Ok(Self { bundle, container: Vec::new(), loose: Some((reg, dir.to_path_buf())) })
     }
 
     pub fn serialized(&self, node: usize) -> Result<SerializedFile<'_>> {
-        SerializedFile::parse(self.bundle.node_data(&self.bundle.nodes[node]))
+        let mut sf = SerializedFile::parse(self.bundle.node_data(&self.bundle.nodes[node]))?;
+        if let Some((trees, _)) = &self.loose {
+            trees.complete(&mut sf);
+        }
+        Ok(sf)
     }
 
     /// Find container entries whose path contains `needle`.
@@ -131,13 +166,20 @@ impl Archive {
     }
 
     /// Resolve `archive:/CAB-x/CAB-x.resS`-style stream references to node bytes.
-    pub fn stream(&self, path: &str, offset: u64, size: u64) -> Result<&[u8]> {
+    pub fn stream(&self, path: &str, offset: u64, size: u64) -> Result<Cow<'_, [u8]>> {
         let file = path.rsplit('/').next().unwrap_or(path);
+        if let Some((_, dir)) = &self.loose {
+            let mut f = File::open(dir.join(file)).with_context(|| format!("open {file}"))?;
+            f.seek(SeekFrom::Start(offset))?;
+            let mut d = vec![0; size as usize];
+            f.read_exact(&mut d).with_context(|| format!("stream {file} at {offset}"))?;
+            return Ok(Cow::Owned(d));
+        }
         let n =
             self.bundle.nodes.iter().find(|n| n.path == file).with_context(|| format!("no node {file}"))?;
         let d = self.bundle.node_data(n);
         let (s, e) = (offset as usize, (offset + size) as usize);
-        d.get(s..e).with_context(|| format!("stream {file} {s}..{e} out of range"))
+        d.get(s..e).map(Cow::Borrowed).with_context(|| format!("stream {file} {s}..{e} out of range"))
     }
 
     pub fn texture2d(&self, r: ObjRef) -> Result<Texture2D> {
@@ -155,7 +197,7 @@ impl Archive {
         let stream_size = sd["size"].as_u64().unwrap_or(0);
         let data = if stream_size > 0 {
             let path = sd["path"].as_str().context("m_StreamData.path")?;
-            self.stream(path, sd["offset"].as_u64().unwrap_or(0), stream_size)?.to_vec()
+            self.stream(path, sd["offset"].as_u64().unwrap_or(0), stream_size)?.into_owned()
         } else {
             let img = &v["image data"];
             let off = img["$off"].as_u64().context("image data offset")? as usize;

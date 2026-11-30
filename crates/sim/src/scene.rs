@@ -9,6 +9,7 @@ use crate::scene_files::{
     PACK_UNIT, Placement, parse_list,
 };
 use crate::screen_effects::ScreenEffects;
+use crate::unit_models::unit_model;
 
 /// Vertical field of view before any camera sets one.
 const DEFAULT_FOVY: f32 = 0.753_982_3;
@@ -197,6 +198,17 @@ fn quat_y(angle: f32) -> [f32; 4] {
 fn facing(q: [f32; 4]) -> [f32; 3] {
     let [x, y, z, w] = q;
     [2.0 * (y * w - x * z), -2.0 * (y * z + x * w), -(1.0 - 2.0 * (x * x + y * y))]
+}
+
+/// `v` turned by the rotation `q`.
+pub fn turned(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let [x, y, z, w] = [-q[0], -q[1], -q[2], q[3]];
+    let c = |a: [f32; 3], b: [f32; 3]| {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
+    let t = c([x, y, z], v).map(|k| 2.0 * k);
+    let u = c([x, y, z], t);
+    std::array::from_fn(|i| v[i] + w * t[i] + u[i])
 }
 
 /// A direction across the ground, normalized (zero stays zero).
@@ -432,6 +444,17 @@ impl SceneState {
     pub fn select_follow_camera(&mut self) {
         self.camera = None;
         self.following = true;
+    }
+
+    /// What the field's object file places.
+    pub fn objects(&self) -> &FieldObjects {
+        &self.objects
+    }
+
+    /// Make the camera named `name` the active one.
+    pub fn select_camera_named(&mut self, name: &str) {
+        let id = self.search(name);
+        self.select_camera(id);
     }
 
     /// The collision objects' faces.
@@ -699,6 +722,11 @@ impl Unit {
         f[0].atan2(-f[2]).to_degrees()
     }
 
+    /// The way it faces, across the ground.
+    pub fn way(&self) -> [f32; 3] {
+        flat(facing(self.place.rot))
+    }
+
     /// Stand at `pos`, facing `heading` degrees.
     pub fn stand(&mut self, pos: [f32; 3], heading: f32) {
         self.place.pos = pos;
@@ -906,6 +934,18 @@ fn place_model(
     script_id
 }
 
+/// Add unit `number` of kind `kind`. Returns its script id, or -1.
+pub fn add_numbered_unit<C: SceneHost + ?Sized>(ctx: &mut C, kind: i32, number: i32) -> i32 {
+    let Some((bundle, dir, prefab)) = unit_model(kind, number) else {
+        log::warn!("unit {kind}/{number} is not ported");
+        return -1;
+    };
+    let (scene, view) = ctx.scene_view();
+    let id = place_model(scene, view, bundle, dir, prefab);
+    scene.start_motion(id, 0, 0, 0, 1);
+    id
+}
+
 /// Add the player at the point named `point`.
 pub fn add_player<C: SceneHost + ?Sized>(
     ctx: &mut C,
@@ -1016,6 +1056,15 @@ mod tests {
             prefab: String::new(),
         });
         s
+    }
+
+    #[test]
+    fn rotations_turn_as_units_face() {
+        let q = quat_mul([0.3f32.sin(), 0.0, 0.0, 0.3f32.cos()], quat_y(0.7));
+        let (a, b) = (turned(q, [0.0, 0.0, -1.0]), facing(q));
+        for i in 0..3 {
+            assert!((a[i] - b[i]).abs() < 1e-6);
+        }
     }
 
     #[test]
