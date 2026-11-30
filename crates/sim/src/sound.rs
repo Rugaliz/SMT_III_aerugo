@@ -184,13 +184,12 @@ pub struct Sounds {
     event_voices: HashMap<String, String>,
     /// Voices are on (their volume setting is not zero).
     voices_on: bool,
-    /// A voice is playing: music is lowered by this factor, when known.
+    /// A voice is playing: music is lowered.
     lowered: bool,
-    lowered_factor: f32,
 }
 
-/// The factor music is lowered by under a voice is not known yet: the music keeps its volume.
-const LOWERED_FACTOR_UNKNOWN: f32 = 1.0;
+/// Volume of music under a voice.
+const LOWERED_VOLUME: f32 = 0.4;
 
 fn idle_music() -> MusicChannel {
     MusicChannel { playing: None, clip: None, volume: 1.0, fade: Fade::None, id: 0, file: String::new() }
@@ -221,7 +220,6 @@ impl Default for Sounds {
             event_voices: HashMap::new(),
             voices_on: true,
             lowered: false,
-            lowered_factor: LOWERED_FACTOR_UNKNOWN,
         }
     }
 }
@@ -438,7 +436,7 @@ impl Sounds {
 
     /// Full volume of music, lowered under a voice.
     fn music_volume(&self) -> f32 {
-        if self.lowered { self.lowered_factor } else { 1.0 }
+        if self.lowered { LOWERED_VOLUME } else { 1.0 }
     }
 
     /// Fade out music `id` (−1: all).
@@ -703,6 +701,29 @@ mod tests {
             s.update(&mut b, false);
         }
         assert!(b.playing.is_empty());
+    }
+
+    #[test]
+    fn music_is_lowered_under_a_voice() {
+        let (mut s, mut b) = (sounds(), Backend::default());
+        s.play_music(&mut b, event_sound(601, 1).unwrap());
+        s.load_event_voices(&mut b, "e601", ["E601_L0000"].into_iter());
+        let music = |b: &Backend| volumes(b).iter().find(|(p, _)| p.contains("bgm")).unwrap().1;
+        let mut lowest = f32::MAX;
+        // Two voices of a second each, one after the other.
+        for tick in 0..50 {
+            if tick % 25 == 0 {
+                assert!(s.play_message_voice(&mut b, "E601_L0000"));
+            }
+            s.update(&mut b, true);
+            lowest = lowest.min(music(&b));
+        }
+        assert!((lowest - LOWERED_VOLUME).abs() < 0.02, "{lowest}");
+        s.stop_voices(&mut b);
+        for _ in 0..40 {
+            s.update(&mut b, false);
+        }
+        assert_eq!(music(&b), 1.0);
     }
 
     #[test]
