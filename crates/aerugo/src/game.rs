@@ -15,6 +15,7 @@ use aerugo_sim::script_process::ScriptProcessHost;
 use aerugo_sim::sequence::{self, SequenceHooks, SequenceHost};
 use aerugo_sim::sound::{SoundBackend, Sounds};
 use aerugo_sim::title::{self, Title, TitleHost, TitleView};
+use aerugo_sim::walk::WalkInput;
 use aerugo_sim::{Fade, FadeHost, Kernel, KernelHost, ProcessHost, Rng};
 
 use std::cell::RefCell;
@@ -173,6 +174,11 @@ impl Game {
         }
     }
 
+    /// The keyboard's answer for `button` in the camera's context.
+    fn key_held(&self, button: u32) -> bool {
+        self.keyboard.pad_map(&self.keys, button, 1, Check::Press).0 != 0
+    }
+
     fn pad(&self, button: u32, check: Check) -> bool {
         // The gamepad counts only for processes allowed to read the pad; the keyboard is read directly.
         let pad = self.input_enabled.then_some(&self.pad);
@@ -234,6 +240,33 @@ impl FieldHost for Game {
     }
     fn field(&mut self) -> &mut FieldState {
         &mut self.field
+    }
+    fn walk_input(&self) -> WalkInput {
+        use input::button;
+        let pad = self.input_enabled.then_some(&self.pad);
+        let check = |id, context, c| input::pad_check(pad, &self.keyboard, &self.keys, id, context, c);
+        let held = |id, context| check(id, context, Check::Press);
+        let analog = pad.map_or([[0x80; 2]; 2], |p| p.analog);
+        // The keys standing for the right stick count while it is centred.
+        let keys = |axis: usize, low, high| match analog[1][axis] {
+            0x80 if self.key_held(low) => 0,
+            0x80 if self.key_held(high) => 0xFF,
+            v => v,
+        };
+        WalkInput {
+            stick: analog[0],
+            look: analog[1],
+            look_keys: [keys(0, button::L, button::R), keys(1, button::D, button::U)],
+            up: held(button::U, 0),
+            down: held(button::D, 0),
+            right: held(button::R, 0),
+            left: held(button::L, 0),
+            careful: held(button::RD, 1) || held(button::L1, 1) && held(button::R1, 1),
+            steady: held(button::RD, 0),
+            turn: [held(button::L1, 1), held(button::R1, 1)],
+            turn_now: [check(button::L1, 1, Check::Trigger), check(button::R1, 1, Check::Trigger)],
+            shown: self.ui_shown,
+        }
     }
 }
 

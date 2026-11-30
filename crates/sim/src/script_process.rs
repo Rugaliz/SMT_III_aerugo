@@ -30,6 +30,7 @@ mod cmd {
     pub const NEXT_FRAME: u16 = 13;
     pub const SELECT_CAMERA_ZOOMED: u16 = 25;
     pub const WALK: u16 = 23;
+    pub const RESET_CAMERA: u16 = 164;
     pub const WAIT_UNIT: u16 = 73;
     pub const PLAYER: u16 = 104;
     pub const SHOW_PART: u16 = 259;
@@ -459,10 +460,14 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
             cmd::SELECT_CAMERA_ZOOMED => {
                 let id = work.int_arg(self, 0);
                 if id < 0 {
-                    log::info!("the follow camera is not ported yet");
+                    self.ctx.scene().select_follow_camera();
                 } else {
                     self.ctx.scene().select_camera(id);
                 }
+                true
+            }
+            cmd::RESET_CAMERA => {
+                field::reset_camera(self.ctx);
                 true
             }
             cmd::PLACE_TITLE => {
@@ -498,7 +503,7 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 true
             }
             cmd::PAD_OFF | cmd::PAD_ON => {
-                self.ctx.field().pad = index == cmd::PAD_ON;
+                field::script_control(self.ctx, index == cmd::PAD_ON);
                 true
             }
             cmd::ENCOUNTERS_OFF | cmd::ENCOUNTERS_ON => {

@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 
 use crate::scene_files::{
-    EventPack, FieldCamera, FieldObjects, LIST_FIELD, LIST_UNIT, ListEntry, PACK_FIELD_OBJECTS, PACK_UNIT,
-    Placement, parse_list,
+    EventPack, FieldCamera, FieldFace, FieldObjects, LIST_FIELD, LIST_UNIT, ListEntry, PACK_FIELD_OBJECTS,
+    PACK_UNIT, Placement, parse_list,
 };
 use crate::screen_effects::ScreenEffects;
 
@@ -196,7 +196,7 @@ fn quat_y(angle: f32) -> [f32; 4] {
 /// The way a unit with rotation `q` faces.
 fn facing(q: [f32; 4]) -> [f32; 3] {
     let [x, y, z, w] = q;
-    [-2.0 * (x * z + y * w), -2.0 * (y * z - x * w), -(1.0 - 2.0 * (x * x + y * y))]
+    [2.0 * (y * w - x * z), -2.0 * (y * z + x * w), -(1.0 - 2.0 * (x * x + y * y))]
 }
 
 /// A direction across the ground, normalized (zero stays zero).
@@ -229,12 +229,84 @@ pub struct Unit {
     mode: MotionMode,
     wait_motion: i32,
     doing: Doing,
+    /// A script has set its motion since the last look.
+    scripted: bool,
+    /// While the player controls it.
+    pub controlled: Option<Controlled>,
     /// Its own light, in place of the scene's.
     pub light: Option<OwnLight>,
     /// The bundle, folder and prefab of its model.
     pub bundle: String,
     pub dir: String,
     pub prefab: String,
+}
+
+/// Where something controlled each tick stands: last tick and now.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Moving<T> {
+    pub last: T,
+    pub now: T,
+    fresh: bool,
+}
+
+impl<T: Copy> Moving<T> {
+    /// Where it is put, without moving there.
+    pub fn at(v: T) -> Self {
+        Self { last: v, now: v, fresh: true }
+    }
+
+    /// Where it moves to this tick.
+    pub fn to(&mut self, v: T) {
+        *self = Self { last: self.now, now: v, fresh: true };
+    }
+
+    /// The end of a tick: what was not moved stands.
+    fn settle(&mut self) {
+        if !self.fresh {
+            self.last = self.now;
+        }
+        self.fresh = false;
+    }
+}
+
+fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+}
+
+/// The player's unit while the player controls it: where it is drawn and the way it faces (degrees).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Controlled {
+    pub pos: Moving<[f32; 3]>,
+    pub heading: Moving<f32>,
+}
+
+impl Controlled {
+    /// Position and rotation `t` of the way from the last tick to this one.
+    pub fn place(&self, t: f32) -> ([f32; 3], [f32; 4]) {
+        let d = (self.heading.now - self.heading.last).rem_euclid(360.0);
+        let d = if d > 180.0 { d - 360.0 } else { d };
+        let heading = self.heading.last + d * t;
+        (mix(self.pos.last, self.pos.now, t), quat_y(heading.to_radians()))
+    }
+}
+
+/// The camera following the player: where it is and what it looks at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FollowCamera {
+    pub eye: Moving<[f32; 3]>,
+    pub target: Moving<[f32; 3]>,
+    pub fovy: f32,
+}
+
+/// The rotation of a camera looking along `way`.
+fn looking(way: [f32; 3]) -> [f32; 4] {
+    let n = way.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if n == 0.0 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let [x, y, z] = way.map(|v| v / n);
+    let (s, c) = (y.clamp(-1.0, 1.0).asin() * 0.5).sin_cos();
+    quat_mul([s, 0.0, 0.0, c], quat_y(-x.atan2(z)))
 }
 
 /// The active camera.
@@ -266,6 +338,8 @@ pub trait SceneView {
     fn remove_unit(&mut self, id: i32);
     /// Start motion `motion` of a unit, blending over `blend` seconds.
     fn play_motion(&mut self, id: i32, motion: i32, blend: f32);
+    /// Change to motion `motion` of a unit over `blend` seconds, once a change under way is over.
+    fn change_motion(&mut self, id: i32, motion: i32, blend: f32);
     /// Whether the unit's motion has played to its end.
     fn motion_ended(&self, id: i32) -> bool;
 }
@@ -294,11 +368,14 @@ pub struct SceneState {
     /// The player's unit.
     pub player: Option<i32>,
     camera: Option<usize>,
+    /// The camera following the player, and whether it is the active one.
+    pub follow: Option<FollowCamera>,
+    pub following: bool,
     /// Cameras, as paths move them.
     cameras: Vec<FieldCamera>,
     moves: Vec<Option<PathMotion>>,
     /// The camera drawn last tick, and whether this tick's image is not drawn.
-    last_camera: Option<usize>,
+    last_camera: (Option<usize>, bool),
     pub hold: bool,
     pub light_color: Value<3>,
     pub light_dir: Value<3>,
@@ -343,9 +420,28 @@ impl SceneState {
 
     pub fn select_camera(&mut self, id: i32) {
         match self.object(id) {
-            Some(&Object::Camera(c)) => self.camera = Some(c),
+            Some(&Object::Camera(c)) => {
+                self.camera = Some(c);
+                self.following = false;
+            }
             _ => log::warn!("camera selection: {id} is not a camera"),
         }
+    }
+
+    /// Make the camera following the player the active one.
+    pub fn select_follow_camera(&mut self) {
+        self.camera = None;
+        self.following = true;
+    }
+
+    /// The collision objects' faces.
+    pub fn collision(&self) -> &[Vec<FieldFace>] {
+        &self.objects.collision
+    }
+
+    /// The player's unit.
+    pub fn player_unit(&mut self) -> Option<&mut Unit> {
+        self.player.and_then(|id| self.unit_mut(id))
     }
 
     /// Move camera `camera` along path `path`.
@@ -420,6 +516,7 @@ impl SceneState {
                 _ => MotionMode::Single,
             };
             u.start = Some(MotionStart { motion, blend: before + smooth });
+            u.scripted = true;
             u.doing = Doing::Motion(0);
         }
     }
@@ -492,6 +589,22 @@ impl SceneState {
 
     /// The active camera.
     pub fn camera(&self) -> Option<CameraView> {
+        self.camera_at(1.0)
+    }
+
+    /// The active camera, `t` of the way from the last tick to this one.
+    pub fn camera_at(&self, t: f32) -> Option<CameraView> {
+        if self.following {
+            let f = self.follow?;
+            let (eye, target) = (mix(f.eye.last, f.eye.now, t), mix(f.target.last, f.target.now, t));
+            return Some(CameraView {
+                name: String::new(),
+                pos: eye,
+                rot: looking(std::array::from_fn(|i| target[i] - eye[i])),
+                scale: [1.0; 3],
+                fovy: f.fovy,
+            });
+        }
         let i = self.camera?;
         let c = self.cameras.get(i)?;
         Some(CameraView {
@@ -550,17 +663,29 @@ impl SceneState {
         self.fog_color.step();
         self.fog.step();
         // The tick a camera takes over is not drawn, unless it stands where the last one did.
-        self.hold = self.camera.is_none();
-        if self.camera != self.last_camera {
-            let at = |c: Option<usize>| c.and_then(|c| self.objects.cameras.get(c)).map(|c| c.place.pos);
-            let close = match (at(self.last_camera), at(self.camera)) {
+        self.hold = self.camera.is_none() && !(self.following && self.follow.is_some());
+        let active = (self.camera, self.following);
+        if active != self.last_camera {
+            let at = |c: (Option<usize>, bool)| match c {
+                (_, true) => self.follow.map(|f| f.eye.now),
+                (c, _) => c.and_then(|c| self.objects.cameras.get(c)).map(|c| c.place.pos),
+            };
+            let close = match (at(self.last_camera), at(active)) {
                 (Some(a), Some(b)) => {
                     a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>().sqrt() < 0.1
                 }
                 _ => false,
             };
             self.hold |= !close;
-            self.last_camera = self.camera;
+            self.last_camera = active;
+        }
+        if let Some(f) = &mut self.follow {
+            f.eye.settle();
+            f.target.settle();
+        }
+        for c in self.units.iter_mut().filter_map(|u| u.controlled.as_mut()) {
+            c.pos.settle();
+            c.heading.settle();
         }
         let camera = self.camera_name().map(str::to_string);
         self.effects.tick(self.event, camera.as_deref());
@@ -568,6 +693,28 @@ impl SceneState {
 }
 
 impl Unit {
+    /// The way it faces (degrees).
+    pub fn heading(&self) -> f32 {
+        let f = facing(self.place.rot);
+        f[0].atan2(-f[2]).to_degrees()
+    }
+
+    /// Stand at `pos`, facing `heading` degrees.
+    pub fn stand(&mut self, pos: [f32; 3], heading: f32) {
+        self.place.pos = pos;
+        self.place.rot = quat_y(heading.to_radians());
+    }
+
+    /// Whether a script has set its motion since the last call.
+    pub fn take_scripted(&mut self) -> bool {
+        std::mem::take(&mut self.scripted)
+    }
+
+    /// Its motion is changed from outside.
+    pub fn set_motion(&mut self, motion: i32) {
+        (self.motion, self.mode, self.start) = (motion, MotionMode::Loop, None);
+    }
+
     fn tick(&mut self, view: &mut dyn SceneView) {
         if let Some(m) = &mut self.alpha_move {
             let (v, done) = m.step();
@@ -580,6 +727,9 @@ impl Unit {
                     self.transparency = None;
                 }
             }
+        }
+        if self.controlled.is_some() {
+            return;
         }
         match &mut self.doing {
             Doing::Walk { to, step, turn } => {
@@ -628,7 +778,7 @@ impl Unit {
         let dot = face[0] * to[0] + face[2] * to[2];
         if dot < FACING {
             // Around the vertical axis, towards the point.
-            let side = face[2] * to[0] - face[0] * to[2];
+            let side = face[0] * to[2] - face[2] * to[0];
             let angle = (dot.clamp(-1.0, 1.0).acos() * turn).min(MAX_TURN).copysign(side);
             self.place.rot = quat_mul(quat_y(angle), self.place.rot);
         }
@@ -703,6 +853,7 @@ pub fn clear_field<C: SceneHost + ?Sized>(ctx: &mut C) {
     view.hide_field();
     scene.field = None;
     scene.camera = None;
+    scene.following = false;
 }
 
 /// Add unit `id` of an event's pack. Returns its script id, or -1.
@@ -743,6 +894,8 @@ fn place_model(
         mode: MotionMode::Loop,
         wait_motion: 0,
         doing: Doing::Rest,
+        scripted: false,
+        controlled: None,
         light: None,
         bundle,
         dir,
@@ -808,6 +961,7 @@ mod tests {
             self.played.push((id, motion, blend));
             self.ended = false;
         }
+        fn change_motion(&mut self, _: i32, _: i32, _: f32) {}
         fn motion_ended(&self, _: i32) -> bool {
             self.ended
         }
@@ -854,12 +1008,24 @@ mod tests {
             mode: MotionMode::Loop,
             wait_motion: 0,
             doing: Doing::Rest,
+            scripted: false,
+            controlled: None,
             light: None,
             bundle: String::new(),
             dir: String::new(),
             prefab: String::new(),
         });
         s
+    }
+
+    #[test]
+    fn cameras_look_along_their_way() {
+        for v in [[0.0, 0.0, 1.0], [0.6, 0.0, -0.8], [0.48, 0.6, 0.64], [-0.48, -0.6, 0.64]] {
+            let back = facing(looking(v));
+            for i in 0..3 {
+                assert!((back[i] + v[i]).abs() < 1e-5, "{v:?} {back:?}");
+            }
+        }
     }
 
     #[test]

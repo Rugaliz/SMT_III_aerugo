@@ -3,6 +3,7 @@
 //! The logic runs at a fixed tick ([`tick::GAME_TICK_HZ`]) and is deterministic for given inputs.
 //! This crate has no graphics, audio or window dependencies.
 
+pub mod collision;
 pub mod event;
 pub mod fade;
 pub mod field;
@@ -32,6 +33,7 @@ pub mod sound_ids;
 mod test_support;
 pub mod tick;
 pub mod title;
+pub mod walk;
 pub mod word_wrap;
 
 pub use fade::{Fade, FadeHost};

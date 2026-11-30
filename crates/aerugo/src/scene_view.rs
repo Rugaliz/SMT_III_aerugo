@@ -243,7 +243,7 @@ impl SceneScreen {
             hold: true,
             ..SceneFrame::default()
         };
-        let Some(camera) = scene.camera().filter(|_| !scene.hold) else { return Some(frame) };
+        let Some(camera) = scene.camera_at(alpha).filter(|_| !scene.hold) else { return Some(frame) };
         frame.hold = false;
         if self.toon.is_none() {
             let clamp = Sampling { wrap: [1, 1], point: true };
@@ -269,8 +269,8 @@ impl SceneScreen {
         for u in &scene.units {
             let Some(mut m) = self.units.remove(&u.id) else { continue };
             if u.shown {
-                m.instance.root =
-                    Some((place(u.place.pos), quat_mul(turn(u.place.rot), quat_y(180.0)), u.place.scale));
+                let (p, r) = u.controlled.map_or((u.place.pos, u.place.rot), |c| c.place(alpha));
+                m.instance.root = Some((place(p), quat_mul(turn(r), quat_y(180.0)), u.place.scale));
                 let t = scene::unit_light(&m.prefab).unwrap_or(scene::UnitLight {
                     ramp: 0.0,
                     start: 0.0,
@@ -598,6 +598,13 @@ impl SceneView for SceneScreen {
             if a.has_state(0, &name) {
                 a.cross_fade(0, &name, blend);
             }
+        }
+    }
+
+    fn change_motion(&mut self, id: i32, motion: i32, blend: f32) {
+        let Some(u) = self.units.get_mut(&id) else { return };
+        for (_, a) in &mut u.instance.animators {
+            a.change(0, &format!("{motion:02}"), blend);
         }
     }
 

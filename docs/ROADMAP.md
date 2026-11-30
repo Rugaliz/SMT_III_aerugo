@@ -55,7 +55,8 @@
 - [x] Interface images' glow materials (additive and brightened)
 - [x] Entering the field after the opening: doors, area scripts, sky tables (lights, fog, filter), place titles, the
       train announcement and the arrival at the station
-- [ ] The field: walking, collision, the follow camera, events on the ground, other characters, panels, map
+- [x] The field: walking, collision, the follow camera
+- [ ] The field: events on the ground (doors, talking), other characters, panels, map
 - [ ] Scene: shadows, final dithering, gradual sky fades, other events' looks, anti-aliasing option
 - [ ] Variables in messages, button guides, the mouse, the other languages' name entry screens
 - [ ] Text colour tags, fallback fonts, line-breaking rules for Japanese, Chinese and Korean

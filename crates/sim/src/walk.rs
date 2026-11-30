@@ -1,0 +1,615 @@
+//! Walking around a field: the player's movement and the camera following them.
+//!
+//! Angles are degrees about the vertical axis: heading `a` faces (sin a, 0, -cos a).
+
+use crate::collision::{Body, Collision};
+use crate::scene::{Controlled, FollowCamera, Moving};
+
+type Vec3 = [f32; 3];
+
+/// A stick's centre and how far from it counts (with the configuration's default).
+const CENTRE: u8 = 0x80;
+const STICK_MARGIN: u8 = 0x40;
+/// Degrees the camera turns per tick by buttons and stick (with the configuration's default).
+const CAMERA_TURN: f32 = 4.5;
+/// Degrees the camera tilts per tick, and at most.
+const CAMERA_TILT: f32 = 4.0;
+const MAX_TILT: f32 = 60.0;
+/// Degrees per tick the camera's tilt returns by while the player walks and otherwise.
+const TILT_BACK: f32 = 4.0;
+const TILT_BACK_WAITING: f32 = 60.0 * 0.125;
+/// Running and careful speeds, units per tick.
+const SPEED: f32 = 29.0;
+const SLOW_SPEED: f32 = 20.0;
+/// Falling per tick of movement, uphill and otherwise.
+const FALL_UPHILL: f32 = 5.0;
+const FALL: f32 = 10.0;
+/// The body's height over the point the collision gives.
+const FEET: f32 = 44.0;
+/// Slowest turn per tick.
+const MIN_TURN: f32 = 2.0;
+/// Ticks of a direction before the camera turns along, and how it turns: diagonally ahead, sideways,
+/// diagonally back.
+const CAMERA_WAIT: [i32; 3] = [8, 5, 4];
+const CAMERA_SPEED: [f32; 3] = [12.0, 22.0, 3.0];
+const AUTO_STARTED: f32 = 0.01;
+/// A quarter turn to the side while walking carefully (snapped to 90 degrees).
+const SIDE_TURN: f32 = 88.0;
+/// The follow camera: distance, heights of target and camera over the player, field of view (degrees).
+const DISTANCE: f32 = 500.0;
+const TARGET_Y: f32 = -150.0;
+const CAMERA_Y: f32 = -170.0;
+const FOVY: f32 = 43.0;
+/// Distance ahead of the player a reset camera first looks at.
+const TARGET_AHEAD: f32 = 80.0;
+/// Greatest distance to what is in the way, and the part of it used.
+const VIEW_DISTANCE: f32 = 550.0;
+const VIEW_SHARE: f32 = 550.0 / 650.0;
+/// The distance's dependence on the tilt: (share of a full turn, factor, slope).
+const TILT_CURVE: [[f32; 3]; 5] =
+    [[0.0, 1.0, -2.0], [0.25, 0.5, 0.0], [0.5, 1.0, 0.0], [0.75, 0.5, 0.0], [1.0, 1.0, 2.0]];
+/// Ticks without control after control is given, and those a motion lasts after stopping.
+const NO_INPUT: i32 = 8;
+const STOP_TICKS: i32 = 2;
+
+/// The player's motions.
+mod motion {
+    pub const RUN: i32 = 1;
+    pub const RIGHT: i32 = 5;
+    pub const LEFT: i32 = 6;
+    pub const BACK: i32 = 7;
+    pub const IDLE: i32 = 8;
+    pub const HELD: i32 = 9;
+}
+
+/// Directions, clockwise from ahead.
+const AHEAD: i32 = 0;
+const BACK: i32 = 4;
+
+/// The pad, as walking reads it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WalkInput {
+    /// Left stick: x, y (up positive), centre 0x80.
+    pub stick: [u8; 2],
+    /// Right stick, alone and with the keys standing for it.
+    pub look: [u8; 2],
+    pub look_keys: [u8; 2],
+    /// Direction buttons: up, down, right, left.
+    pub up: bool,
+    pub down: bool,
+    pub right: bool,
+    pub left: bool,
+    /// Walk carefully.
+    pub careful: bool,
+    /// Steadies the camera.
+    pub steady: bool,
+    /// Camera buttons held, and just pressed.
+    pub turn: [bool; 2],
+    pub turn_now: [bool; 2],
+    /// The interface is shown.
+    pub shown: bool,
+}
+
+/// A change of the player's motion.
+pub type MotionChange = Option<(i32, f32)>;
+
+/// Walking.
+#[derive(Clone, Debug, Default)]
+pub struct Walk {
+    collision: Collision,
+    body: Body,
+    pub pos: Vec3,
+    shown: Vec3,
+    pub heading: f32,
+    heading_goal: f32,
+    /// The camera's direction around the player and its tilt.
+    camera: f32,
+    camera_goal: f32,
+    tilt: f32,
+    direction: i32,
+    direction_ticks: i32,
+    /// How far the camera turns along by itself (0..1).
+    auto_turn: f32,
+    stopping: i32,
+    /// The motion (0: a script's) and the last one walking changed to.
+    motion: i32,
+    changed: i32,
+    no_input: i32,
+    /// How much the ground rises ahead of the player and of the camera.
+    rise: f32,
+    camera_rise: f32,
+    old_camera_rise: f32,
+    eye: Vec3,
+    target: Vec3,
+    /// The next camera is not smoothed.
+    snap: bool,
+}
+
+/// The shorter way from `a` to `b` (degrees).
+fn turn_between(a: f32, b: f32) -> f32 {
+    let (a, b) = if a < 0.0 || b < 0.0 { (a + 360.0, b + 360.0) } else { (a, b) };
+    let (mut a, mut b) = ((a as i32 % 360) as f32, (b as i32 % 360) as f32);
+    if (a - b).abs() > 180.0 {
+        if b <= a {
+            b += 360.0;
+        } else {
+            a += 360.0;
+        }
+    }
+    b - a
+}
+
+/// The nearest of `n` directions (degrees).
+fn snapped(a: f32, n: i32) -> f32 {
+    let a = wrapped(a);
+    let step = 360.0 / n as f32;
+    let mut best = (0.0, f32::MAX);
+    for i in 0..n {
+        let to = step * i as f32;
+        let d = turn_between(a, to).abs();
+        if d < best.1 {
+            best = (to, d);
+        }
+    }
+    best.0
+}
+
+fn wrapped(mut a: f32) -> f32 {
+    while a >= 360.0 {
+        a -= 360.0;
+    }
+    while a < 0.0 {
+        a += 360.0;
+    }
+    a
+}
+
+/// `from` moved by `step` the way of `way`, or to `goal` when that is nearer.
+fn towards(from: f32, way: f32, step: f32, goal: f32) -> f32 {
+    if way.abs() <= step { goal } else { from + step.copysign(way) }
+}
+
+fn tilt_factor(t: f32) -> f32 {
+    let i = TILT_CURVE.partition_point(|k| k[0] <= t).clamp(1, TILT_CURVE.len() - 1);
+    let ([t0, v0, s0], [t1, v1, s1]) = (TILT_CURVE[i - 1], TILT_CURVE[i]);
+    let (d, u) = (t1 - t0, ((t - t0) / (t1 - t0)).clamp(0.0, 1.0));
+    let (u2, u3) = (u * u, u * u * u);
+    (2.0 * u3 - 3.0 * u2 + 1.0) * v0
+        + (u3 - 2.0 * u2 + u) * d * s0
+        + (3.0 * u2 - 2.0 * u3) * v1
+        + (u3 - u2) * d * s1
+}
+
+impl Walk {
+    pub fn new(collision: Collision, pos: Vec3, heading: f32) -> Self {
+        let mut w = Self {
+            collision,
+            direction: -1,
+            pos,
+            shown: pos,
+            heading,
+            motion: motion::IDLE,
+            changed: motion::IDLE,
+            ..Self::default()
+        };
+        w.reset_camera();
+        w
+    }
+
+    /// Put the player somewhere, as scripts do.
+    pub fn place(&mut self, pos: Vec3, heading: f32) {
+        (self.pos, self.shown, self.heading) = (pos, pos, heading);
+    }
+
+    /// Drop the player onto the ground.
+    pub fn stand(&mut self) {
+        let mut p = self.pos;
+        p[1] += FALL;
+        if let Some(mut to) = self.collision.check(&mut self.body, p) {
+            to[1] += FEET;
+            self.pos = to;
+        }
+        self.shown = self.pos;
+    }
+
+    /// Give the player control.
+    pub fn give_control(&mut self) {
+        self.no_input = self.no_input.max(NO_INPUT);
+        let mut p = self.pos;
+        p[1] += FALL;
+        self.collision.check(&mut self.body, p);
+    }
+
+    /// The motion the player holds when control is taken and given; `free`: no scripted camera is active.
+    pub fn held_motion(&mut self, free: bool) -> MotionChange {
+        if free { self.change_motion(motion::HELD) } else { None }
+    }
+
+    /// The player is in the held or a script's motion.
+    pub fn holds_still(&self) -> bool {
+        matches!(self.motion, 0 | motion::HELD)
+    }
+
+    /// Scripts have set another motion.
+    pub fn forget_motion(&mut self) {
+        self.motion = 0;
+    }
+
+    fn change_motion(&mut self, to: i32) -> MotionChange {
+        if self.motion == to || self.changed == to {
+            return None;
+        }
+        (self.motion, self.changed) = (to, to);
+        Some((to, if to == motion::HELD { 0.25 } else { 0.2 }))
+    }
+
+    /// Put the camera behind the player.
+    pub fn reset_camera(&mut self) {
+        self.heading_goal = self.heading;
+        self.tilt = 0.0;
+        self.camera = -self.heading;
+        self.camera_goal = -self.heading;
+        let (s, c) = self.camera.to_radians().sin_cos();
+        let [x, y, z] = self.pos;
+        self.target = [x - s * TARGET_AHEAD, y + TARGET_Y, z - c * TARGET_AHEAD];
+        let eye = [x + s * DISTANCE, y + CAMERA_Y, z + c * DISTANCE];
+        (self.camera_rise, self.old_camera_rise) = (0.0, 0.0);
+        (self.body.floor, self.body.slope) = (None, None);
+        let display = [x, y + TARGET_Y, z];
+        self.eye = self.in_front(eye, display, f32::MAX);
+        self.snap = true;
+    }
+
+    /// The camera's place in front of what stands between it and the player.
+    fn in_front(&self, eye: Vec3, display: Vec3, limit: f32) -> Vec3 {
+        let hit = self.collision.camera(eye, display, self.tilt != 0.0);
+        let way: Vec3 = std::array::from_fn(|i| display[i] - hit[i]);
+        let dist = way.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let view = (dist * VIEW_SHARE).min(limit);
+        std::array::from_fn(|i| display[i] - way[i] / dist * view)
+    }
+
+    pub fn controlled(&self) -> Controlled {
+        Controlled { pos: Moving::at(self.shown), heading: Moving::at(self.heading) }
+    }
+
+    /// Where the player is drawn.
+    pub fn shown(&self) -> Vec3 {
+        self.shown
+    }
+
+    pub fn camera_view(&self) -> FollowCamera {
+        FollowCamera { eye: Moving::at(self.eye), target: Moving::at(self.target), fovy: FOVY.to_radians() }
+    }
+
+    pub fn eye_and_target(&self) -> (Vec3, Vec3) {
+        (self.eye, self.target)
+    }
+
+    /// One tick of the player under control (`free`: no scripted camera is active).
+    pub fn tick_player(&mut self, input: &WalkInput, free: bool) -> MotionChange {
+        if self.no_input > 0 {
+            self.no_input -= 1;
+        }
+        let moves = self.no_input < 1 && input.shown;
+        let far = |v: u8| (v < CENTRE - STICK_MARGIN, v > CENTRE + STICK_MARGIN);
+        let ((left, right), (down, up)) = (far(input.stick[0]), far(input.stick[1]));
+        let keys = !(left || right || down || up);
+        let up = moves && (up || keys && input.up);
+        let down = moves && (down || keys && input.down);
+        let left = moves && (left || keys && input.left);
+        let right = moves && (right || keys && input.right);
+        let careful = moves && input.careful;
+        let any = up || down || left || right;
+        if any {
+            self.pos[1] += if self.rise > 0.0 { FALL_UPHILL } else { FALL };
+        }
+        self.camera = wrapped(self.camera);
+        self.heading = wrapped(self.heading);
+        if careful {
+            self.auto_turn = 0.0;
+            self.camera = -self.heading;
+        }
+        // Up wins over down, and left over right.
+        let direction = match (up, down, left, right) {
+            (true, _, true, _) => 7,
+            (true, _, _, true) => 1,
+            (_, true, true, _) => 5,
+            (_, true, _, true) => 3,
+            (true, ..) => AHEAD,
+            (_, true, ..) => BACK,
+            (_, _, true, _) => 6,
+            (_, _, _, true) => 2,
+            _ => -1,
+        };
+        if direction < 0 {
+            self.direction_ticks = 0;
+        } else if direction == self.direction {
+            self.direction_ticks += 1;
+        } else {
+            self.direction_ticks = 0;
+        }
+        self.direction = direction;
+        let mut goal = self.heading_goal;
+        let mut motion = motion::IDLE;
+        if direction < 0 {
+            if !careful {
+                self.auto_turn = (self.auto_turn - 0.1).clamp(0.0, 1.0);
+            }
+            if self.stopping > 0 {
+                motion = self.motion;
+                self.stopping -= 1;
+            }
+        } else {
+            let angle = match direction {
+                4 => 180.0,
+                d if d > 4 => (8 - d) as f32 * 45.0,
+                d => d as f32 * -45.0,
+            };
+            let way = -self.camera + angle;
+            let mut speed = if careful && direction != AHEAD { SLOW_SPEED } else { SPEED };
+            if self.rise > 0.0 {
+                speed += self.rise / 40.0 + 2.0;
+            }
+            motion = motion::RUN;
+            if careful {
+                motion = match direction {
+                    AHEAD => motion::RUN,
+                    6 | 7 => motion::LEFT,
+                    1 | 2 => motion::RIGHT,
+                    _ => motion::BACK,
+                };
+            } else {
+                goal = way;
+                speed = speed / 180.0 * (180.0 - turn_between(self.heading, goal).abs());
+            }
+            let (s, c) = (-way).to_radians().sin_cos();
+            self.pos[0] -= s * speed;
+            self.pos[2] -= c * speed;
+            self.stopping = STOP_TICKS;
+            if let Some(mut to) = self.collision.check(&mut self.body, self.pos) {
+                to[1] += FEET;
+                self.pos = to;
+            }
+        }
+        for (s, p) in self.shown.iter_mut().zip(self.pos) {
+            *s = if (*s - p).abs() < 1.0 { p } else { *s + (p - *s) / 3.0 };
+        }
+        self.turn(wrapped(goal), careful);
+        if careful {
+            self.camera_goal = -self.heading_goal;
+            self.camera = -self.heading_goal;
+            self.tilt = 0.0;
+        } else {
+            self.turn_camera_along(input);
+        }
+        if any && self.camera as i32 != self.camera_goal as i32 {
+            let way = turn_between(self.camera, self.camera_goal);
+            let step = if direction == AHEAD { 0.5 } else { 0.2 };
+            self.camera = towards(self.camera, way, step, self.camera_goal);
+        }
+        if input.look == [CENTRE; 2] {
+            self.turn_camera(input, careful);
+        }
+        self.camera_goal = snapped(self.camera_goal, 8);
+        if free { self.change_motion(motion) } else { None }
+    }
+
+    fn turn(&mut self, goal: f32, careful: bool) {
+        self.heading_goal = snapped(goal, 8);
+        let way = turn_between(self.heading, goal);
+        let share = match self.direction {
+            _ if careful => 0.5,
+            2 | 3 | 5 | 6 => 1.0 / 3.0,
+            1 | 7 => 1.0 / 5.0,
+            _ => 1.0 / 6.0,
+        };
+        self.heading = towards(self.heading, way, (way * share).abs().max(MIN_TURN), goal);
+    }
+
+    /// The camera turns along with a player running sideways.
+    fn turn_camera_along(&mut self, input: &WalkInput) {
+        let auto = self.auto_turn.clamp(0.0, 1.0);
+        let more = match auto {
+            a if a < 0.2 => 0.4,
+            a if a < 0.3 => 0.6,
+            a if a < 0.5 => 0.8,
+            _ => 1.0,
+        };
+        let add = |w: &mut Self, v: f32| w.auto_turn = (w.auto_turn + v).clamp(0.0, 1.0);
+        let waited = |w: &Self, i: usize| w.direction_ticks > CAMERA_WAIT[i] || w.auto_turn > AUTO_STARTED;
+        if camera_button(input.turn).is_none() && input.look[0] == CENTRE {
+            match self.direction {
+                3 | 5 if waited(self, 2) => add(self, more * 0.2),
+                1 | 7 if waited(self, 0) => add(self, more * 0.05),
+                2 | 6 if waited(self, 1) => add(self, more * 0.1),
+                BACK => add(self, -0.1),
+                AHEAD => add(self, -0.05),
+                _ => {}
+            }
+        } else {
+            add(self, -0.05);
+        }
+        let started = self.auto_turn > AUTO_STARTED;
+        let follow = |w: &Self, speed: f32| {
+            let way = turn_between(w.camera, -w.heading);
+            let step = (way / speed * auto).abs();
+            if way.abs() <= step { w.camera } else { w.camera + step.copysign(way) }
+        };
+        self.camera = match self.direction {
+            3 if self.direction_ticks >= 4 || started => self.camera + CAMERA_SPEED[2] * auto,
+            5 if self.direction_ticks >= 4 || started => self.camera - CAMERA_SPEED[2] * auto,
+            1 | 7 if self.direction_ticks >= 4 || started => follow(self, CAMERA_SPEED[0]),
+            2 | 6 if self.direction_ticks >= 3 || started => follow(self, CAMERA_SPEED[1]),
+            _ => return,
+        };
+        self.camera_goal = snapped(self.camera, 8);
+    }
+
+    /// The camera buttons.
+    fn turn_camera(&mut self, input: &WalkInput, careful: bool) {
+        if careful {
+            let now = [0, 1].map(|i| input.turn_now[i] && !input.turn[1 - i]);
+            let by = match now {
+                [true, _] => -SIDE_TURN,
+                [_, true] => SIDE_TURN,
+                _ => return,
+            };
+            self.camera_goal = snapped(self.camera_goal + by, 4);
+            self.heading_goal = -self.camera_goal;
+        } else if let Some(way) = camera_button(input.turn) {
+            self.camera += way * CAMERA_TURN;
+            self.camera_goal = snapped(self.camera, 8);
+        }
+    }
+
+    /// The rise of the ground ahead.
+    fn measure_rise(&mut self) {
+        (self.rise, self.camera_rise) = (0.0, 0.0);
+        let Some(face) = self.body.slope.or(self.body.floor) else { return };
+        let ahead = |angle: f32| {
+            let (s, c) = angle.to_radians().sin_cos();
+            let y = self.collision.height_at(face, self.pos[0] - DISTANCE * s, self.pos[2] - DISTANCE * c);
+            y.map_or(0.0, |y| self.pos[1] - y)
+        };
+        (self.camera_rise, self.rise) = (ahead(self.camera), ahead(-self.heading));
+    }
+
+    /// One tick of the camera while it is the active one; `control`: the player has control.
+    pub fn tick_camera(&mut self, input: &WalkInput, control: bool) {
+        self.measure_rise();
+        if !input.shown {
+            return;
+        }
+        let far = |v: u8| v.abs_diff(CENTRE) > STICK_MARGIN;
+        if control && input.look_keys.iter().any(|&v| far(v)) {
+            let [x, y] = input.look_keys;
+            if x < CENTRE - STICK_MARGIN {
+                self.camera -= CAMERA_TURN;
+            } else if x > CENTRE + STICK_MARGIN {
+                self.camera += CAMERA_TURN;
+            }
+            if x != CENTRE {
+                self.camera_goal = snapped(self.camera, 8);
+            }
+            if y < CENTRE - STICK_MARGIN {
+                self.tilt = (self.tilt - CAMERA_TILT).max(-MAX_TILT);
+            } else if y > CENTRE + STICK_MARGIN {
+                self.tilt = (self.tilt + CAMERA_TILT).min(MAX_TILT);
+            }
+        } else if !control {
+            self.level(TILT_BACK_WAITING);
+        }
+        if !input.turn[0] && !input.turn[1] && input.look_keys == [CENTRE; 2] {
+            self.level(TILT_BACK);
+        }
+        let [x, y, z] = self.pos;
+        let display = [x, y + TARGET_Y, z];
+        let steady = control && input.steady;
+        let smooth = |across: f32, up: f32| {
+            if self.snap {
+                return [1.0; 3];
+            }
+            let j = self.auto_turn;
+            let across = if j < 1.0 { (1.0 - j) * 3.0 + j * across } else { across };
+            [across, up, across]
+        };
+        let target = if steady { smooth(3.0, 4.0) } else { smooth(4.0, 8.0) };
+        let eye = if steady { smooth(3.0, 4.0) } else { smooth(8.0, 8.0) };
+        let (hs, hc) = self.camera.to_radians().sin_cos();
+        let tilt = (self.tilt + 360.0) % 360.0;
+        let (vs, vc) = tilt.to_radians().sin_cos();
+        let leng = DISTANCE * tilt_factor(tilt / 360.0);
+        let rise = (self.camera_rise - self.old_camera_rise) * 0.0625 + self.old_camera_rise;
+        self.old_camera_rise = self.camera_rise;
+        let to = [x + hs * vc * leng, y + vs * leng + CAMERA_Y + rise, z + hc * vc * leng];
+        let to = self.in_front(to, display, VIEW_DISTANCE);
+        for i in 0..3 {
+            self.target[i] += (display[i] - self.target[i]) / target[i];
+            self.eye[i] += (to[i] - self.eye[i]) / eye[i];
+        }
+        self.snap = false;
+    }
+
+    fn level(&mut self, by: f32) {
+        self.tilt = if self.tilt > 0.0 { (self.tilt - by).max(0.0) } else { (self.tilt + by).min(0.0) };
+    }
+}
+
+/// The way the held camera button turns, when only one is held.
+fn camera_button(held: [bool; 2]) -> Option<f32> {
+    match held {
+        [true, false] => Some(-1.0),
+        [false, true] => Some(1.0),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene_files::FieldFace;
+
+    fn floor() -> Collision {
+        let corners = vec![
+            [-9000.0, 0.0, 9000.0],
+            [-9000.0, 0.0, -9000.0],
+            [9000.0, 0.0, -9000.0],
+            [9000.0, 0.0, 9000.0],
+        ];
+        Collision::new(&[vec![FieldFace { attributes: 0, corners }]])
+    }
+
+    fn input() -> WalkInput {
+        WalkInput {
+            stick: [CENTRE; 2],
+            look: [CENTRE; 2],
+            look_keys: [CENTRE; 2],
+            shown: true,
+            ..WalkInput::default()
+        }
+    }
+
+    #[test]
+    fn turns_go_the_shorter_way() {
+        assert_eq!(turn_between(350.0, 10.0), 20.0);
+        assert_eq!(turn_between(10.0, 350.0), -20.0);
+        assert_eq!(snapped(100.0, 8), 90.0);
+        assert_eq!(snapped(-10.0, 8), 0.0);
+        assert_eq!(snapped(350.0, 4), 0.0);
+    }
+
+    #[test]
+    fn running_ahead_follows_the_camera() {
+        let mut w = Walk::new(floor(), [0.0; 3], 0.0);
+        w.give_control();
+        let ahead = WalkInput { up: true, ..input() };
+        for _ in 0..NO_INPUT - 1 {
+            w.tick_player(&ahead, true);
+        }
+        assert_eq!(w.pos, [0.0; 3]);
+        w.tick_player(&ahead, true);
+        assert_eq!(w.pos, [0.0, -2.0, -29.0]);
+        assert_eq!(w.motion, motion::RUN);
+        w.tick_player(&input(), true);
+        assert_eq!(w.motion, motion::RUN);
+    }
+
+    #[test]
+    fn the_camera_stands_behind_and_shortens() {
+        let mut w = Walk::new(floor(), [0.0; 3], 90.0);
+        for _ in 0..100 {
+            w.tick_camera(&input(), true);
+        }
+        // Heading 90 faces +x, so the camera is on the -x side.
+        assert!(w.eye[0] < -400.0 && w.eye[0] > -440.0, "{:?}", w.eye);
+        assert!((w.target[1] - TARGET_Y).abs() < 1.0);
+    }
+
+    #[test]
+    fn tilting_shortens_the_distance() {
+        assert_eq!(tilt_factor(0.0), 1.0);
+        assert_eq!(tilt_factor(0.25), 0.5);
+        assert!(tilt_factor(0.1) < 1.0);
+    }
+}

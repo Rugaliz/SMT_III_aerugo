@@ -1,7 +1,8 @@
-//! The field sequence: entering an area, running its script, and (not ported yet) walking around in it.
+//! The field sequence: entering an area, running its script, and walking around in it.
 
 use std::rc::Rc;
 
+use crate::collision::Collision;
 use crate::event::EventHost;
 use crate::field_files::{self, DOOR_AFTER_EVENT, Door, LEADS_TO_FIELD, Sky};
 use crate::process::{ProcessFn, ProcessId, Scheduler};
@@ -10,6 +11,7 @@ use crate::scene_files::FieldObjects;
 use crate::script::Script;
 use crate::script_process::{self, ScriptProcessHost};
 use crate::sequence::{self, CallData, SequenceHooks};
+use crate::walk::{MotionChange, Walk, WalkInput};
 
 /// Sequence number of the field.
 pub const SEQUENCE: i32 = 7;
@@ -86,6 +88,8 @@ pub struct FieldState {
     last_music: i32,
     /// The player may move; enemies may appear; the panels' mode.
     pub pad: bool,
+    /// Walking around, in the area entered.
+    pub walk: Walk,
     pub encounters: bool,
     pub panels: i32,
 }
@@ -108,6 +112,7 @@ impl Default for FieldState {
             music: FIRST_MUSIC,
             last_music: 0,
             pad: false,
+            walk: Walk::default(),
             encounters: false,
             panels: 0,
         }
@@ -129,6 +134,8 @@ pub trait FieldView {
 pub trait FieldHost {
     fn field_view(&mut self) -> &mut dyn FieldView;
     fn field(&mut self) -> &mut FieldState;
+    /// The pad as walking reads it.
+    fn walk_input(&self) -> WalkInput;
 }
 
 /// The number of sound `n` of field `field`.
@@ -364,17 +371,128 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
             if !train && !ctx.fade().is_fading() {
                 ctx.fade().fade_in_from_current(FADE_IN);
             }
-            let f = ctx.field();
-            (f.pad, f.encounters) = (true, true);
+            // A running script gives the player control itself.
+            if s.find_by_priority(SCRIPT_PRIORITY as i32).is_none() {
+                set_control(ctx, true);
+            }
+            ctx.field().encounters = true;
         }
         6 => {
             ctx.field().gradual_sky = true;
+            walk(ctx);
+            camera(ctx);
             return None;
         }
         _ => {}
     }
+    if matches!(phase, 2 | 5) {
+        camera(ctx);
+    }
     ctx.field().phase += 1;
     None
+}
+
+/// Give the player control of their unit, or take it.
+fn set_control<C: ScriptProcessHost>(ctx: &mut C, on: bool) {
+    place_player(ctx);
+    ctx.field().pad = on;
+    if on {
+        ctx.field().walk.give_control();
+    }
+    let control = on.then(|| ctx.field().walk.controlled());
+    if let Some(u) = ctx.scene().player_unit() {
+        u.controlled = control;
+    }
+}
+
+/// Scripts give the player control and take it.
+pub fn script_control<C: ScriptProcessHost>(ctx: &mut C, on: bool) {
+    place_player(ctx);
+    let free = ctx.scene().following;
+    let change = ctx.field().walk.held_motion(free);
+    change_motion(ctx, change);
+    set_control(ctx, on);
+}
+
+/// Without control, the player is where scripts put them.
+fn place_player<C: ScriptProcessHost>(ctx: &mut C) {
+    let control = ctx.field().pad;
+    let Some(u) = ctx.scene().player_unit() else { return };
+    let (pos, heading, scripted) = (u.place.pos, u.heading(), u.take_scripted());
+    let w = &mut ctx.field().walk;
+    if scripted {
+        w.forget_motion();
+    }
+    if !control {
+        w.place(pos, heading);
+    }
+}
+
+fn change_motion<C: ScriptProcessHost>(ctx: &mut C, change: MotionChange) {
+    let Some((motion, blend)) = change else { return };
+    let (scene, view) = ctx.scene_view();
+    if let Some(u) = scene.player_unit() {
+        u.set_motion(motion);
+        view.change_motion(u.id, motion, blend);
+    }
+}
+
+/// One tick of the player.
+fn walk<C: ScriptProcessHost>(ctx: &mut C) {
+    place_player(ctx);
+    if !ctx.field().pad {
+        return;
+    }
+    let input = ctx.walk_input();
+    let free = ctx.scene().following;
+    let w = &mut ctx.field().walk;
+    let change = w.tick_player(&input, free);
+    let (pos, shown, heading) = (w.pos, w.shown(), w.heading);
+    if let Some(u) = ctx.scene().player_unit() {
+        u.stand(pos, heading);
+        if let Some(c) = &mut u.controlled {
+            c.pos.to(shown);
+            c.heading.to(heading);
+        }
+    }
+    change_motion(ctx, change);
+}
+
+/// One tick of the camera following the player.
+fn camera<C: ScriptProcessHost>(ctx: &mut C) {
+    if !ctx.scene().following {
+        return;
+    }
+    place_player(ctx);
+    let input = ctx.walk_input();
+    let f = ctx.field();
+    let control = f.pad;
+    f.walk.tick_camera(&input, control);
+    let (eye, target) = f.walk.eye_and_target();
+    if let Some(c) = &mut ctx.scene().follow {
+        c.eye.to(eye);
+        c.target.to(target);
+    }
+}
+
+/// Put the camera that follows the player behind them.
+pub fn reset_camera<C: ScriptProcessHost>(ctx: &mut C) {
+    place_player(ctx);
+    let w = &mut ctx.field().walk;
+    if !w.holds_still() {
+        w.stand();
+    }
+    w.reset_camera();
+    let (pos, view) = (w.pos, w.camera_view());
+    let control = w.controlled();
+    let scene = ctx.scene();
+    scene.follow = Some(view);
+    if let Some(u) = scene.player_unit() {
+        u.place.pos = pos;
+        if u.controlled.is_some() {
+            u.controlled = Some(control);
+        }
+    }
 }
 
 /// Load the area and place its objects.
@@ -439,6 +557,16 @@ fn enter<C: EventHost>(ctx: &mut C) {
     let point = ctx.field().entry.point.clone();
     scene::add_player(ctx, PLAYER_BUNDLE, &format!("charactor/f/{prefab}"), prefab, &point, light);
     set_sky(ctx, sky, 0);
+    let collision = Collision::new(ctx.scene().collision());
+    log::debug!("{} collision faces", collision.face_count());
+    let scene = ctx.scene();
+    if let Some((pos, heading)) = scene.player_unit().map(|u| (u.place.pos, u.heading())) {
+        let w = Walk::new(collision, pos, heading);
+        scene.follow = Some(w.camera_view());
+        scene.select_follow_camera();
+        let f = ctx.field();
+        (f.walk, f.pad) = (w, false);
+    }
 }
 
 /// Use sky `index` of the field, changing over `ticks` (0 and 1 mean at once and the usual time).

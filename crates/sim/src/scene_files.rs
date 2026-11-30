@@ -189,6 +189,13 @@ impl FieldPath {
     }
 }
 
+/// A face of the collision: its attributes and its three or four corners.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldFace {
+    pub attributes: u32,
+    pub corners: Vec<[f32; 3]>,
+}
+
 /// What a field's object file places.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FieldObjects {
@@ -197,12 +204,18 @@ pub struct FieldObjects {
     pub cameras: Vec<FieldCamera>,
     pub paths: Vec<FieldPath>,
     pub points: Vec<Placement>,
+    /// The collision objects' faces.
+    pub collision: Vec<Vec<FieldFace>>,
 }
 
+const TABLE_COLLISION: u32 = 3;
 const TABLE_CAMERAS: u32 = 4;
 const TABLE_PATHS: u32 = 9;
 const TABLE_POINTS: u32 = 10;
 const RECORD: usize = 0x24;
+const COLLISION_FACES: u32 = 0;
+const FACE: usize = 0x24;
+const FACE_CORNERS: usize = 0x0C;
 const TRACK_POS: u32 = 0;
 const TRACK_ROT: u32 = 2;
 const TRACK_FOVY: u32 = 4;
@@ -221,6 +234,7 @@ impl FieldObjects {
             for i in 0..count {
                 let r = start + RECORD * i;
                 match kind {
+                    TABLE_COLLISION => out.collision.push(Self::faces(d, r)?),
                     TABLE_CAMERAS => {
                         let fovy = f32_at(d, u32_at(d, r + 0x20)? as usize)?;
                         out.cameras.push(FieldCamera { place: Self::placement(d, r)?, fovy });
@@ -240,6 +254,30 @@ impl FieldObjects {
         let p = u32_at(d, r + 0x10)? as usize;
         let (pos, rot, scale) = (vec4_at(d, p)?, vec4_at(d, p + 16)?, vec4_at(d, p + 32)?);
         Ok(Placement { name, pos: [pos[0], pos[1], pos[2]], rot, scale: [scale[0], scale[1], scale[2]] })
+    }
+
+    fn faces(d: &[u8], r: usize) -> Result<Vec<FieldFace>> {
+        let place = Self::placement(d, r)?;
+        let data = u32_at(d, r + 0x20)? as usize;
+        let (kind, poly) = (u32_at(d, data)?, u32_at(d, data + 8)? as usize);
+        if kind != COLLISION_FACES {
+            log::warn!("collision {}: kind {kind} is not ported", place.name);
+            return Ok(Vec::new());
+        }
+        let f = |i: usize| u32_at(d, poly + 4 * i).map(|v| v as usize);
+        let (count, triangles, points, faces) = (f(1)?, f(2)?, f(3)?, f(4)?);
+        let corners = if triangles > 0 { 3 } else { 4 };
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let o = faces + FACE * i;
+            let mut face = FieldFace { attributes: u32_at(d, o)?, corners: Vec::new() };
+            for c in 0..corners {
+                let p = vec4_at(d, points + 16 * u32_at(d, o + FACE_CORNERS + 4 * c)? as usize)?;
+                face.corners.push(std::array::from_fn(|k| place.pos[k] + p[k]));
+            }
+            out.push(face);
+        }
+        Ok(out)
     }
 
     fn path(d: &[u8], r: usize) -> Result<FieldPath> {

@@ -75,6 +75,8 @@ struct LayerState {
     current: Playing,
     /// The state being faded to, how far the fade is and how long it lasts.
     next: Option<(Playing, f32, f32)>,
+    /// The state to change to once no fade is under way, and the fade's length.
+    wanted: Option<(usize, f32)>,
 }
 
 /// What an animator poses.
@@ -104,7 +106,11 @@ impl Animator {
         let layers = def
             .layers
             .iter()
-            .map(|l| LayerState { current: Playing { state: l.default_state, time: 0.0 }, next: None })
+            .map(|l| LayerState {
+                current: Playing { state: l.default_state, time: 0.0 },
+                next: None,
+                wanted: None,
+            })
             .collect();
         Self { def, layers }
     }
@@ -122,7 +128,8 @@ impl Animator {
     /// Enter a state at its start, at once.
     pub fn play(&mut self, layer: usize, name: &str) {
         if let Some(state) = self.state(layer, name) {
-            self.layers[layer] = LayerState { current: Playing { state, time: 0.0 }, next: None };
+            self.layers[layer] =
+                LayerState { current: Playing { state, time: 0.0 }, next: None, wanted: None };
         }
     }
 
@@ -133,6 +140,14 @@ impl Animator {
         }
         if let Some(state) = self.state(layer, name) {
             self.layers[layer].next = Some((Playing { state, time: 0.0 }, 0.0, duration));
+            self.layers[layer].wanted = None;
+        }
+    }
+
+    /// Change to a state, fading over `duration` seconds, once no other fade is under way.
+    pub fn change(&mut self, layer: usize, name: &str, duration: f32) {
+        if let Some(state) = self.state(layer, name) {
+            self.layers[layer].wanted = Some((state, duration));
         }
     }
 
@@ -149,9 +164,17 @@ impl Animator {
         self.def.clips.get(self.def.layers.get(layer)?.states.get(state)?.clip?)
     }
 
+    /// The clip of a playing state and its time.
+    fn posed(&self, layer: usize, p: Playing) -> Option<(&Clip, f32)> {
+        let c = self.clip(layer, p.state)?;
+        let backwards = self.def.layers[layer].states[p.state].speed < 0.0;
+        Some((c, c.time_at(if backwards { c.length() - p.time } else { p.time })))
+    }
+
     pub fn advance(&mut self, dt: f32) {
         for (l, def) in self.layers.iter_mut().zip(&self.def.layers) {
-            let speed = |s: usize| def.states.get(s).map_or(1.0, |s| s.speed);
+            // Backwards states count up too; their clips are read from the end.
+            let speed = |s: usize| def.states.get(s).map_or(1.0, |s| s.speed.abs());
             l.current.time += dt * speed(l.current.state);
             if let Some((p, at, duration)) = &mut l.next {
                 p.time += dt * speed(p.state);
@@ -159,6 +182,17 @@ impl Animator {
                 if at >= duration {
                     l.current = *p;
                     l.next = None;
+                }
+            }
+            if l.next.is_none()
+                && let Some((state, duration)) = l.wanted.take()
+                && state != l.current.state
+            {
+                let p = Playing { state, time: 0.0 };
+                if duration > 0.0 {
+                    l.next = Some((p, 0.0, duration));
+                } else {
+                    l.current = p;
                 }
             }
         }
@@ -170,7 +204,7 @@ impl Animator {
             if self.def.layers[li].weight <= 0.0 {
                 continue;
             }
-            let from = self.clip(li, l.current.state).map(|c| (c, c.time_at(l.current.time)));
+            let from = self.posed(li, l.current);
             let Some((p, at, duration)) = l.next else {
                 if let Some((c, t)) = from {
                     apply_clip(target, c, t, 1.0);
@@ -181,7 +215,7 @@ impl Animator {
                 apply_clip(target, c, t, 1.0);
             }
             let k = (at / duration).clamp(0.0, 1.0);
-            let to = self.clip(li, p.state).map(|c| (c, c.time_at(p.time)));
+            let to = self.posed(li, p);
             // What the new clip does not drive fades back to its own transform.
             if let (Some((old, _)), Some((new, _))) = (from, to) {
                 fade_missing(target, old, new, k);

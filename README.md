@@ -45,8 +45,8 @@ the entries and their help text in the game's own fonts and distance-field shade
 back to "press start". NEW GAME leads to the difficulty select and its confirmation, then into the opening event:
 its script runs and its dialogue appears in the message window, revealed character by character and paged with
 the confirm button, with its choices and the name entry screen (western languages). It runs to its end with its
-3D scene, music, effects and voices, and leads into the field: the train announcement and the arrival at the
-station. The game stops there for now, where the player would start to walk.
+3D scene, music, effects and voices, and leads into the field: the train announcement, the arrival at the
+station, and walking around it with the camera following. Leaving the station is not possible yet.
 
 Useful while developing:
 
