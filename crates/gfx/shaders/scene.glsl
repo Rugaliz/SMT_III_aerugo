@@ -19,4 +19,7 @@ layout(set = 0, binding = 0, std140) uniform Surface {
     vec4 emission;      // power, back brightness, uses plain vertex colors, contrast
     vec4 toon;          // ramp, start, division, rim ramp
     vec4 all;           // final rgb
+    vec4 ramp_color;    // w: layer on
+    vec4 ramp_st;
+    vec4 ramp;          // rotation in degrees, uv set, blend mode, power
 } s;

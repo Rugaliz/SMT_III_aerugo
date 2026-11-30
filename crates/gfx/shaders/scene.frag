@@ -3,11 +3,13 @@
 #include "scene.glsl"
 layout(set = 1, binding = 0) uniform sampler2D t_main;
 layout(set = 1, binding = 1) uniform sampler2D t_toon;
+layout(set = 1, binding = 2) uniform sampler2D t_ramp;
 layout(location = 0) in vec3 v_pos;
 layout(location = 1) in vec3 v_normal;
 layout(location = 2) in vec2 v_uv;
 layout(location = 3) in vec4 v_color;
 layout(location = 4) in float v_fog;
+layout(location = 5) in vec2 v_ramp_uv;
 layout(location = 0) out vec4 o_color;
 
 vec3 contrast(vec3 c, float k) {
@@ -27,6 +29,16 @@ vec4 field() {
     c.rgb *= s.main_color.w == 0.0 ? s.main_color.rgb + 0.5 : s.main_color.rgb;
     c.rgb *= s.adjust.yzw;
     c.rgb *= s.adjust.x;
+    if (s.ramp_color.w != 0.0) {
+        // A second texture, blended over the first: 1 brightens, 2 adds, 3 subtracts its inverse.
+        vec4 l = texture(t_ramp, v_ramp_uv);
+        if (all(notEqual(s.ramp_color.rgb, vec3(0.5)))) l.rgb *= s.ramp_color.rgb;
+        l.rgb *= s.adjust.yzw * s.adjust.x;
+        float k = s.ramp.w * 0.01;
+        if (s.ramp.z == 1.0) c.rgb *= 1.0 + l.rgb * k;
+        else if (s.ramp.z == 2.0) c.rgb += l.rgb * l.a * k;
+        else if (s.ramp.z == 3.0) c.rgb -= 1.0 - l.rgb * l.a * k;
+    }
     if (s.uv.w != 0.0) {
         if (s.mode.y != 0.0) {
             // Lights off: the scene light still tints the baked colors.

@@ -1,6 +1,7 @@
 //! The UI object tree: what exists, what is shown, and where.
 
 use crate::anim::{AnimatorState, ColorChannel, Property, crc32};
+use crate::clip_player::ClipPlayer;
 use crate::color::Color;
 use crate::draw::Canvas;
 use crate::layout::{CanvasGroup, LayoutElement, LayoutGroup, SizeFitter};
@@ -164,6 +165,7 @@ pub struct Node {
     pub image: Option<Image>,
     pub text: Option<Text>,
     pub animator: Option<AnimatorState>,
+    pub clips: Option<ClipPlayer>,
     pub canvas_group: Option<CanvasGroup>,
     pub layout_group: Option<LayoutGroup>,
     pub layout_element: Option<LayoutElement>,
@@ -219,6 +221,7 @@ impl UiTree {
             image: None,
             text: None,
             animator: None,
+            clips: None,
             canvas_group: None,
             layout_group: None,
             layout_element: None,
@@ -265,6 +268,7 @@ impl UiTree {
                 text: n.text.clone(),
                 tex_switch: n.tex_switch.clone(),
                 animator: n.animator.clone().map(AnimatorState::new),
+                clips: n.clips.clone(),
                 canvas_group: n.canvas_group,
                 layout_group: n.layout_group.clone(),
                 layout_element: n.layout_element.clone(),
@@ -424,7 +428,33 @@ impl UiTree {
         })
     }
 
-    fn set_property(&mut self, id: NodeId, p: Property, v: f32) {
+    pub(crate) fn nodes_with_clips(&self) -> Vec<NodeId> {
+        let ids = 0..self.nodes.len() as u32;
+        ids.map(NodeId).filter(|id| self.node(*id).alive && self.node(*id).clips.is_some()).collect()
+    }
+
+    /// Give an image another sprite.
+    pub fn set_sprite(&mut self, id: NodeId, sprite: Sprite) {
+        let i = self.sprites.len();
+        if let Some(img) = &mut self.node_mut(id).image {
+            img.sprite = Some(i);
+            self.sprites.push(sprite);
+        }
+    }
+
+    /// Size an image's node as its sprite.
+    pub fn set_native_size(&mut self, id: NodeId) {
+        let Some(s) = self.node(id).image.as_ref().and_then(|i| i.sprite).map(|i| &self.sprites[i]) else {
+            return;
+        };
+        let ppu = s.pixels_per_unit / crate::draw::REFERENCE_PIXELS_PER_UNIT;
+        let size = [s.rect[2] / ppu, s.rect[3] / ppu];
+        let t = &mut self.node_mut(id).transform;
+        t.anchor_max = t.anchor_min;
+        t.size_delta = size;
+    }
+
+    pub(crate) fn set_property(&mut self, id: NodeId, p: Property, v: f32) {
         let node = self.node_mut(id);
         match p {
             Property::ImageColor(channel) => {

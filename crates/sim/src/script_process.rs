@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::fade::FadeHost;
+use crate::field::{self, FieldHost};
 use crate::global::GlobalHost;
 use crate::message::{MessageEnv, MessageHost, MessageManager};
 use crate::name_entry::{self, NameEntryHost};
@@ -27,6 +28,23 @@ mod cmd {
     pub const FLAG_CHECK: u16 = 7;
     pub const FLAG_SET: u16 = 8;
     pub const NEXT_FRAME: u16 = 13;
+    pub const SELECT_CAMERA_ZOOMED: u16 = 25;
+    pub const WALK: u16 = 23;
+    pub const WAIT_UNIT: u16 = 73;
+    pub const PLAYER: u16 = 104;
+    pub const SHOW_PART: u16 = 259;
+    pub const HIDE_PART: u16 = 260;
+    pub const PAD_OFF: u16 = 96;
+    pub const PAD_ON: u16 = 97;
+    pub const ENCOUNTERS_ON: u16 = 110;
+    pub const ENCOUNTERS_OFF: u16 = 111;
+    pub const CALL_AREA: u16 = 152;
+    pub const PANELS: u16 = 195;
+    pub const FIELD_SKY: u16 = 257;
+    pub const PLACE_TITLE: u16 = 496;
+    pub const PLACE_TITLE_NOW: u16 = 538;
+    pub const FIELD_SOUND: u16 = 532;
+    pub const FIELD_SOUND_STOP: u16 = 533;
     pub const WAIT: u16 = 14;
     pub const FADE_IN: u16 = 15;
     pub const FADE_OUT: u16 = 16;
@@ -86,7 +104,9 @@ const CONFIG_FLAG: i32 = 0xAF2;
 const CONFIG_FLAG_BIT: u32 = 9;
 
 /// What script processes need from the game.
-pub trait ScriptProcessHost: MessageHost + FadeHost + GlobalHost + NameEntryHost + SceneHost {
+pub trait ScriptProcessHost:
+    MessageHost + FadeHost + GlobalHost + NameEntryHost + SceneHost + FieldHost
+{
     /// The sound system and what plays its clips.
     fn sounds(&mut self) -> (&mut Sounds, &mut dyn SoundBackend);
     /// A game configuration bit.
@@ -435,6 +455,77 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
             cmd::WAIT_PROCESS => {
                 let unique = work.int_arg(self, 0);
                 !self.s.find_by_unique_id(unique).is_some_and(|p| self.s.exists(p))
+            }
+            cmd::SELECT_CAMERA_ZOOMED => {
+                let id = work.int_arg(self, 0);
+                if id < 0 {
+                    log::info!("the follow camera is not ported yet");
+                } else {
+                    self.ctx.scene().select_camera(id);
+                }
+                true
+            }
+            cmd::PLACE_TITLE => {
+                let (place, wait) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                field::start_title(self.ctx, self.s, place, wait);
+                true
+            }
+            // The title starts with the wait given before; this one does nothing more.
+            cmd::PLACE_TITLE_NOW => true,
+            cmd::PLAYER => {
+                let id = self.ctx.scene().player.unwrap_or(-1);
+                work.set_return(id);
+                true
+            }
+            cmd::WALK => {
+                let i = [0, 1, 2, 3, 4].map(|n| work.int_arg(self, n));
+                self.ctx.scene().walk(i[0], i[1], i[2], i[3], i[4]);
+                true
+            }
+            cmd::WAIT_UNIT => {
+                let unit = work.int_arg(self, 0);
+                self.ctx.scene().unit_rests(unit)
+            }
+            cmd::SHOW_PART | cmd::HIDE_PART => {
+                let name = String::from_utf8_lossy(work.str_arg(2)).trim_end_matches('\0').to_string();
+                let (field, area) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                if field != 0 || area != 0 {
+                    log::warn!("parts of other areas are not ported");
+                } else {
+                    let (_, view) = self.ctx.scene_view();
+                    view.show_field_part(&name, index == cmd::SHOW_PART);
+                }
+                true
+            }
+            cmd::PAD_OFF | cmd::PAD_ON => {
+                self.ctx.field().pad = index == cmd::PAD_ON;
+                true
+            }
+            cmd::ENCOUNTERS_OFF | cmd::ENCOUNTERS_ON => {
+                self.ctx.field().encounters = index == cmd::ENCOUNTERS_ON;
+                true
+            }
+            cmd::PANELS => {
+                let mode = work.int_arg(self, 0);
+                self.ctx.field().panels = mode;
+                true
+            }
+            cmd::FIELD_SKY => {
+                let (sky, ticks) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                field::set_sky(self.ctx, sky, ticks);
+                true
+            }
+            cmd::FIELD_SOUND | cmd::FIELD_SOUND_STOP => {
+                let n = work.int_arg(self, 0);
+                field::sound(self.ctx, n, index == cmd::FIELD_SOUND);
+                true
+            }
+            cmd::CALL_AREA => {
+                let area = work.int_arg(self, 0);
+                let point = String::from_utf8_lossy(work.str_arg(1)).trim_end_matches('\0').to_string();
+                field::call_area(self.ctx, self.s, area, point);
+                self.s.request_end(self.me);
+                true
             }
             _ if self.scene_command(index, work) => true,
             _ => {

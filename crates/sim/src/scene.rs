@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 
 use crate::scene_files::{
-    EventPack, FieldObjects, LIST_FIELD, LIST_UNIT, ListEntry, PACK_FIELD_OBJECTS, PACK_UNIT, Placement,
-    parse_list,
+    EventPack, FieldCamera, FieldObjects, LIST_FIELD, LIST_UNIT, ListEntry, PACK_FIELD_OBJECTS, PACK_UNIT,
+    Placement, parse_list,
 };
 use crate::screen_effects::ScreenEffects;
 
@@ -26,7 +26,7 @@ pub struct CameraLook {
     /// Focus distance, aperture, focal length (millimetres).
     pub depth_of_field: Option<[f32; 3]>,
     /// Intensity, threshold, soft knee.
-    pub bloom: [f32; 3],
+    pub bloom: Option<[f32; 3]>,
 }
 
 /// The bloom of events that do not choose one.
@@ -38,7 +38,15 @@ const CAMERA_FOCUS: [(i32, &str, [f32; 3]); 2] =
 /// The look of `camera` in `event`.
 pub fn camera_look(event: i32, camera: &str) -> CameraLook {
     let of = |name: &str| CAMERA_FOCUS.iter().find(|f| f.0 == event && f.1 == name).map(|f| f.2);
-    CameraLook { depth_of_field: of(camera).or_else(|| of("")), bloom: EVENT_BLOOM }
+    CameraLook { depth_of_field: of(camera).or_else(|| of("")), bloom: Some(EVENT_BLOOM) }
+}
+
+/// Bloom of the areas of fields: (field, area), setting.
+const AREA_BLOOM: [((i32, i32), [f32; 3]); 1] = [((11, 1), [5.0, 0.96, 0.6])];
+
+/// The look of an area of a field.
+pub fn area_look(place: (i32, i32)) -> CameraLook {
+    CameraLook { depth_of_field: None, bloom: AREA_BLOOM.iter().find(|b| b.0 == place).map(|b| b.1) }
 }
 
 /// How a unit is lit, where events change it.
@@ -135,6 +143,66 @@ enum MotionMode {
     /// Plays once, then the waiting motion.
     Single,
     Loop,
+    /// Plays once and holds its end.
+    Hold,
+}
+
+/// What a unit is doing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Doing {
+    Rest,
+    /// A motion a script started; ticks so far.
+    Motion(i32),
+    /// Walking to a point: where, how far each tick, and how much of the way to it it turns each tick.
+    Walk {
+        to: [f32; 3],
+        step: f32,
+        turn: f32,
+    },
+}
+
+/// A unit's own light.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OwnLight {
+    pub color: [f32; 3],
+    pub dir: [f32; 3],
+    pub ambient: [f32; 3],
+    /// Toon ramp.
+    pub ramp: f32,
+}
+
+/// Units this close (across the ground) have reached their point.
+const ARRIVED: f32 = 20.0;
+/// The most a walking unit turns in a tick.
+const MAX_TURN: f32 = 0.157_079_64;
+/// Cosine above which a walking unit does not turn.
+const FACING: f32 = 0.9998;
+
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+/// A rotation about the vertical axis (radians).
+fn quat_y(angle: f32) -> [f32; 4] {
+    let (s, c) = (angle * 0.5).sin_cos();
+    [0.0, s, 0.0, c]
+}
+
+/// The way a unit with rotation `q` faces.
+fn facing(q: [f32; 4]) -> [f32; 3] {
+    let [x, y, z, w] = q;
+    [-2.0 * (x * z + y * w), -2.0 * (y * z - x * w), -(1.0 - 2.0 * (x * x + y * y))]
+}
+
+/// A direction across the ground, normalized (zero stays zero).
+fn flat(v: [f32; 3]) -> [f32; 3] {
+    let n = (v[0] * v[0] + v[2] * v[2]).sqrt();
+    if n > 0.0 { [v[0] / n, 0.0, v[2] / n] } else { [0.0; 3] }
 }
 
 /// A unit's motion to start.
@@ -160,6 +228,9 @@ pub struct Unit {
     motion: i32,
     mode: MotionMode,
     wait_motion: i32,
+    doing: Doing,
+    /// Its own light, in place of the scene's.
+    pub light: Option<OwnLight>,
     /// The bundle, folder and prefab of its model.
     pub bundle: String,
     pub dir: String,
@@ -189,6 +260,8 @@ pub trait SceneView {
     /// Load and show the field's model.
     fn show_field(&mut self, field: &FieldModel);
     fn hide_field(&mut self);
+    /// Show or hide the part of the field's model named `name`.
+    fn show_field_part(&mut self, name: &str, shown: bool);
     fn add_unit(&mut self, unit: &Unit);
     fn remove_unit(&mut self, id: i32);
     /// Start motion `motion` of a unit, blending over `blend` seconds.
@@ -208,17 +281,21 @@ pub trait SceneHost {
 /// The scene.
 #[derive(Clone, Debug, Default)]
 pub struct SceneState {
-    /// An event's scene is running.
+    /// The event whose scene is running, or 0.
     pub event: i32,
+    /// The field and area whose scene it is.
+    pub place: Option<(i32, i32)>,
     packs: HashMap<i32, (EventPack, Vec<ListEntry>)>,
     pub field: Option<FieldModel>,
     objects: FieldObjects,
     ids: Vec<(i32, String, Object)>,
     next_id: i32,
     pub units: Vec<Unit>,
+    /// The player's unit.
+    pub player: Option<i32>,
     camera: Option<usize>,
-    /// Camera fields of view, as paths move them.
-    fovy: Vec<f32>,
+    /// Cameras, as paths move them.
+    cameras: Vec<FieldCamera>,
     moves: Vec<Option<PathMotion>>,
     /// The camera drawn last tick, and whether this tick's image is not drawn.
     last_camera: Option<usize>,
@@ -300,7 +377,9 @@ impl SceneState {
         };
         let place = self.objects.points[p].clone();
         if let Some(u) = self.unit_mut(unit) {
-            u.place = Placement { name: std::mem::take(&mut u.place.name), ..place };
+            // Units stand turned half around from their points.
+            let rot = quat_mul(quat_y(std::f32::consts::PI), place.rot);
+            u.place = Placement { name: std::mem::take(&mut u.place.name), rot, ..place };
         }
     }
 
@@ -331,13 +410,39 @@ impl SceneState {
 
     /// Start a motion: `mode` 0 plays it once and then the waiting motion, 1 loops it.
     pub fn start_motion(&mut self, unit: i32, motion: i32, before: i32, smooth: i32, mode: i32) {
-        if !(0..=1).contains(&mode) {
+        if !(0..=3).contains(&mode) {
             log::warn!("motion mode {mode} is not ported");
         }
         if let Some(u) = self.unit_mut(unit) {
-            u.mode = if mode == 1 { MotionMode::Loop } else { MotionMode::Single };
+            u.mode = match mode {
+                1 => MotionMode::Loop,
+                2 | 3 => MotionMode::Hold,
+                _ => MotionMode::Single,
+            };
             u.start = Some(MotionStart { motion, blend: before + smooth });
+            u.doing = Doing::Motion(0);
         }
+    }
+
+    /// Walk a unit to a point, `step` tenths of a unit each tick, turning `turn` hundredths of the way.
+    pub fn walk(&mut self, unit: i32, point: i32, kind: i32, step: i32, turn: i32) {
+        let Some(&Object::Point(p)) = self.object(point) else {
+            log::warn!("unit walk: {point} is not a point");
+            return;
+        };
+        if !(0..=1).contains(&kind) {
+            log::warn!("unit walk kind {kind} is not ported");
+            return;
+        }
+        let to = self.objects.points[p].pos;
+        if let Some(u) = self.unit_mut(unit) {
+            u.doing = Doing::Walk { to, step: step as f32 * 0.1, turn: turn as f32 * 0.01 };
+        }
+    }
+
+    /// Whether a unit has finished what a script had it do.
+    pub fn unit_rests(&mut self, unit: i32) -> bool {
+        self.unit_mut(unit).is_none_or(|u| u.doing == Doing::Rest)
     }
 
     pub fn set_light_color(&mut self, ticks: i32, rgb: [f32; 3]) {
@@ -388,13 +493,13 @@ impl SceneState {
     /// The active camera.
     pub fn camera(&self) -> Option<CameraView> {
         let i = self.camera?;
-        let c = self.objects.cameras.get(i)?;
+        let c = self.cameras.get(i)?;
         Some(CameraView {
             name: c.place.name.clone(),
             pos: c.place.pos,
             rot: c.place.rot,
             scale: c.place.scale,
-            fovy: self.fovy[i],
+            fovy: c.fovy,
         })
     }
 
@@ -402,23 +507,35 @@ impl SceneState {
         self.objects.cameras.get(self.camera?).map(|c| c.place.name.as_str())
     }
 
-    /// Begin an event's scene.
+    /// There is a scene to show.
+    pub fn active(&self) -> bool {
+        self.event != 0 || self.place.is_some()
+    }
+
+    /// Begin an event's scene (0: end the scene).
     pub fn begin(&mut self, event: i32) {
         *self = Self { event, ..Self::default() };
     }
 
     /// One tick: what moves by itself.
     pub fn tick(&mut self, view: &mut dyn SceneView) {
-        if self.event == 0 {
+        if !self.active() {
             return;
         }
         for (i, m) in self.moves.iter_mut().enumerate() {
             let Some(m) = m else { continue };
-            let track = &self.objects.paths[m.path].fovy;
-            if let Some(v) = track.at(m.frame) {
-                self.fovy[i] = v;
+            let path = &self.objects.paths[m.path];
+            let camera = &mut self.cameras[i];
+            if let Some(v) = path.pos.at(m.frame) {
+                camera.place.pos = v;
             }
-            if m.frame < track.last_frame() {
+            if let Some(v) = path.rot.rotation_at(m.frame) {
+                camera.place.rot = v;
+            }
+            if let Some([v]) = path.fovy.at(m.frame) {
+                camera.fovy = v;
+            }
+            if m.frame < path.last_frame() {
                 m.frame += 1.0;
             } else if m.looping {
                 m.frame = 0.0;
@@ -464,16 +581,60 @@ impl Unit {
                 }
             }
         }
+        match &mut self.doing {
+            Doing::Walk { to, step, turn } => {
+                let (to, step, turn) = (*to, *step, *turn);
+                let p = self.place.pos;
+                let way = [to[0] - p[0], 0.0, to[2] - p[2]];
+                if (way[0] * way[0] + way[2] * way[2]).sqrt() > ARRIVED {
+                    self.walk(view, way, step, turn);
+                    return;
+                }
+                self.doing = Doing::Rest;
+            }
+            Doing::Motion(ticks) => {
+                *ticks += 1;
+                if *ticks > 1 && self.start.is_none() && view.motion_ended(self.id) {
+                    self.doing = Doing::Rest;
+                }
+            }
+            Doing::Rest => {}
+        }
         if let Some(s) = self.start.take() {
             self.motion = s.motion;
             view.play_motion(self.id, s.motion, s.blend as f32 / crate::GAME_TICK_HZ as f32);
         } else if view.motion_ended(self.id) {
             let (next, blend) = match self.mode {
+                MotionMode::Hold => return,
                 MotionMode::Single if self.motion != self.wait_motion => (self.wait_motion, WAIT_SMOOTH),
                 _ => (self.motion, 0),
             };
             self.motion = next;
             view.play_motion(self.id, next, blend as f32 / crate::GAME_TICK_HZ as f32);
+        }
+    }
+}
+
+impl Unit {
+    /// One tick of walking.
+    fn walk(&mut self, view: &mut dyn SceneView, way: [f32; 3], step: f32, turn: f32) {
+        if let Some(s) = self.start.filter(|s| s.motion != self.motion) {
+            self.motion = s.motion;
+            view.play_motion(self.id, s.motion, s.blend as f32 / crate::GAME_TICK_HZ as f32);
+        } else if self.start.is_none() && view.motion_ended(self.id) {
+            view.play_motion(self.id, self.motion, 0.0);
+        }
+        let (face, to) = (flat(facing(self.place.rot)), flat(way));
+        let dot = face[0] * to[0] + face[2] * to[2];
+        if dot < FACING {
+            // Around the vertical axis, towards the point.
+            let side = face[2] * to[0] - face[0] * to[2];
+            let angle = (dot.clamp(-1.0, 1.0).acos() * turn).min(MAX_TURN).copysign(side);
+            self.place.rot = quat_mul(quat_y(angle), self.place.rot);
+        }
+        let dir = if turn == 0.0 { to } else { facing(self.place.rot) };
+        for (p, d) in self.place.pos.iter_mut().zip(dir) {
+            *p += d * step;
         }
     }
 }
@@ -511,6 +672,13 @@ pub fn load_field<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, id: i32) {
     let Some(entry) = list.iter().find(|e| e.kind == LIST_FIELD).cloned() else {
         return log::error!("event {event} lists no field");
     };
+    let field = FieldModel { bundle: entry.bundle, dir: entry.dir, prefab: entry.prefab };
+    place_area(ctx, objects, field);
+}
+
+/// Show a field's model and place its objects.
+pub fn place_area<C: SceneHost + ?Sized>(ctx: &mut C, objects: FieldObjects, field: FieldModel) {
+    let scene = ctx.scene();
     for (i, c) in objects.cameras.iter().enumerate() {
         scene.next_id += 1;
         scene.ids.push((scene.next_id, c.place.name.clone(), Object::Camera(i)));
@@ -521,10 +689,9 @@ pub fn load_field<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, id: i32) {
     for (i, p) in objects.points.iter().enumerate() {
         scene.add_object(&p.name, Object::Point(i));
     }
-    scene.fovy = objects.cameras.iter().map(|c| c.fovy).collect();
+    scene.cameras = objects.cameras.clone();
     scene.moves = vec![None; objects.cameras.len()];
     scene.objects = objects;
-    let field = FieldModel { bundle: entry.bundle, dir: entry.dir, prefab: entry.prefab };
     let (scene, view) = ctx.scene_view();
     view.show_field(&field);
     scene.field = Some(field);
@@ -551,16 +718,22 @@ pub fn add_unit<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, id: i32) -> i32 
         log::error!("event {event} has no model for unit {id}");
         return -1;
     };
+    place_model(scene, view, entry.bundle, entry.dir, entry.prefab)
+}
+
+/// Add a unit with the given model at the origin. Returns its script id.
+fn place_model(
+    scene: &mut SceneState,
+    view: &mut dyn SceneView,
+    bundle: String,
+    dir: String,
+    prefab: String,
+) -> i32 {
     let at = scene.units.len();
-    let script_id = scene.add_object(&entry.prefab, Object::Unit(at));
+    let script_id = scene.add_object(&prefab, Object::Unit(at));
     let unit = Unit {
         id: script_id,
-        place: Placement {
-            name: entry.prefab.clone(),
-            pos: [0.0; 3],
-            rot: [0.0, 0.0, 0.0, 1.0],
-            scale: [1.0; 3],
-        },
+        place: Placement { name: prefab.clone(), pos: [0.0; 3], rot: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3] },
         shown: true,
         transparency: None,
         alpha: 1.0,
@@ -569,13 +742,34 @@ pub fn add_unit<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, id: i32) -> i32 
         motion: 0,
         mode: MotionMode::Loop,
         wait_motion: 0,
-        bundle: entry.bundle,
-        dir: entry.dir,
-        prefab: entry.prefab,
+        doing: Doing::Rest,
+        light: None,
+        bundle,
+        dir,
+        prefab,
     };
     view.add_unit(&unit);
     scene.units.push(unit);
     script_id
+}
+
+/// Add the player at the point named `point`.
+pub fn add_player<C: SceneHost + ?Sized>(
+    ctx: &mut C,
+    bundle: &str,
+    dir: &str,
+    prefab: &str,
+    point: &str,
+    light: OwnLight,
+) {
+    let (scene, view) = ctx.scene_view();
+    let id = place_model(scene, view, bundle.into(), dir.into(), prefab.into());
+    scene.player = Some(id);
+    let at = scene.search(point);
+    scene.place_unit(id, at);
+    if let Some(u) = scene.unit_mut(id) {
+        u.light = Some(light);
+    }
 }
 
 /// Remove a unit.
@@ -607,6 +801,7 @@ mod tests {
     impl SceneView for View {
         fn show_field(&mut self, _: &FieldModel) {}
         fn hide_field(&mut self) {}
+        fn show_field_part(&mut self, _: &str, _: bool) {}
         fn add_unit(&mut self, _: &Unit) {}
         fn remove_unit(&mut self, _: i32) {}
         fn play_motion(&mut self, id: i32, motion: i32, blend: f32) {
@@ -634,11 +829,13 @@ mod tests {
             ],
             paths: vec![FieldPath {
                 name: "cam01_MOTION".into(),
-                fovy: Track { keys: vec![(0.0, 1.0), (2.0, 3.0)] },
+                fovy: Track { keys: vec![(0.0, [1.0]), (2.0, [3.0])] },
+                ..FieldPath::default()
             }],
             points: vec![place("p01", 7.0)],
+            ..FieldObjects::default()
         };
-        s.fovy = vec![0.5, 0.4];
+        s.cameras = s.objects.cameras.clone();
         s.moves = vec![None, None];
         s.add_object("cam01", Object::Camera(0));
         s.add_object("cam02", Object::Camera(1));
@@ -656,6 +853,8 @@ mod tests {
             motion: 0,
             mode: MotionMode::Loop,
             wait_motion: 0,
+            doing: Doing::Rest,
+            light: None,
             bundle: String::new(),
             dir: String::new(),
             prefab: String::new(),

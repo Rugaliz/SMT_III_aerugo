@@ -5,6 +5,8 @@
 
 pub mod event;
 pub mod fade;
+pub mod field;
+pub mod field_files;
 pub mod global;
 pub mod input;
 pub mod kernel;

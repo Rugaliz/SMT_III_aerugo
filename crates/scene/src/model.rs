@@ -118,8 +118,10 @@ fn vec3(v: &Value) -> Result<Vec3> {
     Ok([num(v, "x")?, num(v, "y")?, num(v, "z")?])
 }
 
+/// A color. (Some stored ones have a component that is not a number, in properties nothing uses.)
 fn rgba(v: &Value) -> Result<[f32; 4]> {
-    Ok([num(v, "r")?, num(v, "g")?, num(v, "b")?, num(v, "a")?])
+    let c = |k: &str| if v[k].is_null() && v.get(k).is_some() { Ok(f32::NAN) } else { num(v, k) };
+    Ok([c("r")?, c("g")?, c("b")?, c("a")?])
 }
 
 /// Elements of a list, whichever way the reader stored it.
@@ -261,8 +263,14 @@ impl Loader<'_> {
         };
         let mut materials = Vec::new();
         for m in list(&v["m_Materials"]) {
-            let id = local(m).context("material in another file")?;
-            materials.push(self.material(id)?);
+            match local(m) {
+                Some(id) => materials.push(self.material(id)?),
+                None => {
+                    log::debug!("{}: a material in another file is not read", self.model.nodes[at].name);
+                    self.model.materials.push(Material::default());
+                    materials.push(self.model.materials.len() - 1);
+                }
+            }
         }
         if skinned {
             let ids = list(&v["m_Bones"]).iter().map(|b| local(b).unwrap_or(0)).collect();
@@ -495,6 +503,12 @@ impl Target for Pose<'_> {
     }
     fn set_local(&mut self, object: usize, pose: (Vec3, Quat, Vec3)) {
         self.instance.locals[object] = pose;
+    }
+    fn rest_active(&self, object: usize) -> bool {
+        self.instance.model.nodes[object].active
+    }
+    fn set_active(&mut self, object: usize, active: bool) {
+        self.instance.node_active[object] = active;
     }
     fn shape(&self, object: usize, shape: u32) -> Option<(f32, f32)> {
         let i = self.shape_index(object, shape)?;

@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::anim::AnimatorDef;
+use crate::clip_player::{ClipPlayer, SimpleClip};
 use crate::color::Color;
 use crate::layout::{CanvasGroup, LayoutElement, LayoutGroup, SizeFitter};
 use crate::tex_switch::TexSwitch;
@@ -32,6 +33,8 @@ pub struct PrefabNode {
     pub image: Option<Image>,
     pub text: Option<Text>,
     pub animator: Option<Rc<AnimatorDef>>,
+    /// Clips the object can play.
+    pub clips: Option<ClipPlayer>,
     pub canvas_group: Option<CanvasGroup>,
     pub layout_group: Option<LayoutGroup>,
     pub layout_element: Option<LayoutElement>,
@@ -52,6 +55,7 @@ impl PrefabNode {
             image: None,
             text: None,
             animator: None,
+            clips: None,
             canvas_group: None,
             layout_group: None,
             layout_element: None,
@@ -280,6 +284,7 @@ impl Loader<'_, '_> {
             image: None,
             text: None,
             animator: None,
+            clips: None,
             canvas_group: None,
             layout_group: None,
             layout_element: None,
@@ -321,6 +326,15 @@ impl Loader<'_, '_> {
                     // Animations of other properties than image colors are not supported yet.
                     Err(e) => log::debug!("{}: animator of {name} skipped: {e:#}", self.bundle),
                 },
+                "Animation" => {
+                    let mut player = ClipPlayer::default();
+                    for c in cv["m_Animations"].as_array().into_iter().flatten() {
+                        if let Some(id) = local_ref(c)? {
+                            player.clips.push(SimpleClip::load(&self.file.read(id)?.1)?);
+                        }
+                    }
+                    self.prefab.nodes[index].clips = Some(player);
+                }
                 "MonoBehaviour" => match self.script_name(&cv)?.as_deref() {
                     Some("Image") => {
                         let img = self.image(&cv).with_context(|| format!("image of {name}"))?;

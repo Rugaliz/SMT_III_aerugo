@@ -95,7 +95,8 @@ impl Localize {
         let key = id.replace(['<', '>'], "");
         for t in &self.tables {
             if let Some(s) = t.get(&key) {
-                return s.to_string();
+                // Texts that stand for none.
+                return if matches!(s, "null" | "NULL") { String::new() } else { s.to_string() };
             }
         }
         if key == "nulldata" { " ".to_string() } else { key }

@@ -39,6 +39,20 @@ pub fn quat_y(degrees: f32) -> Quat {
     [0.0, h.sin(), 0.0, h.cos()]
 }
 
+/// A rotation from angles about the axes (degrees). `order` says in which order they apply: 0 x y z, 1 x z y,
+/// 2 y z x, 3 y x z, 4 z x y, 5 z y x.
+pub fn quat_euler(angles: Vec3, order: u8) -> Quat {
+    const ORDERS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 2, 0], [1, 0, 2], [2, 0, 1], [2, 1, 0]];
+    let mut q = [0.0, 0.0, 0.0, 1.0];
+    for axis in ORDERS[usize::from(order).min(5)] {
+        let (s, c) = (angles[axis].to_radians() * 0.5).sin_cos();
+        let mut r = [0.0, 0.0, 0.0, c];
+        r[axis] = s;
+        q = quat_mul(r, q);
+    }
+    q
+}
+
 /// Normalized linear interpolation along the shorter arc.
 pub fn quat_nlerp(a: Quat, b: Quat, t: f32) -> Quat {
     let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();

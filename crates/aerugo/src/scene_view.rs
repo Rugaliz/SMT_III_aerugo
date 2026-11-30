@@ -90,6 +90,7 @@ struct Builder<'a> {
 #[derive(Clone, Copy)]
 struct Lighting {
     color: [f32; 3],
+    dir: [f32; 3],
     ambient: [f32; 3],
     ramp: f32,
     start: f32,
@@ -121,7 +122,7 @@ impl SceneScreen {
 
     /// After each tick.
     pub fn tick(&mut self, scene: &SceneState) {
-        if scene.event == 0 {
+        if !scene.active() {
             self.field = None;
             self.units.clear();
             return;
@@ -232,7 +233,7 @@ impl SceneScreen {
         alpha: f32,
         ticked: bool,
     ) -> Option<SceneFrame> {
-        if scene.event == 0 {
+        if !scene.active() {
             return None;
         }
         let mut frame = SceneFrame {
@@ -259,9 +260,9 @@ impl SceneScreen {
         let proj = Mat4::perspective(fovy, w as f32 / h as f32, NEAR, FAR);
         let mut b =
             Builder { frame, order: Vec::new(), view, view_proj: proj.mul(&view), camera: pos, scene };
-        let (light, ambient) = (scene.light_color.now, scene.ambient.now);
+        let (light, dir, ambient) = (scene.light_color.now, scene.light_dir.now, scene.ambient.now);
         if let Some(mut f) = self.field.take() {
-            let l = Lighting { color: light, ambient, ramp: 0.0, start: 0.0, field: true };
+            let l = Lighting { color: light, dir, ambient, ramp: 0.0, start: 0.0, field: true };
             self.add_model(gfx, &mut b, &mut f, l, None, None);
             self.field = Some(f);
         }
@@ -276,13 +277,17 @@ impl SceneScreen {
                     light: 1.0,
                     ambient: 1.0,
                 });
-                let l = Lighting {
+                let mut l = Lighting {
                     color: light.map(|v| v * t.light),
+                    dir,
                     ambient: ambient.map(|v| v * t.ambient),
                     ramp: t.ramp,
                     start: t.start,
                     field: false,
                 };
+                if let Some(o) = u.light {
+                    (l.color, l.dir, l.ambient, l.ramp) = (o.color, o.dir, o.ambient, o.ramp);
+                }
                 self.add_model(gfx, &mut b, &mut m.instance, l, u.transparency, Some(m.flip_ticks));
             }
             self.units.insert(u.id, m);
@@ -293,13 +298,20 @@ impl SceneScreen {
         let mut draws: Vec<Option<SurfaceDraw>> =
             std::mem::take(&mut frame.draws).into_iter().map(Some).collect();
         frame.draws = order.iter().filter_map(|o| draws[o.2].take()).collect();
-        let look = scene::camera_look(scene.event, &camera.name);
+        let look = match scene.place {
+            Some(place) => scene::area_look(place),
+            None => scene::camera_look(scene.event, &camera.name),
+        };
         frame.depth_of_field = look.depth_of_field.map(|[focus_distance, aperture, focal_length]| {
             DepthOfField { focus_distance, aperture, focal_length, kernel: DOF_KERNEL }
         });
-        let [intensity, threshold, soft_knee] = look.bloom;
-        frame.bloom =
-            Some(Bloom { intensity, threshold, soft_knee, clamp: BLOOM_CLAMP, diffusion: BLOOM_DIFFUSION });
+        frame.bloom = look.bloom.map(|[intensity, threshold, soft_knee]| Bloom {
+            intensity,
+            threshold,
+            soft_knee,
+            clamp: BLOOM_CLAMP,
+            diffusion: BLOOM_DIFFUSION,
+        });
         frame.blur = screen_blur(scene);
         frame.sky_filter = self.sky_filter(scene);
         Some(frame)
@@ -397,6 +409,8 @@ impl SceneScreen {
                 None => material.textures.get("_MainTex").map(|t| t.0.clone()),
             };
             let main = main.and_then(|r| self.texture(gfx, &r));
+            let ramp = material.textures.get("_Ramp1").filter(|_| material.has_keyword("ENABLE_RAMP1"));
+            let ramp = ramp.and_then(|t| self.texture(gfx, &t.0.clone()));
             let d = [0, 1, 2].map(|a| center[a] - b.camera[a]);
             let distance = d.iter().map(|v| v * v).sum::<f32>();
             // Opaque surfaces in any order, blended ones farthest first.
@@ -407,7 +421,7 @@ impl SceneScreen {
                 indices: indices.to_vec(),
                 params,
                 state,
-                textures: [main, self.toon],
+                textures: [main, self.toon, ramp],
             });
         }
     }
@@ -446,7 +460,7 @@ fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
     let flag = |k: &str| f32::from(u8::from(m.has_keyword(k)));
     let character = m.float("_ToonType").is_some();
     let scene = b.scene;
-    let dir = scene.light_dir.now;
+    let dir = light.dir;
     let mut fog_color = scene.fog_color.now.map(|v| v * 255.0 / BYTE_ONE);
     if light.field && fog_color == [0.0; 3] {
         fog_color = [0.01; 3];
@@ -489,6 +503,17 @@ fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
         ],
         emission: [f("_EmiPower", 0.0), f("_Ura_Bright", 1.0), f("_Use_pMesh", 0.0), 0.0],
         toon: [light.ramp, light.start, f("_ToonTypeDiv", 1.0), RIM_RAMP],
+        ramp_color: {
+            let c = color("_Ramp1Color", [0.5, 0.5, 0.5, 0.0]);
+            [c[0], c[1], c[2], flag("ENABLE_RAMP1")]
+        },
+        ramp_st: m.textures.get("_Ramp1").map_or([1.0, 1.0, 0.0, 0.0], |t| t.1),
+        ramp: [
+            f("_Ramp1AngleW", 0.0),
+            f("_Ramp1UVset", 0.0),
+            f("_Ramp1Blend", 0.0),
+            f("_Ramp1BlendPower", 100.0),
+        ],
         all: [f("_all_r", 1.0), f("_all_g", 1.0), f("_all_b", 1.0), 1.0],
     }
 }
@@ -531,12 +556,25 @@ impl SceneView for SceneScreen {
                 m.root = Some((p, quat_mul(r, quat_y(180.0)), s));
                 self.field = Some(m);
             }
-            Err(e) => log::error!("field {}: {e:#}", field.prefab),
+            Err(e) => {
+                // (The original shows nothing for areas without a model.)
+                log::warn!("field {}: {e:#}", field.prefab);
+                self.field = None;
+            }
         }
     }
 
     fn hide_field(&mut self) {
         self.field = None;
+    }
+
+    fn show_field_part(&mut self, name: &str, shown: bool) {
+        let Some(f) = &mut self.field else { return };
+        let part = f.model.nodes.iter().position(|n| n.name == name && n.parent == Some(0));
+        match part {
+            Some(i) => f.node_active[i] = shown,
+            None => log::warn!("the field has no part {name}"),
+        }
     }
 
     fn add_unit(&mut self, unit: &Unit) {

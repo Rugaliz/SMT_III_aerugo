@@ -1,6 +1,7 @@
 //! The game context shared by every process, and the boot sequence.
 
 use aerugo_sim::event::{self, EventHost, EventState};
+use aerugo_sim::field::{self, FieldHost, FieldState, FieldView};
 use aerugo_sim::global::{GlobalHost, GlobalWork};
 use aerugo_sim::input::{self, Check, Keyboard, PadState};
 use aerugo_sim::message::{self, MessageEnv, MessageHost, MessageInput, MessageManager, MessageVoices};
@@ -107,6 +108,7 @@ pub struct Game {
     pub name_entry: NameEntry,
     pub sounds: Sounds,
     pub game_sound: GameSound,
+    pub field: FieldState,
     /// The 3D scene and what shows it.
     pub scene: SceneState,
     pub scene_screen: SceneScreen,
@@ -161,6 +163,7 @@ impl Game {
             name_entry: NameEntry::default(),
             sounds,
             game_sound,
+            field: FieldState::default(),
             scene: SceneState::default(),
             scene_screen: SceneScreen::new(assets.clone()),
             unported_commands: HashSet::new(),
@@ -186,8 +189,24 @@ impl Game {
         message::start_processes(s);
         self.rng.seed(BOOT_SEED);
         sequence::init(s);
-        sequence::call(s, BOOT_SEQUENCE, None, 0, false);
+        match start_place() {
+            Some(entry) => field::call(s, entry),
+            None => sequence::call(s, BOOT_SEQUENCE, None, 0, false),
+        }
     }
+}
+
+/// Where to start instead of the title, for development: `AERUGO_FIELD=<field>,<area>,<point>`.
+fn start_place() -> Option<field::Entry> {
+    let v = std::env::var("AERUGO_FIELD").ok()?;
+    let mut parts = v.split(',');
+    let entry = field::Entry {
+        field: parts.next()?.parse().ok()?,
+        area: parts.next()?.parse().ok()?,
+        point: parts.next()?.to_string(),
+        ..field::Entry::default()
+    };
+    Some(entry)
 }
 
 impl ProcessHost for Game {
@@ -206,6 +225,15 @@ impl KernelHost for Game {
         self.game_sound.update();
         self.scene.tick(&mut self.scene_screen);
         self.scene_screen.tick(&self.scene);
+    }
+}
+
+impl FieldHost for Game {
+    fn field_view(&mut self) -> &mut dyn FieldView {
+        &mut self.screens
+    }
+    fn field(&mut self) -> &mut FieldState {
+        &mut self.field
     }
 }
 
@@ -247,6 +275,7 @@ struct GameText<'a> {
     messages: &'a Localize,
     language: Language,
     names: &'a Names,
+    field: i32,
     /// Preferred width of a text in the message window.
     measure: &'a dyn Fn(&str) -> f32,
 }
@@ -266,8 +295,7 @@ impl TextContext for GameText<'_> {
         false
     }
     fn field_id(&self) -> i32 {
-        // The field is not ported yet.
-        0
+        self.field
     }
     fn western_speed_scale(&self) -> f32 {
         message_text::WESTERN_SPEED_SCALE
@@ -298,6 +326,7 @@ impl MessageHost for Game {
             messages: &self.messages,
             language: self.language,
             names: &self.global.names,
+            field: self.field.field,
             measure: &measure,
         };
         let mut sounds = Vec::new();
@@ -413,6 +442,7 @@ impl SequenceHost for Game {
             2 => Some(title::hooks()),
             mode_select::SEQUENCE => Some(mode_select::hooks()),
             event::SEQUENCE => Some(event::hooks()),
+            field::SEQUENCE => Some(field::hooks()),
             _ => None,
         }
     }
@@ -529,6 +559,7 @@ impl ModeSelectHost for Game {
                     self.global.clear_flag(id as i32);
                 }
             }
+            GameStateOp::FieldNext { step, event } => self.field.next = (step, event),
             op => log::info!("game state is not ported yet: {op:?}"),
         }
     }

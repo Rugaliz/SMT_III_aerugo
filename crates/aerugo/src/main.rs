@@ -9,6 +9,7 @@
 //! scancode name, e.g. `Space`) for that one tick. `AERUGO_EXIT=<tick>` quits once that game tick is reached.
 
 mod assets;
+mod field_view;
 mod game;
 mod game_sound;
 mod input;
@@ -247,6 +248,7 @@ fn main() -> Result<()> {
         }
         // Animations run in real time, between and across ticks.
         game.screens.ui.advance_animators(frame_dt);
+        game.screens.ui.advance_clips(frame_dt);
         game.scene_screen.advance(frame_dt);
         // Layout groups place their children from the current sizes and visibility, as the engine does before drawing.
         ui_renderer.measure_layout_texts(&mut game.screens.ui, game.language as usize);

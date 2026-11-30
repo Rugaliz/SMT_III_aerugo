@@ -1,0 +1,528 @@
+//! The field sequence: entering an area, running its script, and (not ported yet) walking around in it.
+
+use std::rc::Rc;
+
+use crate::event::EventHost;
+use crate::field_files::{self, DOOR_AFTER_EVENT, Door, LEADS_TO_FIELD, Sky};
+use crate::process::{ProcessFn, ProcessId, Scheduler};
+use crate::scene::{self, FieldModel, OwnLight};
+use crate::scene_files::FieldObjects;
+use crate::script::Script;
+use crate::script_process::{self, ScriptProcessHost};
+use crate::sequence::{self, CallData, SequenceHooks};
+
+/// Sequence number of the field.
+pub const SEQUENCE: i32 = 7;
+/// The field process and its priority.
+const PROCESS: &str = "Field";
+const PRIORITY: u32 = 0x3F7;
+/// Priority of an area's scripts.
+const SCRIPT_PRIORITY: u32 = 0x3EA;
+/// Fields with doors.
+const DOOR_FIELDS: i32 = 100;
+/// Fields up to this number are the ones with sky tables.
+const SKY_FIELDS: i32 = 200;
+/// Sky changes are immediate at first in fields below this number.
+const SKY_AT_ONCE_FIELDS: i32 = 50;
+/// Ticks of a sky change that asks for a gradual one without saying how long.
+const SKY_CHANGE: i32 = 15;
+/// Ticks the first entry takes to load the player's files.
+const FIRST_LOAD_TICKS: u32 = 2;
+/// Ticks of the fade in on entering.
+const FADE_IN: u16 = 8;
+/// The area with no fade in on entering: the train of the opening.
+const TRAIN: (i32, i32) = (11, 2);
+/// Scene light, ambient and fog before a sky table is used.
+const DEFAULT_LIGHT: [f32; 3] = [0.7; 3];
+const DEFAULT_LIGHT_DIR: [f32; 3] = [0.5, 0.3, 0.5];
+const DEFAULT_AMBIENT: [f32; 3] = [0.2; 3];
+const DEFAULT_FOG: [f32; 4] = [255.0, 0.0, 19999.0, 20000.0];
+const DEFAULT_FOG_COLOR: [f32; 3] = [0x40 as f32 / 255.0, 0x50 as f32 / 255.0, 0x60 as f32 / 255.0];
+/// First sound number of each field from number 11 on (the ones the port reaches).
+const SOUND_BASES: [(i32, i32); 1] = [(11, 0x43_0000)];
+/// The player's models, the flag that chooses the first one, and their toon ramp.
+const PLAYER_BUNDLE: &str = "fldplayer";
+const FIRST_LOOK_FLAG: i32 = 0x8B0;
+const PLAYER_RAMP: f32 = 7.0;
+/// Sounds all fields share.
+const COMMON_SOUNDS: [i32; 14] =
+    [0x20, 0x21, 0x22, 0x23, 0x24, 0x26, 0x27, 0x29, 0x2A, 0x2B, 0x2D, 0x37, 0x38, 0x39];
+/// The music number of a field without a choice of music.
+const FIRST_MUSIC: i32 = 1;
+
+/// Where to enter a field.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Entry {
+    pub field: i32,
+    pub area: i32,
+    pub point: String,
+    pub camera_mode: u8,
+    pub camera: String,
+}
+
+/// The field.
+#[derive(Clone, Debug)]
+pub struct FieldState {
+    /// Field and area (from 1) of the last entry; field 0 before the first.
+    pub field: i32,
+    pub area: i32,
+    /// Field and event to continue with when the running event ends.
+    pub next: (i32, i32),
+    entry: Entry,
+    /// Where entering stands: one step per tick.
+    phase: u32,
+    /// Ticks the player's files have been loading.
+    loaded: u32,
+    start_script: String,
+    skies: Vec<Sky>,
+    /// The sky index in use.
+    sky: i32,
+    /// Sky changes may be gradual.
+    gradual_sky: bool,
+    script: Option<Rc<Script>>,
+    scripts: Vec<ProcessId>,
+    /// Music number (0x80 and up are special) and the one last played.
+    music: i32,
+    last_music: i32,
+    /// The player may move; enemies may appear; the panels' mode.
+    pub pad: bool,
+    pub encounters: bool,
+    pub panels: i32,
+}
+
+impl Default for FieldState {
+    fn default() -> Self {
+        Self {
+            field: 0,
+            area: 0,
+            next: (0, 0),
+            entry: Entry::default(),
+            phase: 0,
+            loaded: 0,
+            start_script: String::new(),
+            skies: Vec::new(),
+            sky: 0,
+            gradual_sky: false,
+            script: None,
+            scripts: Vec::new(),
+            music: FIRST_MUSIC,
+            last_music: 0,
+            pad: false,
+            encounters: false,
+            panels: 0,
+        }
+    }
+}
+
+/// The place title on the interface.
+pub trait FieldView {
+    /// Make it, hidden. False when it cannot be made.
+    fn create_place_title(&mut self) -> bool;
+    /// Show place `place`'s name; `special` places have a card of their own.
+    fn set_place_title(&mut self, place: i32, special: bool);
+    fn play_place_title(&mut self);
+    fn place_title_playing(&self) -> bool;
+    fn destroy_place_title(&mut self);
+}
+
+/// What gives access to the field.
+pub trait FieldHost {
+    fn field_view(&mut self) -> &mut dyn FieldView;
+    fn field(&mut self) -> &mut FieldState;
+}
+
+/// The number of sound `n` of field `field`.
+pub fn sound_number(field: i32, n: i32) -> Option<i32> {
+    // The numbers from 0x80 on, and those all fields share, are numbered differently.
+    if !(0..0x80).contains(&n) || COMMON_SOUNDS.contains(&n) {
+        log::warn!("field sound {n:#x} is not ported");
+        return None;
+    }
+    let base = SOUND_BASES.iter().find(|b| b.0 == field);
+    if base.is_none() {
+        log::warn!("sounds of field {field} are not ported");
+    }
+    base.map(|b| b.1 + n)
+}
+
+fn key(field: i32) -> String {
+    format!("f{field:03}")
+}
+
+fn file<C: EventHost>(ctx: &mut C, field: i32, name: &str) -> Option<Vec<u8>> {
+    let key = key(field);
+    ctx.event_file(&key, &format!("dds3data/fld/f/{key}/{name}.bytes"))
+}
+
+/// Hooks of the field sequence.
+pub fn hooks<C: EventHost>() -> SequenceHooks<C> {
+    SequenceHooks { start: Some(start::<C>), end: Some(end::<C>), check: Some(check::<C>) }
+}
+
+/// Go to `entry`.
+pub fn call<C>(s: &mut Scheduler<C>, entry: Entry) {
+    sequence::call(s, SEQUENCE, Some(Rc::new(entry)), 2, false);
+}
+
+/// An event has ended: continue in the field it leads to. The number of steps left to take (0: none).
+pub fn after_event<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
+    let (field, event) = ctx.field().next;
+    if field == 0 || sequence::next_sequence(s) > 0 {
+        return 0;
+    }
+    if sequence::next_sequence(s) < 0 && sequence::previous_restore_mark(s) & 1 != 0 {
+        return 0;
+    }
+    ctx.load_event_bundle(&key(field));
+    leave_event(ctx, s, field, event);
+    ctx.field().next = (0, 0);
+    0
+}
+
+/// The door that continues from event `event` in field `field`.
+fn leave_event<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, field: i32, event: i32) {
+    let doors = (field < DOOR_FIELDS)
+        .then(|| file(ctx, field, &format!("{}.wap", key(field))))
+        .flatten()
+        .map(|d| field_files::parse_doors(&d));
+    let doors = match doors {
+        Some(Ok(d)) => d,
+        Some(Err(e)) => return log::error!("doors of field {field}: {e:#}"),
+        None => return log::error!("field {field} has no doors"),
+    };
+    let open = |ctx: &mut C, d: &Door| d.flag == 0 || ctx.global().flag(i32::from(d.flag));
+    let door = doors.iter().find(|d| {
+        open(ctx, d)
+            && d.kind == DOOR_AFTER_EVENT
+            && i32::from(d.event) == event
+            && d.leads_to == LEADS_TO_FIELD
+    });
+    let Some(door) = door.cloned() else {
+        return log::error!("field {field} has no door for event {event}");
+    };
+    let to = if door.field == 0 { field } else { i32::from(door.field) };
+    if ctx.field().field != to {
+        fade_music_out(ctx);
+    }
+    if i32::from(door.music) != ctx.field().music && door.music != 0 {
+        fade_music_out(ctx);
+        ctx.field().music = i32::from(door.music);
+    }
+    if door.after_flag != 0 {
+        log::warn!("field {field}: scripts after doors are not ported");
+    }
+    let entry = Entry {
+        field: to,
+        area: i32::from(door.area),
+        point: door.point,
+        camera_mode: door.camera_mode,
+        camera: door.camera,
+    };
+    call(s, entry);
+}
+
+/// Go to another area of the field.
+pub fn call_area<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, area: i32, point: String) {
+    let field = ctx.field().field;
+    call(s, Entry { field, area, point, ..Entry::default() });
+}
+
+/// Play or stop the field's sound `n`.
+pub fn sound<C: ScriptProcessHost>(ctx: &mut C, n: i32, play: bool) {
+    let field = ctx.field().field;
+    // Music numbers are not played as sounds.
+    if play && n < 0x10 {
+        return;
+    }
+    let Some(number) = sound_number(field, n) else { return };
+    let (sounds, backend) = ctx.sounds();
+    if play {
+        sounds.play_effect(backend, number);
+    } else {
+        sounds.stop_effects(backend, number);
+    }
+}
+
+/// The place title process.
+const TITLE_PROCESS: &str = "PlaceTitle";
+const TITLE_PRIORITY: u32 = 0x2B0A;
+/// Places with a title card of their own.
+const SPECIAL_TITLES: std::ops::RangeInclusive<i32> = 0x28..=0x2D;
+
+/// Where the place title stands: the place, the ticks still to wait, and whether it has been prepared and started.
+struct Title {
+    place: i32,
+    wait: i32,
+    step: u8,
+}
+
+/// Show the title of `place` after `wait` ticks.
+pub fn start_title<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, place: i32, wait: i32) {
+    if !ctx.field_view().create_place_title() || s.find_by_name(TITLE_PROCESS).is_some() {
+        return;
+    }
+    let data = Box::new(Title { place, wait, step: 0 });
+    s.start(TITLE_PROCESS, TITLE_PRIORITY, 0, 1, Some(ProcessFn(title::<C>)), None, Some(data));
+}
+
+fn title<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<ProcessFn<C>> {
+    let t = s.data_mut(id)?.downcast_mut::<Title>()?;
+    match t.step {
+        0 => {
+            t.step = 1;
+            ctx.field_view().set_place_title(t.place, SPECIAL_TITLES.contains(&t.place));
+        }
+        1 => {
+            t.wait -= 1;
+            if t.wait <= 0 {
+                t.step = 2;
+                ctx.field_view().play_place_title();
+            }
+        }
+        2 => {
+            if !ctx.field_view().place_title_playing() {
+                t.step = 3;
+            }
+        }
+        _ => {
+            ctx.field_view().destroy_place_title();
+            s.request_end(id);
+        }
+    }
+    None
+}
+
+fn fade_music_out<C: EventHost>(ctx: &mut C) {
+    let last = ctx.field().last_music;
+    if last != 0 {
+        let (sounds, backend) = ctx.sounds();
+        sounds.fade_out_music_number(backend, last);
+    }
+    let f = ctx.field();
+    if f.music > 0x7F {
+        f.music = FIRST_MUSIC;
+    }
+    f.last_music = 0;
+}
+
+fn start<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, back: bool, data: Option<CallData>) -> i32 {
+    if back {
+        log::warn!("returning to the field is not ported");
+    }
+    let Some(entry) = data.as_ref().and_then(|d| d.downcast_ref::<Entry>()).cloned() else {
+        log::error!("field entered without a place");
+        return 1;
+    };
+    log::info!("field {} area {} at {}", entry.field, entry.area, entry.point);
+    let f = ctx.field();
+    f.entry = entry;
+    f.phase = 0;
+    s.start(PROCESS, PRIORITY, 0, 0, Some(ProcessFn(run::<C>)), None, None);
+    1
+}
+
+fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
+    s.kill_by_name(ctx, PROCESS, 1);
+    for id in std::mem::take(&mut ctx.field().scripts) {
+        if s.exists(id) {
+            s.kill(ctx, id, 0);
+        }
+    }
+    ctx.field().encounters = false;
+    ctx.scene().begin(0);
+    0
+}
+
+fn check<C: EventHost>(_: &mut C, _: &mut Scheduler<C>) -> i32 {
+    0
+}
+
+fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<ProcessFn<C>> {
+    if sequence::next_sequence(s) != -1 {
+        return None;
+    }
+    let phase = ctx.field().phase;
+    match phase {
+        0 => {
+            let k = key(ctx.field().entry.field);
+            ctx.load_event_bundle(&k);
+        }
+        1 => {
+            let f = ctx.field();
+            if f.loaded < FIRST_LOAD_TICKS {
+                f.loaded += 1;
+                return None;
+            }
+            f.gradual_sky = false;
+            enter(ctx);
+            ctx.fade().fade_out_from_current(0);
+        }
+        2 => run_start_script(ctx, s),
+        3 => play_music(ctx),
+        5 => {
+            let train = (ctx.field().field, ctx.field().area) == TRAIN;
+            if !train && !ctx.fade().is_fading() {
+                ctx.fade().fade_in_from_current(FADE_IN);
+            }
+            let f = ctx.field();
+            (f.pad, f.encounters) = (true, true);
+        }
+        6 => {
+            ctx.field().gradual_sky = true;
+            return None;
+        }
+        _ => {}
+    }
+    ctx.field().phase += 1;
+    None
+}
+
+/// Load the area and place its objects.
+fn enter<C: EventHost>(ctx: &mut C) {
+    let Entry { field, area, .. } = ctx.field().entry.clone();
+    let k = key(field);
+    let same = ctx.field().field == field;
+    ctx.field().field = field;
+    ctx.field().area = area;
+    let name = format!("{k}_{area:03}");
+    // The field's texts, effects and voices.
+    if !same {
+        let sounds = format!("e{field:03}");
+        let texts = format!("{sounds}{}", ctx.language_appendix());
+        ctx.load_event_bundle(&sounds);
+        ctx.load_event_bundle(&texts);
+        ctx.load_event_text(&texts, &sounds.to_uppercase());
+    }
+    if !same && field < SKY_FIELDS {
+        match file(ctx, field, &format!("{k}.sky")).map(|d| field_files::parse_skies(&d)) {
+            Some(Ok(v)) => ctx.field().skies = v,
+            Some(Err(e)) => log::error!("sky table of field {field}: {e:#}"),
+            None => log::error!("field {field} has no sky table"),
+        }
+    }
+    let objects = file(ctx, field, &format!("{name}.f2")).map(|d| FieldObjects::parse(&d));
+    let objects = match objects {
+        Some(Ok(o)) => o,
+        Some(Err(e)) => {
+            log::error!("objects of area {name}: {e:#}");
+            FieldObjects::default()
+        }
+        None => FieldObjects::default(),
+    };
+    ctx.field().start_script = objects.start_script.clone();
+    let sky = file(ctx, field, &format!("{name}.f1")).map(|d| field_files::area_sky(&d));
+    let sky = match sky {
+        Some(Ok(i)) => i,
+        Some(Err(e)) => {
+            log::error!("area {name}: {e:#}");
+            0
+        }
+        None => 0,
+    };
+    let scene = ctx.scene();
+    scene.begin(0);
+    scene.place = Some((field, area));
+    scene.set_light_color(0, DEFAULT_LIGHT);
+    scene.set_light_dir(0, DEFAULT_LIGHT_DIR);
+    scene.set_ambient(0, DEFAULT_AMBIENT);
+    scene.set_fog_color(0, DEFAULT_FOG_COLOR);
+    scene.set_fog(0, DEFAULT_FOG);
+    let model = FieldModel { bundle: k.clone(), dir: format!("field/f/{k}"), prefab: name };
+    scene::place_area(ctx, objects, model);
+    let first = ctx.global().flag(FIRST_LOOK_FLAG);
+    let prefab = match field {
+        11 | 14 if first => "player_first",
+        11 | 14 => "player_first2",
+        _ => "player_tatoo",
+    };
+    let light = OwnLight { color: [0.0; 3], dir: [0.0; 3], ambient: [0.0; 3], ramp: PLAYER_RAMP };
+    let point = ctx.field().entry.point.clone();
+    scene::add_player(ctx, PLAYER_BUNDLE, &format!("charactor/f/{prefab}"), prefab, &point, light);
+    set_sky(ctx, sky, 0);
+}
+
+/// Use sky `index` of the field, changing over `ticks` (0 and 1 mean at once and the usual time).
+pub fn set_sky<C: ScriptProcessHost>(ctx: &mut C, index: i32, ticks: i32) {
+    let f = ctx.field();
+    if f.field >= SKY_FIELDS {
+        return;
+    }
+    let mut ticks = ticks;
+    if !f.gradual_sky && f.field < SKY_AT_ONCE_FIELDS {
+        ticks = 0;
+    }
+    if ticks == 1 {
+        ticks = SKY_CHANGE;
+    }
+    f.sky = index;
+    let Some(sky) = usize::try_from(index).ok().and_then(|i| f.skies.get(i)).copied() else {
+        return log::error!("field {} has no sky {index}", f.field);
+    };
+    if sky.filter_anime != 0 {
+        log::warn!("sky filter animation {} is not ported", sky.filter_anime);
+    }
+    let scene = ctx.scene();
+    scene.set_sky(sky.filter, sky.filter_mode);
+    scene.set_sky_alpha(0, sky.filter_alpha);
+    scene.set_fog_color(ticks, sky.fog_color.map(|v| v as f32 / 256.0));
+    scene.set_fog(ticks, sky.fog);
+    scene.set_light_dir(ticks, sky.light_dir);
+    scene.set_light_color(ticks, sky.light);
+    scene.set_ambient(ticks, sky.ambient);
+    // The player has a light of their own (kept in bytes), changed at once.
+    let bytes = |c: [f32; 3]| c.map(|v| (v * 128.0) as i32 as f32 / 128.0);
+    let player = scene.player;
+    if let Some(u) = scene.units.iter_mut().find(|u| Some(u.id) == player) {
+        u.light = Some(OwnLight {
+            color: bytes(sky.player_light),
+            dir: sky.player_light_dir,
+            ambient: bytes(sky.player_ambient),
+            ramp: PLAYER_RAMP,
+        });
+    }
+}
+
+/// Start the area's script.
+fn run_start_script<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) {
+    let (field, name) = (ctx.field().field, ctx.field().start_script.clone());
+    if name.is_empty() {
+        return;
+    }
+    let script = file(ctx, field, &format!("{}.bf", key(field))).map(|d| Script::parse(&d));
+    let script = match script {
+        Some(Ok(v)) => Rc::new(v),
+        Some(Err(e)) => return log::error!("scripts of field {field}: {e}"),
+        None => return log::error!("field {field} has no scripts"),
+    };
+    ctx.field().script = Some(script.clone());
+    start_script(ctx, s, &name);
+}
+
+/// Start the script procedure named `name`.
+pub fn start_script<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, name: &str) {
+    let Some(script) = ctx.field().script.clone() else { return };
+    let found = script.procedures.iter().position(|p| p.name.trim_end_matches('\0') == name);
+    let Some(p) = found else {
+        return log::error!("field script {name} not found");
+    };
+    if s.find_by_name(name).is_some() {
+        return;
+    }
+    if let Some(id) = script_process::start(ctx, s, SCRIPT_PRIORITY, script, p, 1) {
+        ctx.field().scripts.push(id);
+    }
+}
+
+fn play_music<C: EventHost>(ctx: &mut C) {
+    let f = ctx.field();
+    if f.music > 0x7F {
+        return log::warn!("special field music is not ported");
+    }
+    let Some(n) = sound_number(f.field, f.music) else { return };
+    if f.last_music != n {
+        fade_music_out(ctx);
+    }
+    ctx.field().last_music = n;
+    let (sounds, backend) = ctx.sounds();
+    sounds.play_music(backend, n);
+}

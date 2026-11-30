@@ -88,7 +88,7 @@ struct Modes {
 #[derive(Debug)]
 pub struct TitleScreens {
     pub ui: UiTree,
-    assets: Rc<RefCell<Assets>>,
+    pub(crate) assets: Rc<RefCell<Assets>>,
     loaded: Option<Loaded>,
     /// The menu screen and the logo screens were removed (they go separately).
     menu_gone: bool,
@@ -100,6 +100,7 @@ pub struct TitleScreens {
     pub(crate) talk: Option<crate::talk_view::TalkNodes>,
     /// The name entry screen, while it exists.
     pub(crate) names: Option<crate::name_view::NameNodes>,
+    pub(crate) place_title: Option<crate::field_view::PlaceTitle>,
     /// Sprites of language textures already read (bundle, container path).
     switched_sprites: HashMap<(String, String), Option<Vec<Sprite>>>,
 }
@@ -117,6 +118,7 @@ impl TitleScreens {
             modes: None,
             talk: None,
             names: None,
+            place_title: None,
         }
     }
 

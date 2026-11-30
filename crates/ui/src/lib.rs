@@ -6,6 +6,7 @@
 //! small operations (show or hide an object, move it, tint an image) and never sees the asset format.
 
 pub mod anim;
+pub mod clip_player;
 mod color;
 mod draw;
 pub mod font;

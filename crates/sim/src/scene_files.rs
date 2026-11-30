@@ -130,20 +130,42 @@ pub struct FieldCamera {
 }
 
 /// A keyed value: (frame, value).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Track {
-    pub keys: Vec<(f32, f32)>,
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track<const N: usize> {
+    pub keys: Vec<(f32, [f32; N])>,
 }
 
-impl Track {
+impl<const N: usize> Default for Track<N> {
+    fn default() -> Self {
+        Self { keys: Vec::new() }
+    }
+}
+
+impl<const N: usize> Track<N> {
     /// Value at `frame`, linear between keys.
-    pub fn at(&self, frame: f32) -> Option<f32> {
+    pub fn at(&self, frame: f32) -> Option<[f32; N]> {
         let i = self.keys.partition_point(|k| k.0 <= frame);
         let a = self.keys.get(i.saturating_sub(1))?;
         Some(match self.keys.get(i) {
-            Some(b) if i > 0 && b.0 > a.0 => a.1 + (b.1 - a.1) * ((frame - a.0) / (b.0 - a.0)),
+            Some(b) if i > 0 && b.0 > a.0 => {
+                let t = (frame - a.0) / (b.0 - a.0);
+                std::array::from_fn(|k| a.1[k] * (1.0 - t) + b.1[k] * t)
+            }
             _ => a.1,
         })
+    }
+
+    /// As [`at`](Self::at) for rotations: the shorter way around, normalized.
+    pub fn rotation_at(&self, frame: f32) -> Option<[f32; N]> {
+        let i = self.keys.partition_point(|k| k.0 <= frame);
+        let a = self.keys.get(i.saturating_sub(1))?;
+        let Some(b) = self.keys.get(i).filter(|b| i > 0 && b.0 > a.0) else { return Some(a.1) };
+        let t = (frame - a.0) / (b.0 - a.0);
+        let dot: f32 = a.1.iter().zip(b.1).map(|(x, y)| x * y).sum();
+        let sign = if dot < 0.0 { -1.0 } else { 1.0 };
+        let q: [f32; N] = std::array::from_fn(|k| a.1[k] * (1.0 - t) + b.1[k] * sign * t);
+        let n = q.iter().map(|v| v * v).sum::<f32>().sqrt();
+        Some(q.map(|v| v / n))
     }
 
     pub fn last_frame(&self) -> f32 {
@@ -151,16 +173,27 @@ impl Track {
     }
 }
 
-/// A motion path: only its field-of-view track is ported.
+/// A motion path.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FieldPath {
     pub name: String,
-    pub fovy: Track,
+    pub pos: Track<3>,
+    pub rot: Track<4>,
+    pub fovy: Track<1>,
+}
+
+impl FieldPath {
+    /// The frame it ends at.
+    pub fn last_frame(&self) -> f32 {
+        self.pos.last_frame().max(self.rot.last_frame()).max(self.fovy.last_frame())
+    }
 }
 
 /// What a field's object file places.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FieldObjects {
+    /// The script procedure that runs on entering.
+    pub start_script: String,
     pub cameras: Vec<FieldCamera>,
     pub paths: Vec<FieldPath>,
     pub points: Vec<Placement>,
@@ -170,13 +203,17 @@ const TABLE_CAMERAS: u32 = 4;
 const TABLE_PATHS: u32 = 9;
 const TABLE_POINTS: u32 = 10;
 const RECORD: usize = 0x24;
+const TRACK_POS: u32 = 0;
+const TRACK_ROT: u32 = 2;
 const TRACK_FOVY: u32 = 4;
 
 impl FieldObjects {
     pub fn parse(d: &[u8]) -> Result<Self> {
         ensure!(d.get(4..8) == Some(b"FLD2"), "not a field object file");
         let (tables, at) = (u32_at(d, 0x14)? as usize, u32_at(d, 0x18)? as usize);
-        let mut out = Self::default();
+        let area = u32_at(d, 0x1C)? as usize;
+        let start_script = name_at(d, u32_at(d, area + 4)? as usize)?;
+        let mut out = Self { start_script, ..Self::default() };
         for t in 0..tables {
             let o = at + 12 * t;
             let (kind, count, start) =
@@ -212,17 +249,28 @@ impl FieldObjects {
         for t in 0..u32_at(d, data)? as usize {
             let o = data + 4 + 8 * t;
             let (kind, at) = (u32_at(d, o)?, u32_at(d, o + 4)? as usize);
-            if kind != TRACK_FOVY {
-                log::warn!("path {}: track {kind} is not ported", path.name);
-                continue;
-            }
-            let n = u32_at(d, at)? as usize;
-            let (values, frames) = (u32_at(d, at + 4)? as usize, u32_at(d, at + 8)? as usize);
-            for k in 0..n {
-                path.fovy.keys.push((u32_at(d, frames + 4 * k)? as f32, f32_at(d, values + 4 * k)?));
+            match kind {
+                TRACK_POS => path.pos = Self::track(d, at)?,
+                TRACK_ROT => path.rot = Self::track(d, at)?,
+                TRACK_FOVY => path.fovy = Self::track(d, at)?,
+                _ => log::warn!("path {}: track {kind} is not ported", path.name),
             }
         }
         Ok(path)
+    }
+
+    fn track<const N: usize>(d: &[u8], at: usize) -> Result<Track<N>> {
+        let n = u32_at(d, at)? as usize;
+        let (values, frames) = (u32_at(d, at + 4)? as usize, u32_at(d, at + 8)? as usize);
+        let mut t = Track::default();
+        for k in 0..n {
+            let mut v = [0.0; N];
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = f32_at(d, values + 4 * (N * k + i))?;
+            }
+            t.keys.push((u32_at(d, frames + 4 * k)? as f32, v));
+        }
+        Ok(t)
     }
 }
 
@@ -232,10 +280,10 @@ mod tests {
 
     #[test]
     fn tracks_are_linear_and_hold_at_their_ends() {
-        let t = Track { keys: vec![(0.0, 1.0), (10.0, 3.0)] };
-        assert_eq!(t.at(0.0), Some(1.0));
-        assert_eq!(t.at(5.0), Some(2.0));
-        assert_eq!(t.at(12.0), Some(3.0));
+        let t = Track { keys: vec![(0.0, [1.0]), (10.0, [3.0])] };
+        assert_eq!(t.at(0.0), Some([1.0]));
+        assert_eq!(t.at(5.0), Some([2.0]));
+        assert_eq!(t.at(12.0), Some([3.0]));
         assert_eq!(t.last_frame(), 10.0);
     }
 

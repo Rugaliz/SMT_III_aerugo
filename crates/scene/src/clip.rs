@@ -8,12 +8,14 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
 /// Class ids of the animated components.
+const CLASS_OBJECT: u64 = 1;
 const CLASS_TRANSFORM: u64 = 4;
 const CLASS_SKINNED_MESH: u64 = 137;
 /// Attribute numbers of a transform's parts.
 const ATTRIBUTE_POSITION: u64 = 1;
 const ATTRIBUTE_ROTATION: u64 = 2;
 const ATTRIBUTE_SCALE: u64 = 3;
+const ATTRIBUTE_EULER: u64 = 4;
 
 /// CRC-32 (IEEE), as used for the binding hashes.
 pub fn crc32(data: &[u8]) -> u32 {
@@ -32,7 +34,11 @@ pub fn crc32(data: &[u8]) -> u32 {
 pub enum Property {
     Position,
     Rotation,
+    /// Angles about the axes, with the order they apply in.
+    Euler(u8),
     Scale,
+    /// Whether the object is active.
+    Active,
     /// Weight of the blend shape whose name hashes to this.
     BlendShape(u32),
     /// Something else: one curve that is not applied.
@@ -40,11 +46,17 @@ pub enum Property {
 }
 
 impl Property {
+    /// The same part of the object.
+    pub fn same(self, other: Self) -> bool {
+        let rotation = |p| matches!(p, Self::Rotation | Self::Euler(_));
+        self == other || rotation(self) && rotation(other)
+    }
+
     fn curves(self) -> usize {
         match self {
-            Property::Position | Property::Scale => 3,
+            Property::Position | Property::Scale | Property::Euler(_) => 3,
             Property::Rotation => 4,
-            Property::BlendShape(_) | Property::Other => 1,
+            Property::BlendShape(_) | Property::Active | Property::Other => 1,
         }
     }
 }
@@ -145,6 +157,10 @@ impl Clip {
                 (CLASS_TRANSFORM, ATTRIBUTE_POSITION) => Property::Position,
                 (CLASS_TRANSFORM, ATTRIBUTE_ROTATION) => Property::Rotation,
                 (CLASS_TRANSFORM, ATTRIBUTE_SCALE) => Property::Scale,
+                (CLASS_TRANSFORM, ATTRIBUTE_EULER) => {
+                    Property::Euler(b["customType"].as_u64().unwrap_or(0) as u8)
+                }
+                (CLASS_OBJECT, _) => Property::Active,
                 (CLASS_TRANSFORM, a) => bail!("transform attribute {a} is not supported"),
                 (CLASS_SKINNED_MESH, a) => Property::BlendShape(a as u32),
                 _ => Property::Other,

@@ -47,6 +47,9 @@ pub struct SurfaceParams {
     pub emission: [f32; 4],
     pub toon: [f32; 4],
     pub all: [f32; 4],
+    pub ramp_color: [f32; 4],
+    pub ramp_st: [f32; 4],
+    pub ramp: [f32; 4],
 }
 
 /// How a surface is rasterized and blended. Blend factors and the operation use the assets' numbers.
@@ -71,7 +74,7 @@ pub struct SurfaceDraw {
     pub params: SurfaceParams,
     pub state: SurfaceState,
     /// Main texture and toon ramps (white where missing).
-    pub textures: [Option<TextureId>; 2],
+    pub textures: [Option<TextureId>; 3],
 }
 
 /// Depth of field.
@@ -820,7 +823,7 @@ impl Gfx {
             let at = i * stride as usize;
             self.write_scene_buffer(2, at, bytemuck::bytes_of(&d.params))?;
             let tex = |t: Option<TextureId>| t.map_or(Source::None, Source::Texture);
-            let set = self.texture_set([tex(d.textures[0]), tex(d.textures[1]), Source::None])?;
+            let set = self.texture_set([tex(d.textures[0]), tex(d.textures[1]), tex(d.textures[2])])?;
             out.surfaces.push(PreparedSurface {
                 pipeline: self.surface_pipeline(d.state)?,
                 set,

@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use crate::field;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::script::Script;
 use crate::script_process::{self, EVENT_SCRIPT_PRIORITY, ScriptProcessHost};
@@ -64,11 +65,10 @@ fn start<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _back: bool, data: Opt
     1
 }
 
-/// Leaving: the original returns to the field here, which is not ported yet.
-fn end<C: EventHost>(ctx: &mut C, _: &mut Scheduler<C>) -> i32 {
+/// Leaving: on to the field the event leads to.
+fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
     ctx.scene().begin(0);
-    log::info!("leaving an event: the field is not ported yet");
-    0
+    field::after_event(ctx, s)
 }
 
 fn check<C: EventHost>(_: &mut C, _: &mut Scheduler<C>) -> i32 {

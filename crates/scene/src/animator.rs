@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::clip::{Clip, Property, crc32};
-use crate::math::{Quat, Vec3, lerp3, quat_nlerp, quat_normalize};
+use crate::math::{Quat, Vec3, lerp3, quat_euler, quat_nlerp, quat_normalize};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StateDef {
@@ -85,6 +85,9 @@ pub trait Target {
     /// The object's own (unanimated) transform.
     fn rest(&self, object: usize) -> (Vec3, Quat, Vec3);
     fn set_local(&mut self, object: usize, pose: (Vec3, Quat, Vec3));
+    /// Whether the object starts active.
+    fn rest_active(&self, object: usize) -> bool;
+    fn set_active(&mut self, object: usize, active: bool);
     /// The blend shape's current and unanimated weight.
     fn shape(&self, object: usize, shape: u32) -> Option<(f32, f32)>;
     fn set_shape(&mut self, object: usize, shape: u32, weight: f32);
@@ -202,6 +205,16 @@ fn apply_clip(target: &mut impl Target, clip: &Clip, t: f32, k: f32) {
                 let q = quat_normalize([v(0), v(1), v(2), v(3)]);
                 r = if k >= 1.0 { q } else { quat_nlerp(r, q, k) };
             }
+            Property::Euler(order) => {
+                let q = quat_euler([v(0), v(1), v(2)], order);
+                r = if k >= 1.0 { q } else { quat_nlerp(r, q, k) };
+            }
+            Property::Active => {
+                if k >= 0.5 {
+                    target.set_active(o, v(0) >= 0.5);
+                }
+                continue;
+            }
             Property::Scale => s = lerp3(s, [v(0), v(1), v(2)], k),
             Property::BlendShape(shape) => {
                 if let Some((w, _)) = target.shape(o, shape) {
@@ -218,7 +231,7 @@ fn apply_clip(target: &mut impl Target, clip: &Clip, t: f32, k: f32) {
 /// Fade the properties only `old` drives back to the objects' own values.
 fn fade_missing(target: &mut impl Target, old: &Clip, new: &Clip, k: f32) {
     for b in &old.bindings {
-        if new.bindings.iter().any(|n| n.path == b.path && n.property == b.property) {
+        if new.bindings.iter().any(|n| n.path == b.path && n.property.same(b.property)) {
             continue;
         }
         let Some(o) = target.object(b.path) else { continue };
@@ -226,7 +239,14 @@ fn fade_missing(target: &mut impl Target, old: &Clip, new: &Clip, k: f32) {
         let rest = target.rest(o);
         match b.property {
             Property::Position => p = lerp3(p, rest.0, k),
-            Property::Rotation => r = quat_nlerp(r, rest.1, k),
+            Property::Rotation | Property::Euler(_) => r = quat_nlerp(r, rest.1, k),
+            Property::Active => {
+                if k >= 0.5 {
+                    let active = target.rest_active(o);
+                    target.set_active(o, active);
+                }
+                continue;
+            }
             Property::Scale => s = lerp3(s, rest.2, k),
             Property::BlendShape(shape) => {
                 if let Some((w, rest)) = target.shape(o, shape) {

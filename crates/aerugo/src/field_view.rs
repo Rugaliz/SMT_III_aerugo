@@ -1,0 +1,81 @@
+//! What the field shows on the interface: the title of a place on entering it.
+
+use aerugo_sim::field::FieldView;
+use aerugo_ui::NodeId;
+use aerugo_ui::load_sprites;
+use aerugo_ui::localize::LANGUAGE_TAGS;
+
+use crate::title_view::TitleScreens;
+
+const BUNDLE: &str = "common";
+const DIR: &str = "dds3data/UI";
+const PREFAB: &str = "fldName";
+/// The card for places entered for the first time, and the one for a few fields of their own.
+const FIRST: &str = "fareain_1st";
+const FIRST_SPECIAL: &str = "fareain_1st_amara";
+const CARDS: [&str; 3] = ["fareain_2nd", FIRST, FIRST_SPECIAL];
+/// The images that show the name.
+const NAMES: [&str; 2] = ["areaname", "areaname_g"];
+
+/// The place title's objects.
+#[derive(Clone, Copy, Debug)]
+pub struct PlaceTitle {
+    root: NodeId,
+    card: Option<NodeId>,
+}
+
+impl FieldView for TitleScreens {
+    fn create_place_title(&mut self) -> bool {
+        self.destroy_place_title();
+        let Some(root) = self.instantiate(BUNDLE, DIR, PREFAB) else { return false };
+        for name in CARDS {
+            if let Some(n) = self.ui.child(root, name) {
+                self.ui.set_active(n, false);
+            }
+        }
+        self.place_title = Some(PlaceTitle { root, card: None });
+        true
+    }
+
+    fn set_place_title(&mut self, place: i32, special: bool) {
+        let Some(t) = self.place_title else { return };
+        let card = self.ui.child(t.root, if special { FIRST_SPECIAL } else { FIRST });
+        self.place_title = Some(PlaceTitle { card, ..t });
+        let tag = LANGUAGE_TAGS[self.language()].to_lowercase();
+        let bundle = format!("ui_tex_{tag}");
+        let path =
+            format!("Assets/AssetBundle/AssetData/dds3data/UI/tex_{tag}/areain/areain1st_{place:03}.png");
+        let sprites = {
+            let mut a = self.assets.borrow_mut();
+            a.bundle(&bundle).and_then(|ar| load_sprites(ar, &bundle, &path))
+        };
+        let sprite = match sprites.map(|s| s.into_iter().next()) {
+            Ok(Some(s)) => s,
+            Ok(None) => return log::warn!("place title {place} has no picture"),
+            Err(e) => return log::warn!("place title {place}: {e:#}"),
+        };
+        for name in NAMES {
+            if let Some(n) = card.and_then(|c| self.ui.child(c, name)) {
+                self.ui.set_sprite(n, sprite.clone());
+                self.ui.set_native_size(n);
+            }
+        }
+    }
+
+    fn play_place_title(&mut self) {
+        if let Some(card) = self.place_title.and_then(|t| t.card) {
+            self.ui.set_active(card, true);
+            self.ui.play_clip(card, FIRST);
+        }
+    }
+
+    fn place_title_playing(&self) -> bool {
+        self.place_title.and_then(|t| t.card).is_some_and(|c| self.ui.clip_playing(c))
+    }
+
+    fn destroy_place_title(&mut self) {
+        if let Some(t) = self.place_title.take() {
+            self.ui.destroy(t.root);
+        }
+    }
+}
