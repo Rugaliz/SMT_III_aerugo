@@ -1,5 +1,6 @@
-//! UI animation: clips that drive image colors, rectangle positions, group alpha and object activity, and the
-//! animator component that plays them.
+//! UI animation: clips that drive image and text colors, rectangle positions, scales, group alpha and object
+//! activity, and the
+//! animator component that plays them through its controller's states and transitions.
 //!
 //! A clip stores curves in three groups, in this binding order: streamed (piecewise cubic segments), dense
 //! (sampled frames, not supported: no UI clip uses them) and constant. Each curve is bound to a property of an object below the animator by two
@@ -30,10 +31,11 @@ pub enum ColorChannel {
 }
 
 impl ColorChannel {
-    fn from_hash(h: u32) -> Option<Self> {
-        [("m_Color.r", Self::R), ("m_Color.g", Self::G), ("m_Color.b", Self::B), ("m_Color.a", Self::A)]
+    /// The channel of color property `name` whose hash is `h`.
+    fn from_hash(name: &str, h: u32) -> Option<Self> {
+        [("r", Self::R), ("g", Self::G), ("b", Self::B), ("a", Self::A)]
             .into_iter()
-            .find(|(n, _)| crc32(n.as_bytes()) == h)
+            .find(|(n, _)| crc32(format!("{name}.{n}").as_bytes()) == h)
             .map(|(_, c)| c)
     }
 }
@@ -42,6 +44,9 @@ impl ColorChannel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Property {
     ImageColor(ColorChannel),
+    TextColor(ColorChannel),
+    /// Local scale along an axis (0..3).
+    Scale(u8),
     AnchoredX,
     AnchoredY,
     GroupAlpha,
@@ -50,22 +55,31 @@ pub enum Property {
 
 /// Unity class ids of the animated components.
 const CLASS_GAME_OBJECT: u64 = 1;
+const CLASS_TRANSFORM: u64 = 4;
 const CLASS_MONO_BEHAVIOUR: u64 = 114;
 const CLASS_RECT_TRANSFORM: u64 = 224;
 const CLASS_CANVAS_GROUP: u64 = 225;
+/// Attribute number (not a hash) of a transform's scale: one binding for three curves.
+const ATTRIBUTE_SCALE: u32 = 3;
 
 impl Property {
-    /// The property bound by class id `class` and attribute hash `attr`.
-    fn from_binding(class: u64, attr: u32) -> Option<Self> {
+    /// The properties (one per curve) bound by class id `class` and attribute hash `attr`.
+    fn from_binding(class: u64, attr: u32) -> Option<Vec<Self>> {
         let is = |name: &str| crc32(name.as_bytes()) == attr;
-        match class {
-            CLASS_MONO_BEHAVIOUR => ColorChannel::from_hash(attr).map(Self::ImageColor),
+        let one = match class {
+            CLASS_TRANSFORM if attr == ATTRIBUTE_SCALE => {
+                return Some((0..3).map(Self::Scale).collect());
+            }
+            CLASS_MONO_BEHAVIOUR => ColorChannel::from_hash("m_Color", attr)
+                .map(Self::ImageColor)
+                .or_else(|| ColorChannel::from_hash("m_fontColor", attr).map(Self::TextColor)),
             CLASS_RECT_TRANSFORM if is("m_AnchoredPosition.x") => Some(Self::AnchoredX),
             CLASS_RECT_TRANSFORM if is("m_AnchoredPosition.y") => Some(Self::AnchoredY),
             CLASS_CANVAS_GROUP if is("m_Alpha") => Some(Self::GroupAlpha),
             CLASS_GAME_OBJECT if is("m_IsActive") => Some(Self::Active),
             _ => None,
-        }
+        };
+        one.map(|p| vec![p])
     }
 }
 
@@ -143,11 +157,11 @@ impl AnimClip {
             let attr = b["attribute"].as_u64().context("attribute")? as u32;
             let path = b["path"].as_u64().context("path")? as u32;
             let class = b["typeID"].as_u64().context("binding class")?;
-            let Some(property) = Property::from_binding(class, attr) else {
+            let Some(properties) = Property::from_binding(class, attr) else {
                 bail!("animated property {attr:#x} of class {class} is not supported");
             };
             ensure!(b["isPPtrCurve"].as_u64() == Some(0), "object reference curves are not supported");
-            bindings.push(Binding { path, property });
+            bindings.extend(properties.into_iter().map(|property| Binding { path, property }));
         }
         ensure!(
             bindings.len() == curve_count + dense_curves + constants.len(),
@@ -190,16 +204,85 @@ impl AnimClip {
     }
 }
 
-/// An animator with a single state playing one clip (the only kind the UI uses).
+/// Kind of an animator parameter (only integers are used by the interface's controllers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamKind {
+    Int,
+}
+
+/// An animator parameter: name hash and default value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    pub name: u32,
+    pub kind: ParamKind,
+    pub default: i32,
+}
+
+/// Comparison of a transition condition (the engine's condition modes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CondMode {
+    Greater,
+    Less,
+    Equals,
+    NotEqual,
+}
+
+/// One transition condition: parameter index, comparison and threshold.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Condition {
+    pub param: usize,
+    pub mode: CondMode,
+    pub threshold: f32,
+}
+
+/// A transition to state `dest` when every condition holds (and, with an exit time, once the state has played
+/// that far).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Transition {
+    pub dest: usize,
+    pub conditions: Vec<Condition>,
+    /// Normalized time the source state must reach first.
+    pub exit_time: Option<f32>,
+    /// Seconds (or normalized) of cross-fade; only instant transitions are played as written.
+    pub duration: f32,
+    /// Normalized time the destination starts at.
+    pub offset: f32,
+    pub can_transition_to_self: bool,
+}
+
+/// One state: its motion (none for an empty state), speed and outgoing transitions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StateDef {
+    pub name: u32,
+    pub speed: f32,
+    pub clip: Option<AnimClip>,
+    /// Index into the controller's bindings of each of the clip's bindings.
+    pub binding_index: Vec<usize>,
+    /// Properties the motion does not animate go back to their values from before the animator ran.
+    pub write_defaults: bool,
+    pub transitions: Vec<Transition>,
+}
+
+/// An animator controller with one layer: parameters, states, transitions from any state, and every property
+/// its clips animate.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnimatorDef {
-    /// Name hash of the state.
-    pub state: u32,
-    pub speed: f32,
-    pub clip: AnimClip,
+    pub params: Vec<Param>,
+    pub states: Vec<StateDef>,
+    pub any_state: Vec<Transition>,
+    pub default_state: usize,
+    pub bindings: Vec<Binding>,
     /// Keep the playing state when disabled (else re-enabling starts the default state over).
     pub keep_state_on_disable: bool,
     pub enabled: bool,
+}
+
+fn u64_of(v: &Value, what: &str) -> Result<u64> {
+    v.as_u64().with_context(|| what.to_string())
+}
+
+fn flag(v: &Value) -> bool {
+    v.as_bool().unwrap_or_else(|| v.as_u64().is_some_and(|x| x != 0))
 }
 
 impl AnimatorDef {
@@ -209,25 +292,114 @@ impl AnimatorDef {
         let layers = c["m_LayerArray"].as_array().context("layers")?;
         let machines = c["m_StateMachineArray"].as_array().context("state machines")?;
         ensure!(layers.len() == 1 && machines.len() == 1, "only single-layer controllers are supported");
+        let mut params = Vec::new();
+        let values = c["m_Values"]["data"]["m_ValueArray"].as_array().context("parameters")?;
+        let ints = c["m_DefaultValues"]["data"]["m_IntValues"].as_array().context("int defaults")?;
+        for p in values {
+            // Value types: 3 is an integer.
+            ensure!(u64_of(&p["m_Type"], "parameter type")? == 3, "only integer parameters are supported");
+            let index = u64_of(&p["m_Index"], "parameter index")? as usize;
+            params.push(Param {
+                name: u64_of(&p["m_ID"], "parameter name")? as u32,
+                kind: ParamKind::Int,
+                default: ints.get(index).and_then(Value::as_i64).context("int default")? as i32,
+            });
+        }
+        let transition = |t: &Value| -> Result<Transition> {
+            let d = &t["data"];
+            let mut conditions = Vec::new();
+            for cond in d["m_ConditionConstantArray"].as_array().context("conditions")? {
+                let cd = &cond["data"];
+                let id = u64_of(&cd["m_EventID"], "condition parameter")? as u32;
+                let param =
+                    params.iter().position(|p| p.name == id).context("condition on unknown parameter")?;
+                let mode = match u64_of(&cd["m_ConditionMode"], "condition mode")? {
+                    3 => CondMode::Greater,
+                    4 => CondMode::Less,
+                    6 => CondMode::Equals,
+                    7 => CondMode::NotEqual,
+                    m => bail!("condition mode {m} is not supported"),
+                };
+                conditions.push(Condition { param, mode, threshold: f32_of(&cd["m_EventThreshold"])? });
+            }
+            Ok(Transition {
+                dest: u64_of(&d["m_DestinationState"], "destination")? as usize,
+                conditions,
+                exit_time: flag(&d["m_HasExitTime"]).then(|| f32_of(&d["m_ExitTime"])).transpose()?,
+                duration: f32_of(&d["m_TransitionDuration"])?,
+                offset: f32_of(&d["m_TransitionOffset"])?,
+                can_transition_to_self: flag(&d["m_CanTransitionToSelf"]),
+            })
+        };
         let sm = &machines[0]["data"];
-        let states = sm["m_StateConstantArray"].as_array().context("states")?;
-        let default = sm["m_DefaultState"].as_u64().context("default state")? as usize;
-        let st = &states.get(default).context("default state index")?["data"];
-        let trees = st["m_BlendTreeConstantArray"].as_array().context("blend trees")?;
-        ensure!(trees.len() == 1, "only single-motion states are supported");
-        let nodes = trees[0]["data"]["m_NodeArray"].as_array().context("blend nodes")?;
-        ensure!(nodes.len() == 1, "blend trees are not supported");
-        let clip_id = nodes[0]["data"]["m_ClipID"].as_u64().context("clip id")? as usize;
-        let clip = AnimClip::load(clips.get(clip_id).context("clip index")?)?;
+        let mut bindings: Vec<Binding> = Vec::new();
+        let mut states = Vec::new();
+        for st in sm["m_StateConstantArray"].as_array().context("states")? {
+            let st = &st["data"];
+            let trees = st["m_BlendTreeConstantArray"].as_array().context("blend trees")?;
+            let clip = match trees.as_slice() {
+                [] => None,
+                [t] => {
+                    let nodes = t["data"]["m_NodeArray"].as_array().context("blend nodes")?;
+                    ensure!(nodes.len() == 1, "blend trees are not supported");
+                    let clip_id = u64_of(&nodes[0]["data"]["m_ClipID"], "clip id")? as usize;
+                    Some(AnimClip::load(clips.get(clip_id).context("clip index")?)?)
+                }
+                _ => bail!("only single-motion states are supported"),
+            };
+            let mut binding_index = Vec::new();
+            for b in clip.iter().flat_map(|c| &c.bindings) {
+                let i = bindings.iter().position(|x| x == b).unwrap_or_else(|| {
+                    bindings.push(*b);
+                    bindings.len() - 1
+                });
+                binding_index.push(i);
+            }
+            states.push(StateDef {
+                name: u64_of(&st["m_NameID"], "state name")? as u32,
+                speed: f32_of(&st["m_Speed"])?,
+                clip,
+                binding_index,
+                write_defaults: flag(&st["m_WriteDefaultValues"]),
+                transitions: st["m_TransitionConstantArray"]
+                    .as_array()
+                    .context("transitions")?
+                    .iter()
+                    .map(transition)
+                    .collect::<Result<_>>()?,
+            });
+        }
+        let any_state = sm["m_AnyStateTransitionConstantArray"]
+            .as_array()
+            .context("any-state transitions")?
+            .iter()
+            .map(transition)
+            .collect::<Result<Vec<_>>>()?;
+        let default_state = u64_of(&sm["m_DefaultState"], "default state")? as usize;
+        ensure!(default_state < states.len(), "default state index");
+        ensure!(
+            states.iter().flat_map(|s| &s.transitions).chain(&any_state).all(|t| t.dest < states.len()),
+            "transition to a missing state"
+        );
         Ok(Self {
-            state: st["m_NameID"].as_u64().context("state name")? as u32,
-            speed: f32_of(&st["m_Speed"])?,
-            clip,
+            params,
+            states,
+            any_state,
+            default_state,
+            bindings,
             keep_state_on_disable: animator["m_KeepAnimatorControllerStateOnDisable"]
                 .as_bool()
                 .unwrap_or(false),
             enabled: animator["m_Enabled"].as_u64() != Some(0),
         })
+    }
+
+    pub fn param(&self, name_hash: u32) -> Option<usize> {
+        self.params.iter().position(|p| p.name == name_hash)
+    }
+
+    pub fn state_index(&self, name_hash: u32) -> Option<usize> {
+        self.states.iter().position(|s| s.name == name_hash)
     }
 }
 
@@ -236,48 +408,141 @@ impl AnimatorDef {
 pub struct AnimatorState {
     pub def: std::rc::Rc<AnimatorDef>,
     pub enabled: bool,
+    pub state: usize,
     /// Seconds played in the current state.
     pub elapsed: f32,
+    pub ints: Vec<i32>,
+    /// Values of every bound property from before the animator first wrote them.
+    pub defaults: Option<Vec<f32>>,
 }
 
 impl AnimatorState {
     pub fn new(def: std::rc::Rc<AnimatorDef>) -> Self {
         let enabled = def.enabled;
-        Self { def, enabled, elapsed: 0.0 }
+        let ints = def.params.iter().map(|p| p.default).collect();
+        Self { state: def.default_state, def, enabled, elapsed: 0.0, ints, defaults: None }
+    }
+
+    /// Back to the default state from its start, with the parameters at their defaults.
+    pub fn reset(&mut self) {
+        self.state = self.def.default_state;
+        self.elapsed = 0.0;
+        self.ints = self.def.params.iter().map(|p| p.default).collect();
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
         if enabled && !self.enabled && !self.def.keep_state_on_disable {
             // Re-enabled without keeping its state: the default state starts over.
-            self.elapsed = 0.0;
+            self.reset();
         }
         self.enabled = enabled;
     }
 
     /// Start state `name_hash` at normalized time `t`.
     pub fn play(&mut self, name_hash: u32, t: f32) {
-        if name_hash != self.def.state {
+        let Some(i) = self.def.state_index(name_hash) else {
             log::warn!("animator has no state {name_hash:#x}");
             return;
-        }
-        self.elapsed = t * (self.def.clip.stop - self.def.clip.start);
+        };
+        self.enter(i, t);
     }
 
+    fn enter(&mut self, state: usize, t: f32) {
+        self.state = state;
+        self.elapsed = self.def.states[state].clip.as_ref().map_or(0.0, |c| t * (c.stop - c.start));
+    }
+
+    pub fn int(&self, name_hash: u32) -> Option<i32> {
+        self.def.param(name_hash).map(|i| self.ints[i])
+    }
+
+    pub fn set_int(&mut self, name_hash: u32, v: i32) {
+        match self.def.param(name_hash) {
+            Some(i) => self.ints[i] = v,
+            None => log::warn!("animator has no parameter {name_hash:#x}"),
+        }
+    }
+
+    /// Normalized time of the current state (0 at its start, 1 after one length).
+    fn normalized_time(&self) -> f32 {
+        match &self.def.states[self.state].clip {
+            Some(c) if c.stop > c.start => self.elapsed / (c.stop - c.start),
+            _ => 0.0,
+        }
+    }
+
+    fn holds(&self, t: &Transition) -> bool {
+        let time_ok = t.exit_time.is_none_or(|e| self.normalized_time() >= e);
+        time_ok
+            && t.conditions.iter().all(|c| {
+                let v = self.ints[c.param] as f32;
+                match c.mode {
+                    CondMode::Greater => v > c.threshold,
+                    CondMode::Less => v < c.threshold,
+                    CondMode::Equals => v == c.threshold,
+                    CondMode::NotEqual => v != c.threshold,
+                }
+            })
+    }
+
+    /// Take the first transition that holds: from any state first, then from the current state.
+    fn transition(&mut self) {
+        let def = self.def.clone();
+        let any = def.any_state.iter().filter(|t| t.can_transition_to_self || t.dest != self.state);
+        let own = def.states[self.state].transitions.iter();
+        if let Some(t) = any.chain(own).find(|t| self.holds(t)) {
+            if t.duration > 0.0 {
+                log::warn!("animator cross-fades are not supported yet; switching at once");
+            }
+            self.enter(t.dest, t.offset);
+        }
+    }
+
+    /// One update: transitions, then the current state's time.
     pub fn advance(&mut self, dt: f32) {
         if self.enabled {
-            self.elapsed += dt * self.def.speed;
+            self.transition();
+            self.elapsed += dt * self.def.states[self.state].speed;
         }
     }
 
-    /// Current values of every binding.
-    pub fn sample(&self) -> Vec<f32> {
-        self.def.clip.sample(self.def.clip.time_at(self.elapsed))
+    /// The value to write to each of the controller's bindings (`None`: leave it as it is).
+    pub fn sample(&self) -> Vec<Option<f32>> {
+        let st = &self.def.states[self.state];
+        let mut out: Vec<Option<f32>> = match (&self.defaults, st.write_defaults) {
+            (Some(d), true) => d.iter().copied().map(Some).collect(),
+            _ => vec![None; self.def.bindings.len()],
+        };
+        if let Some(c) = &st.clip {
+            for (&i, v) in st.binding_index.iter().zip(c.sample(c.time_at(self.elapsed))) {
+                out[i] = Some(v);
+            }
+        }
+        out
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bindings_name_their_properties() {
+        let hash = |n: &str| crc32(n.as_bytes());
+        assert_eq!(
+            Property::from_binding(CLASS_TRANSFORM, ATTRIBUTE_SCALE),
+            Some(vec![Property::Scale(0), Property::Scale(1), Property::Scale(2)])
+        );
+        assert_eq!(
+            Property::from_binding(CLASS_MONO_BEHAVIOUR, hash("m_fontColor.a")),
+            Some(vec![Property::TextColor(ColorChannel::A)])
+        );
+        assert_eq!(
+            Property::from_binding(CLASS_MONO_BEHAVIOUR, hash("m_Color.g")),
+            Some(vec![Property::ImageColor(ColorChannel::G)])
+        );
+        assert_eq!(Property::from_binding(CLASS_TRANSFORM, 1), None);
+    }
 
     #[test]
     fn crc_of_binding_names() {

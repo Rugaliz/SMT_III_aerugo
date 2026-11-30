@@ -1,0 +1,509 @@
+//! Models: prefab hierarchies with their meshes, materials and animations, and posed instances of them.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use aerugo_unity::{Archive, ObjRef, ReadOpts};
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+
+use crate::animator::{Animator, Controller, Target};
+use crate::clip::{Clip, FloatCurve, crc32};
+use crate::math::{Mat4, Quat, Vec3};
+use crate::mesh::Mesh;
+
+/// A texture asset: the serialized file holding it and its id there.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TextureRef {
+    pub file: String,
+    pub path_id: i64,
+}
+
+/// Render queue of materials that do not set one.
+const GEOMETRY_QUEUE: i32 = 2000;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Material {
+    pub name: String,
+    pub queue: i32,
+    pub keywords: Vec<String>,
+    floats: HashMap<String, f32>,
+    colors: HashMap<String, [f32; 4]>,
+    /// Texture, scale and offset by property.
+    pub textures: HashMap<String, (TextureRef, [f32; 4])>,
+}
+
+impl Material {
+    pub fn float(&self, name: &str) -> Option<f32> {
+        self.floats.get(name).copied()
+    }
+
+    pub fn set_float(&mut self, name: &str, v: f32) {
+        self.floats.insert(name.to_string(), v);
+    }
+
+    pub fn color(&self, name: &str) -> Option<[f32; 4]> {
+        self.colors.get(name).copied()
+    }
+
+    pub fn has_keyword(&self, k: &str) -> bool {
+        self.keywords.iter().any(|x| x == k)
+    }
+}
+
+/// A mesh drawn by an object.
+#[derive(Clone, Debug)]
+pub struct Renderer {
+    pub mesh: usize,
+    /// Material of each sub-mesh.
+    pub materials: Vec<usize>,
+    /// Bones (object indices); empty for rigid meshes.
+    pub bones: Vec<Option<usize>>,
+    /// Initial blend shape weights.
+    pub shape_weights: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub active: bool,
+    pub position: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+    pub renderer: Option<Renderer>,
+    /// Material float curves that play on their own: (property, curve).
+    pub material_curves: Vec<(String, FloatCurve)>,
+    /// Textures shown one after another.
+    pub flip_images: Vec<TextureRef>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Model {
+    pub name: String,
+    pub nodes: Vec<Node>,
+    pub meshes: Vec<Rc<Mesh>>,
+    pub materials: Vec<Material>,
+    /// Animators: object and controller.
+    pub animators: Vec<(usize, Rc<Controller>)>,
+}
+
+struct Loader<'a> {
+    ar: &'a Archive,
+    node: usize,
+    file: String,
+    externals: Vec<String>,
+    model: Model,
+    /// Asset ids already loaded.
+    meshes: HashMap<i64, usize>,
+    materials: HashMap<i64, usize>,
+    /// Object index by transform id.
+    transforms: HashMap<i64, usize>,
+    /// Skinned renderers' bone transform ids, resolved at the end.
+    bones: Vec<(usize, Vec<i64>)>,
+}
+
+const OPTS: ReadOpts = ReadOpts { max_array: usize::MAX, max_bytes: 0, max_string: usize::MAX };
+
+fn local(v: &Value) -> Option<i64> {
+    let id = v["m_PathID"].as_i64()?;
+    (id != 0 && v["m_FileID"].as_i64() == Some(0)).then_some(id)
+}
+
+fn num(v: &Value, k: &str) -> Result<f32> {
+    v[k].as_f64().map(|f| f as f32).with_context(|| format!("field {k}"))
+}
+
+fn vec3(v: &Value) -> Result<Vec3> {
+    Ok([num(v, "x")?, num(v, "y")?, num(v, "z")?])
+}
+
+fn rgba(v: &Value) -> Result<[f32; 4]> {
+    Ok([num(v, "r")?, num(v, "g")?, num(v, "b")?, num(v, "a")?])
+}
+
+/// Elements of a list, whichever way the reader stored it.
+fn list(v: &Value) -> &[Value] {
+    v.as_array().or_else(|| v["items"].as_array()).map_or(&[], Vec::as_slice)
+}
+
+impl Model {
+    /// Load the prefab at asset path `path` of `ar`.
+    pub fn load(ar: &Archive, path: &str) -> Result<Model> {
+        let want = path.to_lowercase();
+        let (_, root) = ar
+            .container
+            .iter()
+            .find(|(p, _)| p.to_lowercase() == want)
+            .with_context(|| format!("no prefab {path}"))?;
+        let node = root.node;
+        let sf = ar.serialized(node)?;
+        let externals =
+            sf.externals.iter().map(|e| e.path.rsplit('/').next().unwrap_or(&e.path).to_string()).collect();
+        let mut l = Loader {
+            ar,
+            node,
+            file: ar.bundle.nodes[node].path.clone(),
+            externals,
+            model: Model::default(),
+            meshes: HashMap::new(),
+            materials: HashMap::new(),
+            transforms: HashMap::new(),
+            bones: Vec::new(),
+        };
+        l.game_object(root.path_id, None)?;
+        for (o, ids) in std::mem::take(&mut l.bones) {
+            let bones: Vec<Option<usize>> = ids.iter().map(|id| l.transforms.get(id).copied()).collect();
+            if let Some(r) = &mut l.model.nodes[o].renderer {
+                r.bones = bones;
+            }
+        }
+        l.model.name = l.model.nodes.first().map(|n| n.name.clone()).unwrap_or_default();
+        Ok(l.model)
+    }
+
+    /// The object's path below `root`, as bindings name it.
+    fn path_below(&self, root: usize, mut o: usize) -> Option<String> {
+        let mut parts = Vec::new();
+        while o != root {
+            parts.push(self.nodes[o].name.as_str());
+            o = self.nodes[o].parent?;
+        }
+        parts.reverse();
+        Some(parts.join("/"))
+    }
+}
+
+impl Loader<'_> {
+    fn read(&self, id: i64) -> Result<(String, Value)> {
+        let (c, v, _) = self.ar.read(ObjRef { node: self.node, path_id: id }, OPTS)?;
+        Ok((c, v))
+    }
+
+    fn texture_ref(&self, v: &Value) -> Option<TextureRef> {
+        let path_id = v["m_PathID"].as_i64().filter(|&i| i != 0)?;
+        let file = match v["m_FileID"].as_i64()? {
+            0 => self.file.clone(),
+            n => self.externals.get(n as usize - 1)?.clone(),
+        };
+        Some(TextureRef { file, path_id })
+    }
+
+    fn game_object(&mut self, id: i64, parent: Option<usize>) -> Result<usize> {
+        let (class, go) = self.read(id)?;
+        ensure!(class == "GameObject", "object {id} is a {class}");
+        let mut components = Vec::new();
+        for c in list(&go["m_Component"]) {
+            if let Some(cid) = local(&c["component"]) {
+                components.push((cid, self.read(cid)?));
+            }
+        }
+        let (tid, t) = components
+            .iter()
+            .find(|(_, (c, _))| c == "Transform")
+            .map(|(i, (_, v))| (*i, v.clone()))
+            .context("object without a transform")?;
+        let q = &t["m_LocalRotation"];
+        let at = self.model.nodes.len();
+        self.transforms.insert(tid, at);
+        self.model.nodes.push(Node {
+            name: go["m_Name"].as_str().unwrap_or("").to_string(),
+            parent,
+            active: go["m_IsActive"].as_bool().unwrap_or(false) || go["m_IsActive"].as_u64() == Some(1),
+            position: vec3(&t["m_LocalPosition"])?,
+            rotation: [num(q, "x")?, num(q, "y")?, num(q, "z")?, num(q, "w")?],
+            scale: vec3(&t["m_LocalScale"])?,
+            renderer: None,
+            material_curves: Vec::new(),
+            flip_images: Vec::new(),
+        });
+        let mesh_id = components
+            .iter()
+            .find(|(_, (c, _))| c == "MeshFilter")
+            .and_then(|(_, (_, v))| local(&v["m_Mesh"]));
+        for (_, (class, v)) in &components {
+            match class.as_str() {
+                "MeshRenderer" | "SkinnedMeshRenderer" => self.renderer(at, class, v, mesh_id)?,
+                "Animator" => self.animator(at, v)?,
+                "Animation" => self.material_animation(at, v)?,
+                "MonoBehaviour" => {
+                    self.model.nodes[at].flip_images =
+                        list(&v["Images"]).iter().filter_map(|t| self.texture_ref(t)).collect();
+                }
+                _ => {}
+            }
+        }
+        for c in list(&t["m_Children"]) {
+            let Some(child) = local(c) else { continue };
+            let (_, ct) = self.read(child)?;
+            if let Some(g) = local(&ct["m_GameObject"]) {
+                self.game_object(g, Some(at))?;
+            }
+        }
+        Ok(at)
+    }
+
+    fn renderer(&mut self, at: usize, class: &str, v: &Value, filter: Option<i64>) -> Result<()> {
+        let enabled = v["m_Enabled"].as_bool().unwrap_or(false) || v["m_Enabled"].as_u64() == Some(1);
+        let skinned = class == "SkinnedMeshRenderer";
+        let Some(mesh_id) = (if skinned { local(&v["m_Mesh"]) } else { filter }) else { return Ok(()) };
+        if !enabled {
+            return Ok(());
+        }
+        let mesh = match self.meshes.get(&mesh_id) {
+            Some(&m) => m,
+            None => {
+                let m = Mesh::load(self.ar, ObjRef { node: self.node, path_id: mesh_id })?;
+                self.model.meshes.push(Rc::new(m));
+                self.meshes.insert(mesh_id, self.model.meshes.len() - 1);
+                self.model.meshes.len() - 1
+            }
+        };
+        let mut materials = Vec::new();
+        for m in list(&v["m_Materials"]) {
+            let id = local(m).context("material in another file")?;
+            materials.push(self.material(id)?);
+        }
+        if skinned {
+            let ids = list(&v["m_Bones"]).iter().map(|b| local(b).unwrap_or(0)).collect();
+            self.bones.push((at, ids));
+        }
+        let shape_weights =
+            list(&v["m_BlendShapeWeights"]).iter().map(|w| w.as_f64().unwrap_or(0.0) as f32).collect();
+        self.model.nodes[at].renderer = Some(Renderer { mesh, materials, bones: Vec::new(), shape_weights });
+        Ok(())
+    }
+
+    fn material(&mut self, id: i64) -> Result<usize> {
+        if let Some(&m) = self.materials.get(&id) {
+            return Ok(m);
+        }
+        let (class, v) = self.read(id)?;
+        ensure!(class == "Material", "object {id} is a {class}");
+        let sp = &v["m_SavedProperties"];
+        let queue = v["m_CustomRenderQueue"].as_i64().unwrap_or(-1) as i32;
+        let mut m = Material {
+            name: v["m_Name"].as_str().unwrap_or("").to_string(),
+            queue: if queue < 0 { GEOMETRY_QUEUE } else { queue },
+            keywords: v["m_ShaderKeywords"].as_str().unwrap_or("").split(' ').map(String::from).collect(),
+            ..Material::default()
+        };
+        for f in list(&sp["m_Floats"]) {
+            if let Some(n) = f["first"].as_str() {
+                m.floats.insert(n.to_string(), f["second"].as_f64().unwrap_or(0.0) as f32);
+            }
+        }
+        for c in list(&sp["m_Colors"]) {
+            if let Some(n) = c["first"].as_str() {
+                m.colors.insert(n.to_string(), rgba(&c["second"])?);
+            }
+        }
+        for t in list(&sp["m_TexEnvs"]) {
+            let (Some(n), Some(r)) = (t["first"].as_str(), self.texture_ref(&t["second"]["m_Texture"]))
+            else {
+                continue;
+            };
+            let (s, o) = (&t["second"]["m_Scale"], &t["second"]["m_Offset"]);
+            m.textures.insert(n.to_string(), (r, [num(s, "x")?, num(s, "y")?, num(o, "x")?, num(o, "y")?]));
+        }
+        self.model.materials.push(m);
+        self.materials.insert(id, self.model.materials.len() - 1);
+        Ok(self.model.materials.len() - 1)
+    }
+
+    fn animator(&mut self, at: usize, v: &Value) -> Result<()> {
+        let Some(id) = local(&v["m_Controller"]) else { return Ok(()) };
+        let (class, controller) = self.read(id)?;
+        if class != "AnimatorController" {
+            log::warn!("animator controller is a {class} (not supported)");
+            return Ok(());
+        }
+        let mut clips = Vec::new();
+        for c in list(&controller["m_AnimationClips"]) {
+            let id = local(c).context("clip in another file")?;
+            clips.push(Clip::load(&self.read(id)?.1)?);
+        }
+        self.model.animators.push((at, Rc::new(Controller::load(&controller, clips)?)));
+        Ok(())
+    }
+
+    /// An `Animation` component playing a clip of material floats.
+    fn material_animation(&mut self, at: usize, v: &Value) -> Result<()> {
+        let Some(id) = local(&v["m_Animation"]) else { return Ok(()) };
+        let (_, clip) = self.read(id)?;
+        for c in list(&clip["m_FloatCurves"]) {
+            let Some(attr) = c["attribute"].as_str().and_then(|a| a.strip_prefix("material.")) else {
+                log::warn!("animated property {} is not supported", c["attribute"]);
+                continue;
+            };
+            if c["path"].as_str().is_some_and(|p| !p.is_empty()) {
+                log::warn!("material curves of child objects are not supported");
+                continue;
+            }
+            self.model.nodes[at].material_curves.push((attr.to_string(), FloatCurve::load(&c["curve"])?));
+        }
+        Ok(())
+    }
+}
+
+/// A drawn part of an instance.
+#[derive(Clone, Copy, Debug)]
+pub struct Surface {
+    pub node: usize,
+    pub mesh: usize,
+    pub sub_mesh: usize,
+    pub material: usize,
+}
+
+/// A model placed in the scene.
+#[derive(Debug)]
+pub struct ModelInstance {
+    pub model: Rc<Model>,
+    /// The whole instance is shown.
+    pub active: bool,
+    /// Object transforms (position, rotation, scale) and activity.
+    pub locals: Vec<(Vec3, Quat, Vec3)>,
+    pub node_active: Vec<bool>,
+    pub materials: Vec<Material>,
+    /// Blend shape weights per object.
+    pub shapes: Vec<Vec<f32>>,
+    pub animators: Vec<(usize, Animator)>,
+    /// Object index by path hash, per animator.
+    paths: Vec<HashMap<u32, usize>>,
+    /// Seconds the instance has been shown (for curves that play on their own).
+    shown_for: f32,
+    /// Placement of the whole instance; its root object's own transform when not set.
+    pub root: Option<(Vec3, Quat, Vec3)>,
+}
+
+impl ModelInstance {
+    pub fn new(model: Rc<Model>) -> Self {
+        let animators: Vec<(usize, Animator)> =
+            model.animators.iter().map(|(o, c)| (*o, Animator::new(c.clone()))).collect();
+        let paths = animators
+            .iter()
+            .map(|(root, _)| {
+                (0..model.nodes.len())
+                    .filter_map(|o| Some((crc32(model.path_below(*root, o)?.as_bytes()), o)))
+                    .collect()
+            })
+            .collect();
+        Self {
+            active: true,
+            locals: model.nodes.iter().map(|n| (n.position, n.rotation, n.scale)).collect(),
+            node_active: model.nodes.iter().map(|n| n.active).collect(),
+            materials: model.materials.clone(),
+            shapes: model
+                .nodes
+                .iter()
+                .map(|n| {
+                    let Some(r) = &n.renderer else { return Vec::new() };
+                    let mut w = r.shape_weights.clone();
+                    w.resize(model.meshes[r.mesh].blend_shapes.len(), 0.0);
+                    w
+                })
+                .collect(),
+            animators,
+            paths,
+            shown_for: 0.0,
+            root: None,
+            model,
+        }
+    }
+
+    /// Advance animations by `dt` seconds (only while shown).
+    pub fn advance(&mut self, dt: f32) {
+        if !self.active {
+            return;
+        }
+        self.shown_for += dt;
+        for (_, a) in &mut self.animators {
+            a.advance(dt);
+        }
+        let animators = std::mem::take(&mut self.animators);
+        for (i, (_, a)) in animators.iter().enumerate() {
+            a.apply(&mut Pose { instance: self, paths: i });
+        }
+        self.animators = animators;
+        let model = self.model.clone();
+        for n in &model.nodes {
+            let Some(r) = &n.renderer else { continue };
+            for (name, curve) in &n.material_curves {
+                if let Some(v) = curve.at(self.shown_for) {
+                    for &m in &r.materials {
+                        self.materials[m].set_float(name, v);
+                    }
+                }
+            }
+        }
+    }
+
+    /// World matrices of every object.
+    pub fn world(&self) -> Vec<Mat4> {
+        let mut out: Vec<Mat4> = Vec::with_capacity(self.locals.len());
+        for (i, n) in self.model.nodes.iter().enumerate() {
+            let (p, q, s) = if i == 0 { self.root.unwrap_or(self.locals[0]) } else { self.locals[i] };
+            let m = Mat4::trs(p, q, s);
+            out.push(n.parent.map_or(m, |p| out[p].mul(&m)));
+        }
+        out
+    }
+
+    /// The surfaces shown.
+    pub fn surfaces(&self) -> Vec<Surface> {
+        let mut out = Vec::new();
+        if !self.active {
+            return out;
+        }
+        let mut shown = vec![false; self.model.nodes.len()];
+        for (i, n) in self.model.nodes.iter().enumerate() {
+            shown[i] = self.node_active[i] && n.parent.is_none_or(|p| shown[p]);
+            let Some(r) = n.renderer.as_ref().filter(|_| shown[i]) else { continue };
+            let subs = self.model.meshes[r.mesh].sub_meshes.len();
+            for (sub_mesh, &material) in r.materials.iter().enumerate().take(subs) {
+                out.push(Surface { node: i, mesh: r.mesh, sub_mesh, material });
+            }
+        }
+        out
+    }
+}
+
+/// An instance as an animator's target.
+struct Pose<'a> {
+    instance: &'a mut ModelInstance,
+    paths: usize,
+}
+
+impl Pose<'_> {
+    fn shape_index(&self, object: usize, shape: u32) -> Option<usize> {
+        let m = &self.instance.model;
+        let mesh = m.nodes[object].renderer.as_ref()?.mesh;
+        m.meshes[mesh].blend_shapes.iter().position(|s| crc32(s.name.as_bytes()) == shape)
+    }
+}
+
+impl Target for Pose<'_> {
+    fn object(&self, path: u32) -> Option<usize> {
+        self.instance.paths[self.paths].get(&path).copied()
+    }
+    fn local(&self, object: usize) -> (Vec3, Quat, Vec3) {
+        self.instance.locals[object]
+    }
+    fn rest(&self, object: usize) -> (Vec3, Quat, Vec3) {
+        let n = &self.instance.model.nodes[object];
+        (n.position, n.rotation, n.scale)
+    }
+    fn set_local(&mut self, object: usize, pose: (Vec3, Quat, Vec3)) {
+        self.instance.locals[object] = pose;
+    }
+    fn shape(&self, object: usize, shape: u32) -> Option<(f32, f32)> {
+        let i = self.shape_index(object, shape)?;
+        let r = self.instance.model.nodes[object].renderer.as_ref()?;
+        Some((self.instance.shapes[object][i], r.shape_weights.get(i).copied().unwrap_or(0.0)))
+    }
+    fn set_shape(&mut self, object: usize, shape: u32, weight: f32) {
+        if let Some(i) = self.shape_index(object, shape) {
+            self.instance.shapes[object][i] = weight;
+        }
+    }
+}

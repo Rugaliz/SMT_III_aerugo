@@ -10,6 +10,7 @@ dependencies = [
  "aerugo-gfx",
  "aerugo-media",
  "aerugo-platform",
+ "aerugo-scene",
  "aerugo-sim",
  "aerugo-ui",
  "aerugo-unity",
@@ -60,9 +61,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aerugo-scene"
+version = "0.1.0"
+dependencies = [
+ "aerugo-unity",
+ "anyhow",
+ "log",
+ "serde_json",
+]
+
+[[package]]
 name = "aerugo-sim"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "log",
 ]
 

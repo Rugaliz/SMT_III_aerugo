@@ -1,0 +1,123 @@
+//! The game's global work: script variables, event flags and names.
+
+use crate::names::Names;
+use crate::script::GLOBAL_VARIABLES;
+
+/// Number of 32-bit words of event flags (4096 flags).
+pub const EVENT_FLAG_WORDS: usize = 0x80;
+
+/// Word holding the flags that change how some other flags read.
+const SPECIAL_WORD: usize = 0x74;
+/// In the special word: flags 0x74F (and the group below) read as stored.
+const SPECIAL_STORED: u32 = 0x40;
+/// In the special word: the group below reads as stored.
+const SPECIAL_GROUP_STORED: u32 = 0x01;
+
+/// Global variables and event flags.
+#[derive(Clone, Debug)]
+pub struct GlobalWork {
+    pub ints: [i32; GLOBAL_VARIABLES],
+    pub floats: [f32; GLOBAL_VARIABLES],
+    pub event_flags: [u32; EVENT_FLAG_WORDS],
+    pub names: Names,
+}
+
+/// Access to the game's global work.
+pub trait GlobalHost {
+    fn global(&mut self) -> &mut GlobalWork;
+}
+
+impl Default for GlobalWork {
+    fn default() -> Self {
+        Self {
+            ints: [0; GLOBAL_VARIABLES],
+            floats: [0.0; GLOBAL_VARIABLES],
+            event_flags: [0; EVENT_FLAG_WORDS],
+            names: Names::default(),
+        }
+    }
+}
+
+/// Word and bit of flag `n` (the original's arithmetic shift for negative numbers).
+fn flag_position(n: i32) -> (i32, u32) {
+    let bias = (n >> 31) & 0x1F;
+    let word = (n + bias) >> 5;
+    let bit = (((n + bias) & 0x1F) - bias) & 0x1F;
+    (word, bit as u32)
+}
+
+impl GlobalWork {
+    /// Event flag `n` as stored.
+    pub fn stored_flag(&self, n: i32) -> bool {
+        let (word, bit) = flag_position(n);
+        usize::try_from(word).ok().and_then(|w| self.event_flags.get(w)).is_some_and(|v| v >> bit & 1 != 0)
+    }
+
+    /// Event flag `n` as scripts read it: until the special flags are set some flags read fixed values.
+    pub fn flag(&self, n: i32) -> bool {
+        let special = self.event_flags[SPECIAL_WORD];
+        if special & SPECIAL_STORED == 0 {
+            if special & SPECIAL_GROUP_STORED == 0 {
+                if (0x750..0x800).contains(&n) || matches!(n, 0x106 | 0x109 | 0x116 | 0x126) {
+                    return false;
+                }
+                if n == 0x74F {
+                    return true;
+                }
+            }
+        } else if n == 0x74F {
+            return false;
+        }
+        if (0x100..0x200).contains(&n) {
+            // The original also tells the sound bundle manager about these flags; sound bundles are not
+            // ported yet.
+            log::debug!("event flag {n:#x}: sound bundle notification not ported");
+        }
+        self.stored_flag(n)
+    }
+
+    pub fn set_flag(&mut self, n: i32) {
+        let (word, bit) = flag_position(n);
+        if let Some(w) = usize::try_from(word).ok().and_then(|w| self.event_flags.get_mut(w)) {
+            *w |= 1 << bit;
+        }
+        if n == 0x423 || n == 0x43E {
+            log::info!("event flag {n:#x}: purchase bookkeeping is not ported yet");
+        }
+    }
+
+    pub fn clear_flag(&mut self, n: i32) {
+        let (word, bit) = flag_position(n);
+        if let Some(w) = usize::try_from(word).ok().and_then(|w| self.event_flags.get_mut(w)) {
+            *w &= !(1 << bit);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_set_clear_and_special_reads() {
+        let mut g = GlobalWork::default();
+        assert!(!g.flag(18));
+        g.set_flag(18);
+        assert!(g.flag(18));
+        assert_eq!(g.event_flags[0], 1 << 18);
+        g.clear_flag(18);
+        assert!(!g.flag(18));
+        // Fixed reads until the special flags are set.
+        g.set_flag(0x760);
+        assert!(!g.flag(0x760));
+        assert!(g.flag(0x74F));
+        g.set_flag(0x74 * 32);
+        assert!(g.flag(0x760));
+        assert!(!g.flag(0x74F));
+        g.set_flag(0x74 * 32 + 6);
+        assert!(!g.flag(0x74F));
+        g.set_flag(0x74F);
+        assert!(!g.flag(0x74F));
+        assert!(g.stored_flag(0x74F));
+    }
+}

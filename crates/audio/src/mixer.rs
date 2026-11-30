@@ -108,6 +108,13 @@ impl Mixer {
         }
     }
 
+    /// Continue from `seconds`.
+    pub fn set_time(&mut self, id: VoiceId, seconds: f64) {
+        if let Some(v) = self.voice(id) {
+            v.pos = seconds * v.pcm.rate as f64;
+        }
+    }
+
     /// Playback position in seconds.
     pub fn time(&self, id: VoiceId) -> Option<f64> {
         self.voices.iter().find(|v| v.id == id).map(|v| v.pos / v.pcm.rate as f64)

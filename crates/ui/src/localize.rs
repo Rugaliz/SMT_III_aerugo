@@ -11,7 +11,8 @@ pub const LANGUAGE_TAGS: [&str; 8] = ["JA", "EN", "FR", "IT", "DE", "ES", "ZH", 
 /// `lang`. Bundle names are lower case on disk; asset lookups are case-insensitive.
 pub fn table_location(key: &str, filename: &str, lang: usize) -> (String, String) {
     let appendix = format!("_{}", LANGUAGE_TAGS.get(lang).copied().unwrap_or("EN"));
-    let bundle = format!("{}{appendix}", key.replace(&appendix, "")).to_lowercase();
+    let bundle =
+        format!("{}{appendix}", key.to_lowercase().replace(&appendix.to_lowercase(), "")).to_lowercase();
     let tag = LANGUAGE_TAGS.get(lang).copied().unwrap_or("EN");
     let asset =
         format!("Assets/AssetBundle/AssetData/dds3Data/localize_text/{tag}/{filename}{appendix}.asset");
@@ -61,6 +62,16 @@ pub struct Localize {
 }
 
 impl Localize {
+    /// The message ids of table `name`.
+    pub fn ids(&self, name: &str) -> Vec<String> {
+        self.tables
+            .iter()
+            .filter(|t| t.name == name)
+            .flat_map(|t| &t.messages)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub fn contains(&self, name: &str) -> bool {
         self.tables.iter().any(|t| t.name == name)
     }
@@ -106,6 +117,7 @@ mod tests {
         );
         let mut l = Localize::default();
         l.add(MessageTable { name: "CAMP".into(), messages: vec![("CAMP_L0007".into(), "STATS".into())] });
+        assert_eq!(table_location("e601_en", "E601", 1).0, "e601_en");
         assert_eq!(l.text("<CAMP_L0007>"), "STATS");
         assert_eq!(l.text("missing"), "missing");
         assert_eq!(l.text("nulldata"), " ");

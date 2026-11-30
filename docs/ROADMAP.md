@@ -29,8 +29,32 @@
 - [x] Text material tags (`<material="...">`) with materials from the player's resources
 - [x] Main menu: entrance animation, entries by mode and installed content, cursor, help text, cancel back to
       "press start", confirm fade
-- [ ] Main menu entries' actions (new game, load game, config, ...), pointer input, button guide
-- [ ] Sliced images (dialog windows)
+- [x] NEW GAME: difficulty select (mode select) with its confirmation, cancel back to the title, and the
+      transition into the opening (which holds: events are not ported)
+- [x] Animator state machines (integer parameters, transitions, write defaults)
+- [ ] Other menu entries' actions (load game, config, credits, exit dialog, ...), pointer input, button guide
+- [x] Sliced (nine-slice) images
+- [x] Per-language textures on interface images
+- [ ] Per-controller textures and button icons
+- [x] Event flags and script variables
+- [ ] New game state (game data, configuration), music
+- [x] Event loading: the event's script and text tables
+- [x] Script interpreter and script processes (event script commands: messages, waits, fades, sub-procedures,
+      flags; the rest skipped for now)
+- [x] Message windows: message scripts, control codes, character-by-character reveal, page turning, window
+      open/close fades, the OK marker
+- [x] Message line breaking and the text's width and offset in the window
+- [x] Image and text widths in automatic layouts (the speaker name box); text heights to do
+- [x] Choice windows: answers, cursor, slide-in, the chosen answer back to the script
+- [x] Name entry (western languages): letter panels, full name and nickname, the question; names in messages
+- [x] Nested canvases, scale and text color animation, truncated texts
+- [x] Sound in the game: music with crossfades, sound effects, event voices
+- [x] The opening event to its end, with its 3D scene: field and characters (skinned meshes, animation, cross-fades),
+      camera paths, scene lights, fog and toon shading, depth of field, bloom, screen blur and distortion, the sky
+      filter, picture flashes
+- [x] Interface images' glow materials (additive and brightened)
+- [ ] Scene: shadows, final dithering, gradual sky fades, other events' looks, anti-aliasing option
+- [ ] Variables in messages, button guides, the mouse, the other languages' name entry screens
 - [ ] Text colour tags, fallback fonts, line-breaking rules for Japanese, Chinese and Korean
 - [ ] The UI brightness/contrast material the original applies to its screens
 
@@ -38,7 +62,7 @@
 
 - Menus
 - Audio: the game's sound banks, music and voices
-- Models, animation and the field
-- Events and scripts
+- The field
+- Events: the rest of the script commands
 - Battle, demons and fusion
 - Movies in events

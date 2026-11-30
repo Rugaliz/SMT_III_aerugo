@@ -6,11 +6,12 @@
 |---|---|
 | `aerugo` | The executable: command line, application loop, developer viewers |
 | `aerugo-platform` | SDL3 window and events, keyboard and gamepad input, audio output |
-| `aerugo-gfx` | Vulkan: instance, device, swapchain, frames in flight, sprites, textures, distance-field text |
+| `aerugo-gfx` | Vulkan: instance, device, swapchain, frames in flight, sprites, textures, distance-field text, the 3D scene and its screen effects |
 | `aerugo-unity` | Reading the game's Unity asset bundles: bundles, serialized files, object values, textures |
 | `aerugo-ui` | The game's 2D interface: object trees loaded from the UI assets, anchor layout on the 1920x1080 canvas, image quads, text materials and layout, message tables, fonts |
 | `aerugo-audio` | The game's sound banks: FSB5 reading, Vorbis setup headers from the installation, decoding to PCM |
 | `aerugo-media` | The game's movies: ASF demuxing, WMV3 video and WMA v2 audio decoders, background decoding for playback |
+| `aerugo-scene` | 3D assets: meshes, skinning, animation clips and controllers, model and field objects, generated textures |
 | `aerugo-sim` | Game logic: fixed tick, the process scheduler and per-tick kernel, sequences, the fade, input (pad and keyboard checks), the movie manager, the title; more systems as they are implemented |
 
 ### Dependency rules

@@ -6,15 +6,19 @@
 //!
 //! The installation can also be given with `AERUGO_GAME_DIR`. `AERUGO_CAPTURE=<tick>:<file.ppm>[,...]` saves
 //! the frame shown at each listed game tick as a PPM image. `AERUGO_KEYS=<tick>:<key>[,...]` presses a key (SDL
-//! scancode name, e.g. `Space`) for that one tick.
+//! scancode name, e.g. `Space`) for that one tick. `AERUGO_EXIT=<tick>` quits once that game tick is reached.
 
 mod assets;
 mod game;
+mod game_sound;
 mod input;
 mod messages;
 mod movie;
+mod name_view;
 mod player_files;
+mod scene_view;
 mod sound;
+mod talk_view;
 mod text_render;
 mod title_view;
 mod ui_render;
@@ -33,6 +37,7 @@ use sdl3::keyboard::Scancode;
 use crate::assets::Assets;
 use crate::game::{Game, Language};
 use crate::movie::MoviePlayer;
+use crate::text_render::TextRenderer;
 use crate::title_view::TitleScreens;
 use crate::ui_render::{UiRenderer, canvas_area};
 
@@ -170,7 +175,8 @@ fn main() -> Result<()> {
             aerugo_audio::Play { group: aerugo_audio::Group::Bgm, volume: 1.0, looping: clip.loop_points };
         sound.mixer.lock().play(clip.pcm, play);
     }
-    let mut ui_renderer = UiRenderer::new(assets.clone());
+    let text_renderer = Rc::new(RefCell::new(TextRenderer::default()));
+    let mut ui_renderer = UiRenderer::new(assets.clone(), text_renderer.clone());
     let movies = MoviePlayer::new(assets.clone(), sound.mixer.clone());
     let layouts = input::load_layouts(&game_dir).unwrap_or_else(|e| {
         log::error!("keyboard layouts: {e:#}");
@@ -179,18 +185,37 @@ fn main() -> Result<()> {
     let layout = input::choose_layout(&layouts);
     log::info!("keyboard layout table: {}", layout.map_or("none", |l| l.name.as_str()));
     let keys = input::KeyFrame::new(layout);
-    let mut game = Game::new(assets.clone(), TitleScreens::new(assets), movies, args.language, keys);
+    let game_sound = game_sound::GameSound::new(&game_dir, assets.clone(), sound.mixer.clone())?;
+    let mut game = Game::new(
+        assets.clone(),
+        TitleScreens::new(assets, args.language as usize),
+        movies,
+        args.language,
+        keys,
+        text_renderer,
+        game_sound,
+    );
     let mut kernel: Kernel<Game> = Kernel::new();
     if view.is_none() {
         game.boot(&mut kernel);
     }
     let mut captures = capture_requests()?;
     let mut scripted_keys = key_script()?;
+    let exit_tick: Option<u32> = match std::env::var("AERUGO_EXIT") {
+        Ok(v) => Some(v.parse().with_context(|| format!("AERUGO_EXIT {v:?}"))?),
+        Err(_) => None,
+    };
     let mut capture_path: Option<PathBuf> = None;
     let mut clock = FixedTimestep::new();
     let mut last_frame = Instant::now();
     let (mut frames, mut fps_t) = (0u32, Instant::now());
     'main: loop {
+        if exit_tick.is_some_and(|t| kernel.frame_count() >= t)
+            && capture_path.is_none()
+            && captures.is_empty()
+        {
+            break 'main;
+        }
         for e in platform.poll() {
             match e {
                 PlatformEvent::Quit => break 'main,
@@ -220,10 +245,18 @@ fn main() -> Result<()> {
             game.pad.update_sticks(input::sticks(&platform.input.axes));
             kernel.tick(&mut game);
         }
-        // UI animations run in real time, between and across ticks.
+        // Animations run in real time, between and across ticks.
         game.screens.ui.advance_animators(frame_dt);
+        game.scene_screen.advance(frame_dt);
         // Layout groups place their children from the current sizes and visibility, as the engine does before drawing.
+        ui_renderer.measure_layout_texts(&mut game.screens.ui, game.language as usize);
         game.screens.ui.rebuild_layout();
+        // The scene is hidden behind the name entry screen.
+        let scene = if view.is_some() || game.name_entry.running() {
+            None
+        } else {
+            game.scene_screen.frame(&mut gfx, &game.scene, steps.alpha, steps.ticks > 0)
+        };
         let items: Vec<DrawItem> = match &view {
             Some(v) => v.sprites(&gfx).into_iter().map(DrawItem::Sprite).collect(),
             None => {
@@ -246,7 +279,7 @@ fn main() -> Result<()> {
             capture_path = Some(captures.remove(0).1);
             gfx.capture_next_frame();
         }
-        gfx.render([0.0, 0.0, 0.0, 1.0], &items)?;
+        gfx.render([0.0, 0.0, 0.0, 1.0], scene.as_ref(), &items)?;
         if let Some(c) = gfx.take_capture() {
             let path = capture_path.take().expect("a capture was requested");
             write_ppm(&path, &c)?;

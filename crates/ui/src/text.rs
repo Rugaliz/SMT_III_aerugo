@@ -1,8 +1,8 @@
 //! Text layout the way the original's text component does it: glyph quads placed from the font's metrics,
 //! lines broken at word boundaries, then the block anchored in the text rectangle and each line justified.
 //!
-//! Supported: one font, plain text (no markup), normal style, left-to-right, the overflow mode that lets
-//! text run past the rectangle. Anything else is reported and laid out as plain text.
+//! Supported: one font, plain text (no markup), normal style, left-to-right, the overflow modes that let text
+//! run past the rectangle and that truncate it. Anything else is reported and laid out as plain text.
 
 use crate::color::{Color, Color32};
 use crate::font::{FontAsset, Glyph};
@@ -23,6 +23,9 @@ pub mod align {
     pub const MIDLINE: u32 = 0x1000;
     pub const CAPLINE: u32 = 0x2000;
 }
+
+/// Overflow mode that leaves out what does not fit.
+const OVERFLOW_TRUNCATE: i32 = 3;
 
 const LARGE_POSITIVE: f32 = 32767.0;
 const LARGE_NEGATIVE: f32 = -32767.0;
@@ -178,7 +181,8 @@ struct Saved {
 ///
 /// With markup on, `<material="name">` switches the following glyphs to the material `tag_material(name)`
 /// returns (a name it does not know leaves the tag as plain text), `<material="default">` back to the text's own,
-/// and `</material>` to the previous one.
+/// and `</material>` to the previous one. `<alpha=#xx>` sets the alpha of the following glyphs (hex), `</alpha>`
+/// goes back to the text's own (TextMesh Pro rich text, Unity documentation).
 pub fn layout(
     text: &str,
     font: &FontAsset,
@@ -188,12 +192,13 @@ pub fn layout(
     rect: [f32; 4],
     scale_ratio: f32,
 ) -> Vec<GlyphQuad> {
-    let (chars, char_material, materials) = parse_material_tags(text, style.rich_text, tag_material);
+    let (chars, char_material, char_alpha, materials) =
+        parse_material_tags(text, style.rich_text, tag_material);
     if chars.is_empty() {
         return Vec::new();
     }
     let metrics = |m: Option<usize>| m.map_or(mat, |i| materials[i].1);
-    if style.font_style != 0 || style.right_to_left || style.overflow != 0 {
+    if style.font_style != 0 || style.right_to_left || !matches!(style.overflow, 0 | OVERFLOW_TRUNCATE) {
         log::warn!(
             "text style {} / right-to-left {} / overflow {} not supported yet",
             style.font_style,
@@ -202,11 +207,14 @@ pub fn layout(
         );
     }
     // Characters without a glyph in the font: the original substitutes a fallback; not ported.
-    let chars: Vec<(u32, &Glyph, f32, Option<usize>)> = chars
+    // Character, glyph, glyph scale, tag material, tag alpha.
+    #[allow(clippy::type_complexity)]
+    let chars: Vec<(u32, &Glyph, f32, Option<usize>, Option<u8>)> = chars
         .iter()
         .zip(&char_material)
-        .filter_map(|(&c, &m)| match font.glyph_of(c) {
-            Some((g, s)) => Some((c, g, s, m)),
+        .zip(&char_alpha)
+        .filter_map(|((&c, &m), &a)| match font.glyph_of(c) {
+            Some((g, s)) => Some((c, g, s, m, a)),
             None => {
                 log::warn!("character U+{c:04X} is not in font {}", font.name);
                 None
@@ -220,6 +228,7 @@ pub fn layout(
     let face = &font.face;
     let [rx, ry, rw, rh] = rect;
     let margin_width = rw - style.margin[0] - style.margin[2];
+    let margin_height = rh - style.margin[1] - style.margin[3];
     let font_scale = face.scale * (style.font_size / face.point_size);
     let base_scale = font_scale;
     let line_gap = face.line_height - (face.ascent_line - face.descent_line);
@@ -261,7 +270,7 @@ pub fn layout(
     let last = chars.len() - 1;
     let mut i = 0usize;
     while i < chars.len() {
-        let (c, glyph, char_scale, char_mat) = chars[i];
+        let (c, glyph, char_scale, char_mat, char_alpha) = chars[i];
         let mat = metrics(char_mat);
         let n = run.count;
         info[n] = CharInfo { material: char_mat, ..CharInfo::default() };
@@ -320,10 +329,8 @@ pub fn layout(
             let text_width = run.x_advance.abs() + glyph.advance * width_adj * element_scale;
             // Too wide: break at the last word boundary when wrapping (otherwise the overflow mode decides;
             // mode 0 lets the text run on).
-            if text_width > width_of_area * limit_scale
-                && style.word_wrapping
-                && run.count != run.first_of_line
-            {
+            let too_wide = text_width > width_of_area * limit_scale;
+            if too_wide && style.word_wrapping && run.count != run.first_of_line {
                 if last_restored == wrap.index || first_word {
                     // A word longer than the line: retry ignoring non-breaking spaces, then by character.
                     if char_wrapping {
@@ -368,7 +375,10 @@ pub fn layout(
                 i += 1;
                 continue;
             }
-            let vertex_color = font_color;
+            let mut vertex_color = font_color;
+            if let Some(a) = char_alpha {
+                vertex_color.0[3] = a;
+            }
             save_glyph(
                 &mut info[n],
                 glyph,
@@ -380,6 +390,9 @@ pub fn layout(
                 font_color,
                 style,
             );
+            if too_wide && style.overflow == OVERFLOW_TRUNCATE {
+                info[n].visible = false;
+            }
         }
         if info[n].visible && c != 0xAD {
             if start_of_new_line {
@@ -402,6 +415,19 @@ pub fn layout(
         info[n].line = run.line;
         if (c != 10 && c != 13 && c != 0x2026) || n + 1 - run.first_of_line.min(n + 1) == 1 {
             lines[run.line].alignment = style.alignment;
+        }
+
+        // Too high: a truncated text whose first line does not fit shows nothing.
+        if style.overflow == OVERFLOW_TRUNCATE
+            && run.max_ascender - (element_descender - run.line_offset) > margin_height + WIDTH_EPSILON
+        {
+            if run.line == 0 {
+                return Vec::new();
+            }
+            static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::warn!("truncating lines below the first is not supported yet");
+            }
         }
 
         // Advance.
@@ -556,6 +582,73 @@ pub fn layout(
     out
 }
 
+/// The width the text wants on one line per paragraph (the text component's preferred width, which layouts
+/// and the original's line breaking read): per line, the advance up to its last visible character plus that
+/// character's advance; the widest line plus the positive left and right margins, rounded down to 1/100
+/// after adding 0.01. Characters missing from the font are skipped.
+pub fn preferred_width(
+    text: &str,
+    font: &FontAsset,
+    tag_material: &dyn Fn(&str) -> Option<MaterialMetrics>,
+    style: &TextStyle,
+) -> f32 {
+    let (chars, _, _, _) = parse_material_tags(text, style.rich_text, tag_material);
+    let chars: Vec<(u32, &Glyph, f32)> =
+        chars.iter().filter_map(|&c| font.glyph_of(c).map(|(g, s)| (c, g, s))).collect();
+    let face = &font.face;
+    // The user-interface text is orthographic: no extra scale factor.
+    let font_scale = face.scale * (style.font_size / face.point_size);
+    let (bold_factor, width_adj, c_spacing, adj_advance) = (1.0f32, 1.0f32, 0.0f32, 0.0f32);
+    let tag_indent = 0.0f32;
+    let mut x_advance = 0.0f32;
+    // The last visible character's measure, the widest finished line and the width of wrapped parts.
+    let mut text_width = 0.0f32;
+    let mut max_x_advance = 0.0f32;
+    let mut rendered = 0.0f32;
+    let last = chars.len().saturating_sub(1);
+    for (i, &(c, glyph, char_scale)) in chars.iter().enumerate() {
+        // The glyph's own scale is not applied here (unlike the layout).
+        let element_scale = font_scale * char_scale;
+        let visible = c == 9 || c == 0xA0 || c == 0x2007 || (!is_whitespace(c) && c != 0x200B);
+        if visible {
+            text_width = x_advance + glyph.advance * width_adj * element_scale;
+        }
+        if c == 9 {
+            let tab = font.tab_size * face.tab_width * element_scale;
+            let next = (x_advance / tab).ceil() * tab;
+            x_advance = if next > x_advance { next } else { x_advance + tab };
+        } else {
+            x_advance +=
+                ((glyph.advance * bold_factor + style.character_spacing + font.normal_spacing + adj_advance)
+                    * element_scale
+                    + c_spacing)
+                    * width_adj;
+            if is_whitespace(c) || c == 0x200B {
+                x_advance += style.word_spacing * element_scale;
+            }
+        }
+        if c == 13 {
+            // A carriage return finishes a part of the line at the current advance.
+            max_x_advance = max_x_advance.max(x_advance + rendered);
+            rendered = 0.0;
+            x_advance = tag_indent;
+        }
+        if c == 10 || i == last {
+            if c == 10 && i != last {
+                max_x_advance = max_x_advance.max(text_width + rendered);
+                rendered = 0.0;
+            } else {
+                rendered = max_x_advance.max(text_width + rendered);
+            }
+            if c == 10 {
+                x_advance = tag_indent;
+            }
+        }
+    }
+    let w = rendered + style.margin[0].max(0.0) + style.margin[2].max(0.0);
+    (w * 100.0 + 1.0) as i32 as f32 / 100.0
+}
+
 /// Split markup from text: the characters to lay out, each one's material (index into the returned list of
 /// tag materials, `None` for the text's own) and the tag materials (name, metrics) in order of first use.
 #[allow(clippy::type_complexity)]
@@ -563,10 +656,12 @@ fn parse_material_tags(
     text: &str,
     rich_text: bool,
     tag_material: &dyn Fn(&str) -> Option<MaterialMetrics>,
-) -> (Vec<u32>, Vec<Option<usize>>, Vec<(String, MaterialMetrics)>) {
+) -> (Vec<u32>, Vec<Option<usize>>, Vec<Option<u8>>, Vec<(String, MaterialMetrics)>) {
     let src: Vec<char> = text.chars().collect();
     let mut chars = Vec::with_capacity(src.len());
     let mut char_material = Vec::with_capacity(src.len());
+    let mut char_alpha = Vec::with_capacity(src.len());
+    let mut alpha: Option<u8> = None;
     let mut materials: Vec<(String, MaterialMetrics)> = Vec::new();
     let mut stack: Vec<Option<usize>> = vec![None];
     let mut i = 0;
@@ -577,6 +672,18 @@ fn parse_material_tags(
         {
             let tag: String = src[i + 1..end].iter().collect();
             let lower = tag.to_ascii_lowercase();
+            if lower == "/alpha" {
+                alpha = None;
+                i = end + 1;
+                continue;
+            }
+            if let Some(hex) = lower.strip_prefix("alpha=#")
+                && let Ok(a) = u8::from_str_radix(hex, 16)
+            {
+                alpha = Some(a);
+                i = end + 1;
+                continue;
+            }
             if lower == "/material" {
                 if stack.len() > 1 {
                     stack.pop();
@@ -612,9 +719,10 @@ fn parse_material_tags(
         }
         chars.push(u32::from(src[i]));
         char_material.push(*stack.last().unwrap_or(&None));
+        char_alpha.push(alpha);
         i += 1;
     }
-    (chars, char_material, materials)
+    (chars, char_material, char_alpha, materials)
 }
 
 /// Close the current line: its first and last visible characters and its extents.
@@ -828,6 +936,23 @@ mod tests {
         let q = layout("<material=\"X\">", &font(), PLAIN, &lookup, &s, [0.0, -20.0, 100.0, 20.0], 1.0);
         // Only its two 'a's are in the test font.
         assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn alpha_tags_hide_glyphs_but_keep_their_place() {
+        let lookup = |_: &str| None;
+        let s = style(align::TOP | align::LEFT);
+        let rect = [0.0, -20.0, 100.0, 20.0];
+        let plain = layout("aaa", &font(), PLAIN, &lookup, &s, rect, 1.0);
+        let q = layout("a<alpha=#00>a</alpha>a", &font(), PLAIN, &lookup, &s, rect, 1.0);
+        assert_eq!(q.len(), 3);
+        assert_eq!(q[1].colors[0].0[3], 0);
+        assert_eq!(q[0].colors[0].0[3], 255);
+        assert_eq!(q[2].colors[0].0[3], 255);
+        assert_eq!(
+            q.iter().map(|g| g.pos).collect::<Vec<_>>(),
+            plain.iter().map(|g| g.pos).collect::<Vec<_>>()
+        );
     }
 
     #[test]

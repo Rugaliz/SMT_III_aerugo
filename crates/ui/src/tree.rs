@@ -51,6 +51,7 @@ impl Default for RectTransform {
 /// An image region of a texture.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sprite {
+    pub name: String,
     pub texture: TextureRef,
     /// Texture size in pixels.
     pub texture_size: [f32; 2],
@@ -60,6 +61,11 @@ pub struct Sprite {
     pub texture_rect: [f32; 4],
     /// Offset of `texture_rect` inside `rect`.
     pub texture_rect_offset: [f32; 2],
+    /// Nine-slice borders in sprite pixels: left, bottom, right, top.
+    pub border: [f32; 4],
+    pub pixels_per_unit: f32,
+    /// Scale of the stored texture relative to the sprite's pixels.
+    pub downscale: f32,
 }
 
 impl Sprite {
@@ -68,6 +74,22 @@ impl Sprite {
         let [x, y, w, h] = self.texture_rect;
         let [tw, th] = self.texture_size;
         [x / tw, y / th, (x + w) / tw, (y + h) / th]
+    }
+
+    /// Texture coordinates of the area inside the borders: u0, v0, u1, v1 (v up). The borders are measured
+    /// from the sprite's full rectangle, placed in the texture through the stored rectangle and its offset.
+    pub fn inner_uv(&self) -> [f32; 4] {
+        let [tx, ty, _, _] = self.texture_rect;
+        let [ox, oy] = self.texture_rect_offset;
+        let [l, b, r, t] = self.border;
+        let (x0, y0) = (tx - ox, ty - oy);
+        let su = self.downscale / self.texture_size[0];
+        let sv = self.downscale / self.texture_size[1];
+        [(x0 + l) * su, (y0 + b) * sv, (x0 + self.rect[2] - r) * su, (y0 + self.rect[3] - t) * sv]
+    }
+
+    pub fn has_border(&self) -> bool {
+        self.border.iter().map(|b| b * b).sum::<f32>() > 0.0
     }
 
     /// Transparent margins between `rect` and the stored rectangle: left, bottom, right, top.
@@ -108,6 +130,28 @@ pub struct Image {
     pub kind: i32,
     pub preserve_aspect: bool,
     pub use_sprite_mesh: bool,
+    /// Sliced: draw the middle cell.
+    pub fill_center: bool,
+    pub pixels_per_unit_multiplier: f32,
+    pub material: ImageMaterial,
+}
+
+/// How an image's material draws its quads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageMaterial {
+    /// Multiplies the color.
+    pub color_scale: f32,
+    /// Multiplies the opacity.
+    pub alpha_scale: f32,
+    /// Add to the screen instead of blending over it.
+    pub additive: bool,
+}
+
+impl Default for ImageMaterial {
+    /// Images without a material of their own.
+    fn default() -> Self {
+        Self { color_scale: 1.0, alpha_scale: 1.0, additive: false }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -124,7 +168,32 @@ pub struct Node {
     pub layout_group: Option<LayoutGroup>,
     pub layout_element: Option<LayoutElement>,
     pub size_fitter: Option<SizeFitter>,
+    pub tex_switch: Option<crate::tex_switch::TexSwitch>,
+    /// The node is a canvas of its own with this sorting order: it and what is below it is drawn with the other
+    /// canvases by order, not in the place of the tree.
+    pub sorting_order: Option<i32>,
     alive: bool,
+}
+
+/// Sorting order of the root canvas.
+pub const ROOT_SORTING_ORDER: i32 = 10;
+
+fn channel(c: Color, ch: ColorChannel) -> f32 {
+    match ch {
+        ColorChannel::R => c.r,
+        ColorChannel::G => c.g,
+        ColorChannel::B => c.b,
+        ColorChannel::A => c.a,
+    }
+}
+
+fn set_channel(c: &mut Color, ch: ColorChannel, v: f32) {
+    match ch {
+        ColorChannel::R => c.r = v,
+        ColorChannel::G => c.g = v,
+        ColorChannel::B => c.b = v,
+        ColorChannel::A => c.a = v,
+    }
 }
 
 /// A tree of UI nodes under a root canvas.
@@ -133,6 +202,9 @@ pub struct UiTree {
     nodes: Vec<Node>,
     pub sprites: Vec<Sprite>,
     pub canvas: Canvas,
+    /// Preferred widths of the text nodes that automatic layouts read (measured by the text renderer, which
+    /// has the fonts; see [`UiTree::layout_text_nodes`]).
+    pub text_preferred: std::collections::HashMap<NodeId, f32>,
 }
 
 impl UiTree {
@@ -151,9 +223,11 @@ impl UiTree {
             layout_group: None,
             layout_element: None,
             size_fitter: None,
+            tex_switch: None,
+            sorting_order: Some(ROOT_SORTING_ORDER),
             alive: true,
         };
-        Self { nodes: vec![root], sprites: Vec::new(), canvas }
+        Self { nodes: vec![root], sprites: Vec::new(), canvas, text_preferred: Default::default() }
     }
 
     pub fn root(&self) -> NodeId {
@@ -189,11 +263,13 @@ impl UiTree {
                 transform: n.transform,
                 image,
                 text: n.text.clone(),
+                tex_switch: n.tex_switch.clone(),
                 animator: n.animator.clone().map(AnimatorState::new),
                 canvas_group: n.canvas_group,
                 layout_group: n.layout_group.clone(),
                 layout_element: n.layout_element.clone(),
                 size_fitter: n.size_fitter.clone(),
+                sorting_order: n.sorting_order,
                 alive: true,
             });
             debug_assert_eq!(self.nodes.len() as u32, base + i as u32 + 1);
@@ -256,7 +332,7 @@ impl UiTree {
                 if let Some(a) = &mut self.node_mut(n).animator
                     && !a.def.keep_state_on_disable
                 {
-                    a.elapsed = 0.0;
+                    a.reset();
                 }
                 stack.extend(self.node(n).children.iter().copied());
             }
@@ -277,6 +353,18 @@ impl UiTree {
             cur = self.node(n).parent;
         }
         true
+    }
+
+    /// The local position: for rect nodes the pivot's position in the parent's space.
+    pub fn local_position(&self, id: NodeId) -> [f32; 3] {
+        let t = &self.node(id).transform;
+        match self.node(id).parent {
+            Some(parent) if t.is_rect => {
+                let r = anchor_reference(t, self.rect(parent));
+                [t.anchored_position[0] + r[0], t.anchored_position[1] + r[1], t.local_position[2]]
+            }
+            _ => t.local_position,
+        }
     }
 
     /// Set the local position. For rect nodes this moves the anchored position so that the pivot lands
@@ -311,7 +399,58 @@ impl UiTree {
         }
     }
 
-    /// Advance every enabled, active animator by `dt` seconds and write its values to the images it drives.
+    /// The animator's integer parameter `name`.
+    pub fn animator_int(&self, id: NodeId, name: &str) -> Option<i32> {
+        self.node(id).animator.as_ref().and_then(|a| a.int(crc32(name.as_bytes())))
+    }
+
+    pub fn set_animator_int(&mut self, id: NodeId, name: &str, v: i32) {
+        if let Some(a) = &mut self.node_mut(id).animator {
+            a.set_int(crc32(name.as_bytes()), v);
+        }
+    }
+
+    /// Current value of an animatable property (`None` when the node lacks the component).
+    fn property(&self, id: NodeId, p: Property) -> Option<f32> {
+        let n = self.node(id);
+        Some(match p {
+            Property::ImageColor(ch) => channel(n.image.as_ref()?.color, ch),
+            Property::TextColor(ch) => channel(n.text.as_ref()?.style.color, ch),
+            Property::Scale(axis) => n.transform.local_scale[usize::from(axis)],
+            Property::AnchoredX => n.transform.anchored_position[0],
+            Property::AnchoredY => n.transform.anchored_position[1],
+            Property::GroupAlpha => n.canvas_group.as_ref()?.alpha,
+            Property::Active => f32::from(u8::from(n.active_self)),
+        })
+    }
+
+    fn set_property(&mut self, id: NodeId, p: Property, v: f32) {
+        let node = self.node_mut(id);
+        match p {
+            Property::ImageColor(channel) => {
+                if let Some(img) = &mut node.image {
+                    set_channel(&mut img.color, channel, v);
+                }
+            }
+            Property::TextColor(channel) => {
+                if let Some(t) = &mut node.text {
+                    set_channel(&mut t.style.color, channel, v);
+                }
+            }
+            Property::Scale(axis) => node.transform.local_scale[usize::from(axis)] = v,
+            Property::AnchoredX => node.transform.anchored_position[0] = v,
+            Property::AnchoredY => node.transform.anchored_position[1] = v,
+            Property::GroupAlpha => {
+                if let Some(g) = &mut node.canvas_group {
+                    g.alpha = v;
+                }
+            }
+            // Boolean curves hold 0 or 1.
+            Property::Active => node.active_self = v > 0.5,
+        }
+    }
+
+    /// Advance every enabled, active animator by `dt` seconds and write its values to the properties it drives.
     pub fn advance_animators(&mut self, dt: f32) {
         let ids: Vec<NodeId> = (0..self.nodes.len() as u32)
             .map(NodeId)
@@ -325,32 +464,27 @@ impl UiTree {
             if !a.enabled {
                 continue;
             }
+            let def = a.def.clone();
+            let targets: Vec<Option<NodeId>> =
+                def.bindings.iter().map(|b| self.find_by_path_hash(id, b.path)).collect();
+            if self.node(id).animator.as_ref().is_some_and(|a| a.defaults.is_none()) {
+                // Values from before the animator first runs: what states with "write defaults" restore.
+                let d = def
+                    .bindings
+                    .iter()
+                    .zip(&targets)
+                    .map(|(b, t)| t.and_then(|t| self.property(t, b.property)).unwrap_or(0.0))
+                    .collect();
+                if let Some(a) = &mut self.node_mut(id).animator {
+                    a.defaults = Some(d);
+                }
+            }
+            let Some(a) = &mut self.node_mut(id).animator else { continue };
             a.advance(dt);
             let values = a.sample();
-            let bindings = a.def.clip.bindings.clone();
-            for (b, v) in bindings.iter().zip(values) {
-                let Some(target) = self.find_by_path_hash(id, b.path) else { continue };
-                let node = self.node_mut(target);
-                match b.property {
-                    Property::ImageColor(channel) => {
-                        if let Some(img) = &mut node.image {
-                            match channel {
-                                ColorChannel::R => img.color.r = v,
-                                ColorChannel::G => img.color.g = v,
-                                ColorChannel::B => img.color.b = v,
-                                ColorChannel::A => img.color.a = v,
-                            }
-                        }
-                    }
-                    Property::AnchoredX => node.transform.anchored_position[0] = v,
-                    Property::AnchoredY => node.transform.anchored_position[1] = v,
-                    Property::GroupAlpha => {
-                        if let Some(g) = &mut node.canvas_group {
-                            g.alpha = v;
-                        }
-                    }
-                    // Boolean curves hold 0 or 1.
-                    Property::Active => node.active_self = v > 0.5,
+            for ((b, t), v) in def.bindings.iter().zip(targets).zip(values) {
+                if let (Some(t), Some(v)) = (t, v) {
+                    self.set_property(t, b.property, v);
                 }
             }
         }
@@ -380,6 +514,20 @@ impl UiTree {
             && t.text != s
         {
             t.text = s.to_string();
+        }
+    }
+
+    /// Set a text component's extra line spacing.
+    /// Set a text component's color.
+    pub fn set_text_color(&mut self, id: NodeId, c: Color) {
+        if let Some(t) = &mut self.node_mut(id).text {
+            t.style.color = c;
+        }
+    }
+
+    pub fn set_text_line_spacing(&mut self, id: NodeId, spacing: f32) {
+        if let Some(t) = &mut self.nodes[id.0 as usize].text {
+            t.style.line_spacing = spacing;
         }
     }
 

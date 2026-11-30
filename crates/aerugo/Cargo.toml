@@ -11,6 +11,7 @@ publish.workspace = true
 serde_json.workspace = true
 aerugo-gfx.workspace = true
 aerugo-platform.workspace = true
+aerugo-scene.workspace = true
 aerugo-sim.workspace = true
 aerugo-ui.workspace = true
 aerugo-audio.workspace = true

@@ -109,6 +109,8 @@ impl Gfx {
             height: 1,
             format: aerugo_unity::TextureFormat::Rgba32,
             mip_count: 1,
+            wrap: [0; 2],
+            point: false,
             data: vec![255; 4],
         })?;
         let d = &self.device;

@@ -42,7 +42,10 @@ cargo run --release -- --game "/path/to/smt3hd" --lang ja                    # l
 The game currently boots into its opening: the Atlus logo, the opening movie, then the title screen over the
 press-start movie (skip and confirm with the keyboard or a gamepad), then the main menu over its background movie:
 the entries and their help text in the game's own fonts and distance-field shader, cursor movement, and cancel
-back to "press start". Choosing an entry fades out; what the entries do comes next.
+back to "press start". NEW GAME leads to the difficulty select and its confirmation, then into the opening event:
+its script runs and its dialogue appears in the message window, revealed character by character and paged with
+the confirm button, with its choices and the name entry screen (western languages). It runs to its end with its
+3D scene, music, effects and voices; the game stops there for now.
 
 Useful while developing:
 

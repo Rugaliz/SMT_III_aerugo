@@ -159,12 +159,65 @@ impl UiTree {
             };
             consider(0, g.totals[axis][i]);
         }
-        let others =
-            n.image.as_ref().is_some_and(|i| i.enabled) || n.text.as_ref().is_some_and(|t| t.enabled);
-        if others && best.is_none_or(|(p, _)| p <= 0) {
-            log::warn!("{}: image and text sizes in automatic layouts are not supported yet", n.name);
+        // Images and texts are layout elements of priority 0: minimum 0, no flexible size.
+        if let Some(img) = &n.image
+            && img.enabled
+        {
+            let v = match kind {
+                Kind::Min => 0.0,
+                Kind::Preferred => self.image_preferred_size(img, axis),
+                Kind::Flexible => -1.0,
+            };
+            consider(0, v);
+        }
+        if let Some(t) = &n.text
+            && t.enabled
+        {
+            match kind {
+                Kind::Min => consider(0, 0.0),
+                Kind::Flexible => consider(0, -1.0),
+                Kind::Preferred => match (axis, self.text_preferred.get(&id)) {
+                    (0, Some(&w)) => consider(0, w),
+                    _ => {
+                        if !SIZES_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            log::warn!("{}: text heights in automatic layouts are not supported yet", n.name);
+                        }
+                    }
+                },
+            }
         }
         best.map_or(0.0, |(_, v)| v)
+    }
+
+    /// An image's preferred size: sliced and tiled images their borders, others the sprite's size, in canvas
+    /// units; 0 without a sprite.
+    fn image_preferred_size(&self, img: &crate::tree::Image, axis: usize) -> f32 {
+        let Some(s) = img.sprite.and_then(|i| self.sprites.get(i)) else {
+            return 0.0;
+        };
+        let ppu = s.pixels_per_unit / crate::draw::REFERENCE_PIXELS_PER_UNIT;
+        let size = if img.kind == 1 || img.kind == 2 {
+            if axis == 0 { s.border[0] + s.border[2] } else { s.border[1] + s.border[3] }
+        } else {
+            s.rect[2 + axis]
+        };
+        size / ppu
+    }
+
+    /// Active text nodes whose size an automatic layout reads: children of layout groups and nodes with a
+    /// content size fitter. Their preferred widths go in [`UiTree::text_preferred`] before
+    /// [`UiTree::rebuild_layout`].
+    pub fn layout_text_nodes(&self) -> Vec<NodeId> {
+        self.active_pre_order()
+            .into_iter()
+            .filter(|&id| {
+                let n = self.node(id);
+                n.text.as_ref().is_some_and(|t| t.enabled)
+                    && (n.size_fitter.is_some()
+                        || n.parent
+                            .is_some_and(|p| self.node(p).layout_group.as_ref().is_some_and(|g| g.enabled)))
+            })
+            .collect()
     }
 
     fn min_size(&self, id: NodeId, axis: usize) -> f32 {
@@ -326,6 +379,9 @@ impl UiTree {
 
 /// Clamp as the original's math library does it: below `min` gives `min`, else above `max` gives `max` (so `max`
 /// wins when the bounds cross).
+/// The missing image and text sizes are reported once.
+static SIZES_REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn clamp(v: f32, min: f32, max: f32) -> f32 {
     if v < min {
         min

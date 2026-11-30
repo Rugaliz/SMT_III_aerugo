@@ -1,10 +1,12 @@
 //! The title's screens, built from the game's UI assets.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
+use aerugo_sim::mode_select::{self, ModeSelectView};
 use aerugo_sim::title::{MENU_ITEMS, PRESS_ANIMATOR, TITLE_SPRITES, TitleView};
-use aerugo_ui::{Canvas, Color, NodeId, UiTree};
+use aerugo_ui::{Canvas, Color, NodeId, Sprite, UiTree, load_sprites};
 
 use crate::assets::Assets;
 
@@ -46,22 +48,123 @@ struct Loaded {
     name_window: Option<NodeId>,
 }
 
+/// Mode select's screen: a second copy of the title screens.
+const MODES_GROUP: &str = "titlemode";
+fn mode_item(n: usize) -> String {
+    format!("titlemode/titlemodeselect/titlemode_item{n:02}")
+}
+fn mode_note(n: usize) -> String {
+    format!("titlemode/titlemode_note/Text_modenote{n:02}TM")
+}
+const MODES_BACKGROUNDS: [&str; 2] = ["titlemode/titlemode_bg", "titlemode/titlemode_bg2"];
+const MODES_QUESTION: &str = "titlemode/namechoice";
+const MODES_QUESTION_TEXT: &str = "titlemode/namechoice/talk_window/Text01TM";
+const MODES_ANSWERS: &str = "titlemode/talk01_choice";
+const MODES_YES_CURSOR: &str = "titlemode/talk01_choice/choice_answer01/choice_cursur";
+const MODES_YES_TEXT: &str = "titlemode/talk01_choice/choice_answer01/answer01TM";
+const MODES_NO_CURSOR: &str = "titlemode/talk01_choice/choice_answer02/choice_cursur";
+const MODES_NO_TEXT: &str = "titlemode/talk01_choice/choice_answer02/answer01TM";
+const MODES_FINALE: &str = "finction";
+
+/// Handles into mode select's screen.
+#[derive(Debug, Clone, Copy)]
+struct Modes {
+    root: NodeId,
+    group: Option<NodeId>,
+    items: [Option<NodeId>; 3],
+    item_texts: [Option<NodeId>; 3],
+    notes: [Option<NodeId>; mode_select::NOTE_LINES as usize],
+    backgrounds: [Option<NodeId>; 2],
+    question: Option<NodeId>,
+    question_text: Option<NodeId>,
+    answers: Option<NodeId>,
+    yes_cursor: Option<NodeId>,
+    yes_text: Option<NodeId>,
+    no_cursor: Option<NodeId>,
+    no_text: Option<NodeId>,
+    finale: Option<NodeId>,
+}
+
 #[derive(Debug)]
 pub struct TitleScreens {
     pub ui: UiTree,
     assets: Rc<RefCell<Assets>>,
     loaded: Option<Loaded>,
+    /// The menu screen and the logo screens were removed (they go separately).
+    menu_gone: bool,
+    logos_gone: bool,
+    modes: Option<Modes>,
+    /// Language number, for the images' per-language textures.
+    language: usize,
+    /// The message windows, once built.
+    pub(crate) talk: Option<crate::talk_view::TalkNodes>,
+    /// The name entry screen, while it exists.
+    pub(crate) names: Option<crate::name_view::NameNodes>,
+    /// Sprites of language textures already read (bundle, container path).
+    switched_sprites: HashMap<(String, String), Option<Vec<Sprite>>>,
 }
 
 impl TitleScreens {
-    pub fn new(assets: Rc<RefCell<Assets>>) -> Self {
-        Self { ui: UiTree::new(ROOT_CANVAS, Canvas::DESIGN), assets, loaded: None }
+    pub fn new(assets: Rc<RefCell<Assets>>, language: usize) -> Self {
+        Self {
+            language,
+            switched_sprites: HashMap::new(),
+            ui: UiTree::new(ROOT_CANVAS, Canvas::DESIGN),
+            assets,
+            loaded: None,
+            menu_gone: false,
+            logos_gone: false,
+            modes: None,
+            talk: None,
+            names: None,
+        }
     }
 
-    fn instantiate(&mut self, bundle: &str, dir: &str, name: &str) -> Option<NodeId> {
+    pub(crate) fn language(&self) -> usize {
+        self.language
+    }
+
+    /// The logo screens' handles, while they exist.
+    fn logos(&self) -> Option<Loaded> {
+        self.loaded.filter(|_| !self.logos_gone)
+    }
+
+    /// The menu screen's handles, while it exists.
+    fn menu(&self) -> Option<Loaded> {
+        self.loaded.filter(|_| !self.menu_gone)
+    }
+
+    fn mode<T>(&self, f: impl Fn(&Modes) -> T) -> Option<T> {
+        self.modes.as_ref().map(f)
+    }
+
+    fn mode_node(&self, n: i32, f: impl Fn(&Modes) -> &[Option<NodeId>]) -> Option<NodeId> {
+        let i = usize::try_from(n).ok()?.checked_sub(1)?;
+        self.modes.as_ref().and_then(|m| f(m).get(i).copied().flatten())
+    }
+
+    pub(crate) fn instantiate(&mut self, bundle: &str, dir: &str, name: &str) -> Option<NodeId> {
         let prefab = self.assets.borrow_mut().prefab(bundle, dir, name);
         match prefab {
-            Ok(p) => Some(self.ui.instantiate(&p, self.ui.root())),
+            Ok(p) => {
+                let root = self.ui.instantiate(&p, self.ui.root());
+                // Images marked for it take their language's texture as they are created.
+                let (assets, cache) = (&self.assets, &mut self.switched_sprites);
+                let mut load = |bundle: &str, path: &str| {
+                    cache
+                        .entry((bundle.to_string(), path.to_string()))
+                        .or_insert_with(|| {
+                            let mut a = assets.borrow_mut();
+                            a.bundle(bundle)
+                                .and_then(|ar| load_sprites(ar, bundle, path))
+                                .inspect_err(|e| log::error!("language texture {path}: {e:#}"))
+                                .ok()
+                        })
+                        .clone()
+                };
+                self.ui.switch_textures(root, self.language, &mut load);
+                Some(root)
+            }
             Err(e) => {
                 log::error!("{bundle}/{dir}/{name}: {e:#}");
                 None
@@ -81,7 +184,8 @@ impl TitleScreens {
 
     /// Object `n` (1-based) of one of the menu's numbered lists.
     fn item<const N: usize>(&self, n: i32, list: impl Fn(&Loaded) -> &[Option<NodeId>; N]) -> Option<NodeId> {
-        let l = self.loaded.as_ref()?;
+        let l = self.menu()?;
+        let l = &l;
         let i = usize::try_from(n).ok()?.checked_sub(1)?;
         list(l).get(i).copied().flatten()
     }
@@ -96,6 +200,8 @@ impl TitleView for TitleScreens {
         ) else {
             return;
         };
+        self.menu_gone = false;
+        self.logos_gone = false;
         self.loaded = Some(Loaded {
             menu,
             atlus_root,
@@ -133,85 +239,103 @@ impl TitleView for TitleScreens {
     }
 
     fn unload(&mut self) {
-        if let Some(l) = self.loaded.take() {
-            for n in [l.menu, l.atlus_root, l.rd_root] {
-                self.ui.destroy(n);
-            }
-        }
+        self.destroy_menu();
+        self.destroy_logos();
     }
 
     fn menu_loaded(&self) -> bool {
-        self.loaded.is_some()
+        self.menu().is_some()
+    }
+
+    fn destroy_menu(&mut self) {
+        if let Some(l) = self.menu() {
+            self.ui.destroy(l.menu);
+            self.menu_gone = true;
+        }
+        if self.menu_gone && self.logos_gone {
+            self.loaded = None;
+        }
+    }
+
+    fn destroy_logos(&mut self) {
+        if let Some(l) = self.loaded.filter(|_| !self.logos_gone) {
+            self.ui.destroy(l.atlus_root);
+            self.ui.destroy(l.rd_root);
+            self.logos_gone = true;
+        }
+        if self.menu_gone && self.logos_gone {
+            self.loaded = None;
+        }
     }
 
     fn set_title_shown(&mut self, shown: bool) {
-        self.set_shown(self.loaded.and_then(|l| l.title), shown);
+        self.set_shown(self.menu().and_then(|l| l.title), shown);
     }
 
     fn set_title_position(&mut self, pos: [f32; 3]) {
-        if let Some(n) = self.loaded.and_then(|l| l.title) {
+        if let Some(n) = self.menu().and_then(|l| l.title) {
             self.ui.set_local_position(n, pos);
         }
     }
 
     fn atlus_logo_shown(&self) -> bool {
-        self.shown(self.loaded.and_then(|l| l.atlus))
+        self.shown(self.logos().and_then(|l| l.atlus))
     }
 
     fn set_atlus_logo_shown(&mut self, shown: bool) {
-        self.set_shown(self.loaded.and_then(|l| l.atlus), shown);
+        self.set_shown(self.logos().and_then(|l| l.atlus), shown);
     }
 
     fn set_atlus_logo_color(&mut self, [r, g, b, a]: [f32; 4]) {
-        if let Some(n) = self.loaded.and_then(|l| l.atlus) {
+        if let Some(n) = self.logos().and_then(|l| l.atlus) {
             self.ui.set_image_color(n, Color::new(r, g, b, a));
         }
     }
 
     fn rd_logo_shown(&self) -> bool {
-        self.shown(self.loaded.and_then(|l| l.rd))
+        self.shown(self.logos().and_then(|l| l.rd))
     }
 
     fn set_rd_logo_shown(&mut self, shown: bool) {
-        self.set_shown(self.loaded.and_then(|l| l.rd), shown);
+        self.set_shown(self.logos().and_then(|l| l.rd), shown);
     }
 
     fn warning_shown(&self) -> bool {
-        self.shown(self.loaded.and_then(|l| l.warning))
+        self.shown(self.menu().and_then(|l| l.warning))
     }
 
     fn set_warning_shown(&mut self, shown: bool) {
-        self.set_shown(self.loaded.and_then(|l| l.warning), shown);
+        self.set_shown(self.menu().and_then(|l| l.warning), shown);
     }
 
     fn set_title_sprite_color(&mut self, index: usize, [r, g, b, a]: [f32; 4]) {
-        if let Some(n) = self.loaded.and_then(|l| l.sprites[index]) {
+        if let Some(n) = self.menu().and_then(|l| l.sprites[index]) {
             self.ui.set_image_color(n, Color::new(r, g, b, a));
         }
     }
 
     fn press_anim_enabled(&self) -> bool {
-        self.loaded.and_then(|l| l.press).is_some_and(|n| self.ui.animator_enabled(n))
+        self.menu().and_then(|l| l.press).is_some_and(|n| self.ui.animator_enabled(n))
     }
 
     fn set_press_anim_enabled(&mut self, enabled: bool) {
-        if let Some(n) = self.loaded.and_then(|l| l.press) {
+        if let Some(n) = self.menu().and_then(|l| l.press) {
             self.ui.set_animator_enabled(n, enabled);
         }
     }
 
     fn play_press_anim(&mut self, state: &str, t: f32) {
-        if let Some(n) = self.loaded.and_then(|l| l.press) {
+        if let Some(n) = self.menu().and_then(|l| l.press) {
             self.ui.animator_play(n, state, t);
         }
     }
 
     fn menu_shown(&self) -> bool {
-        self.shown(self.loaded.and_then(|l| l.menu_group))
+        self.shown(self.menu().and_then(|l| l.menu_group))
     }
 
     fn set_menu_shown(&mut self, shown: bool) {
-        self.set_shown(self.loaded.and_then(|l| l.menu_group), shown);
+        self.set_shown(self.menu().and_then(|l| l.menu_group), shown);
     }
 
     fn menu_item_shown(&self, n: i32) -> bool {
@@ -233,7 +357,7 @@ impl TitleView for TitleScreens {
     }
 
     fn set_menu_cursor_position(&mut self, pos: [f32; 3]) {
-        if let Some(id) = self.loaded.and_then(|l| l.cursor) {
+        if let Some(id) = self.menu().and_then(|l| l.cursor) {
             self.ui.set_position(id, pos);
         }
     }
@@ -249,10 +373,172 @@ impl TitleView for TitleScreens {
     }
 
     fn name_window_shown(&self) -> bool {
-        self.shown(self.loaded.and_then(|l| l.name_window))
+        self.shown(self.menu().and_then(|l| l.name_window))
     }
 
     fn set_name_window_shown(&mut self, shown: bool) {
-        self.set_shown(self.loaded.and_then(|l| l.name_window), shown);
+        self.set_shown(self.menu().and_then(|l| l.name_window), shown);
+    }
+}
+
+impl ModeSelectView for TitleScreens {
+    fn load(&mut self) {
+        let Some(root) = self.instantiate("common", "dds3data/UI", "titleUI") else { return };
+        let find = |p: &str| self.ui.find(root, p);
+        let modes = Modes {
+            root,
+            group: find(MODES_GROUP),
+            items: std::array::from_fn(|i| find(&mode_item(i + 1))),
+            item_texts: std::array::from_fn(|i| find(&format!("{}/Text_mode_g", mode_item(i + 1)))),
+            notes: std::array::from_fn(|i| find(&mode_note(i + 1))),
+            backgrounds: MODES_BACKGROUNDS.map(find),
+            question: find(MODES_QUESTION),
+            question_text: find(MODES_QUESTION_TEXT),
+            answers: find(MODES_ANSWERS),
+            yes_cursor: find(MODES_YES_CURSOR),
+            yes_text: find(MODES_YES_TEXT),
+            no_cursor: find(MODES_NO_CURSOR),
+            no_text: find(MODES_NO_TEXT),
+            finale: find(MODES_FINALE),
+        };
+        let missing = [modes.group, modes.question, modes.question_text, modes.answers, modes.finale]
+            .into_iter()
+            .chain([modes.yes_cursor, modes.yes_text, modes.no_cursor, modes.no_text])
+            .chain(modes.items)
+            .chain(modes.item_texts)
+            .chain(modes.notes)
+            .chain(modes.backgrounds)
+            .filter(Option::is_none)
+            .count();
+        if missing > 0 {
+            log::error!("{missing} mode select objects not found");
+        }
+        self.modes = Some(modes);
+    }
+
+    fn unload(&mut self) {
+        if let Some(m) = self.modes.take() {
+            self.ui.destroy(m.root);
+        }
+    }
+
+    fn loaded(&self) -> bool {
+        self.modes.is_some()
+    }
+
+    fn modes_shown(&self) -> bool {
+        self.shown(self.mode(|m| m.group).flatten())
+    }
+
+    fn set_modes_shown(&mut self, shown: bool) {
+        self.set_shown(self.mode(|m| m.group).flatten(), shown);
+    }
+
+    fn item_shown(&self, n: i32) -> bool {
+        self.shown(self.mode_node(n, |m| &m.items))
+    }
+
+    fn set_item_shown(&mut self, n: i32, shown: bool) {
+        self.set_shown(self.mode_node(n, |m| &m.items), shown);
+    }
+
+    fn item_param(&self, n: i32) -> Option<i32> {
+        self.mode_node(n, |m| &m.items).and_then(|id| self.ui.animator_int(id, mode_select::ITEM_PARAM))
+    }
+
+    fn set_item_param(&mut self, n: i32, v: i32) {
+        if let Some(id) = self.mode_node(n, |m| &m.items) {
+            self.ui.set_animator_int(id, mode_select::ITEM_PARAM, v);
+        }
+    }
+
+    fn set_item_text(&mut self, n: i32, text: &str) {
+        if let Some(id) = self.mode_node(n, |m| &m.item_texts) {
+            self.ui.set_text(id, text);
+        }
+    }
+
+    fn set_note_text(&mut self, n: i32, text: &str) -> bool {
+        match self.mode_node(n, |m| &m.notes) {
+            Some(id) => {
+                self.ui.set_text(id, text);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn background_shown(&self, n: i32) -> Option<bool> {
+        self.mode_node(n, |m| &m.backgrounds).map(|id| self.ui.active_self(id))
+    }
+
+    fn set_background_shown(&mut self, n: i32, shown: bool) {
+        self.set_shown(self.mode_node(n, |m| &m.backgrounds), shown);
+    }
+
+    fn set_question_shown(&mut self, shown: bool) {
+        self.set_shown(self.mode(|m| m.question).flatten(), shown);
+    }
+
+    fn set_question_text(&mut self, text: &str) {
+        if let Some(id) = self.mode(|m| m.question_text).flatten() {
+            self.ui.set_text(id, text);
+        }
+    }
+
+    fn set_question_line_spacing(&mut self, spacing: f32) {
+        if let Some(id) = self.mode(|m| m.question_text).flatten() {
+            self.ui.set_text_line_spacing(id, spacing);
+        }
+    }
+
+    fn set_answers_shown(&mut self, shown: bool) {
+        self.set_shown(self.mode(|m| m.answers).flatten(), shown);
+    }
+
+    fn answers_param(&self) -> Option<i32> {
+        self.mode(|m| m.answers).flatten().and_then(|id| self.ui.animator_int(id, mode_select::CHOICE_PARAM))
+    }
+
+    fn set_answers_param(&mut self, v: i32) {
+        if let Some(id) = self.mode(|m| m.answers).flatten() {
+            self.ui.set_animator_int(id, mode_select::CHOICE_PARAM, v);
+        }
+    }
+
+    fn yes_cursor_shown(&self) -> bool {
+        self.shown(self.mode(|m| m.yes_cursor).flatten())
+    }
+
+    fn set_yes_cursor_shown(&mut self, shown: bool) {
+        self.set_shown(self.mode(|m| m.yes_cursor).flatten(), shown);
+    }
+
+    fn no_cursor_shown(&self) -> bool {
+        self.shown(self.mode(|m| m.no_cursor).flatten())
+    }
+
+    fn set_no_cursor_shown(&mut self, shown: bool) {
+        self.set_shown(self.mode(|m| m.no_cursor).flatten(), shown);
+    }
+
+    fn set_yes_text(&mut self, text: &str) {
+        if let Some(id) = self.mode(|m| m.yes_text).flatten() {
+            self.ui.set_text(id, text);
+        }
+    }
+
+    fn set_no_text(&mut self, text: &str) {
+        if let Some(id) = self.mode(|m| m.no_text).flatten() {
+            self.ui.set_text(id, text);
+        }
+    }
+
+    fn finale_shown(&self) -> bool {
+        self.shown(self.mode(|m| m.finale).flatten())
+    }
+
+    fn set_finale_shown(&mut self, shown: bool) {
+        self.set_shown(self.mode(|m| m.finale).flatten(), shown);
     }
 }

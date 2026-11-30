@@ -197,3 +197,90 @@ fn menu_choice_window_rests_hidden() {
     assert_eq!(ui.node(choice).canvas_group.as_ref().unwrap().alpha, 0.0);
     assert_eq!(ui.node(choice).transform.anchored_position[0], 1500.0);
 }
+
+#[test]
+fn mode_entries_switch_state_on_their_parameter() {
+    let Some(ar) = bundle("common") else {
+        eprintln!("AERUGO_GAME_DIR not set, skipping");
+        return;
+    };
+    let p = Prefab::load(&ar, "common", "Assets/AssetBundle/AssetData/dds3data/UI/titleUI.prefab").unwrap();
+    let mut ui = UiTree::new("Canvas_UI", Canvas::DESIGN);
+    let root = ui.instantiate(&p, ui.root());
+    let modes = ui.find(root, "titlemode").unwrap();
+    ui.set_active(modes, true);
+    let item = ui.find(root, "titlemode/titlemodeselect/titlemode_item02").unwrap();
+    let state = |ui: &UiTree| {
+        let a = ui.node(item).animator.as_ref().unwrap();
+        a.def.states[a.state].name
+    };
+    let name = |s: &str| aerugo_ui::anim::crc32(s.as_bytes());
+    // The parameter starts at 0: the first update takes the "off" state from the empty default state.
+    assert_eq!(ui.animator_int(item, "titlemode_item"), Some(0));
+    ui.advance_animators(1.0 / 30.0);
+    assert_eq!(state(&ui), name("titlemode_item_off"));
+    ui.set_animator_int(item, "titlemode_item", 1);
+    ui.advance_animators(1.0 / 30.0);
+    assert_eq!(state(&ui), name("titlemode_item_on"));
+    // Hiding and showing the screen starts the animator over with its parameter at the default.
+    ui.set_active(modes, false);
+    ui.set_active(modes, true);
+    assert_eq!(ui.animator_int(item, "titlemode_item"), Some(0));
+}
+
+#[test]
+fn images_take_their_language_texture() {
+    let (Some(ar), Some(en)) = (bundle("common"), bundle("ui_tex_en")) else {
+        eprintln!("AERUGO_GAME_DIR not set, skipping");
+        return;
+    };
+    let p = Prefab::load(&ar, "common", "Assets/AssetBundle/AssetData/dds3data/UI/titleUI.prefab").unwrap();
+    let mut ui = UiTree::new("Canvas_UI", Canvas::DESIGN);
+    let root = ui.instantiate(&p, ui.root());
+    let card = ui.find(root, "finction/finctionImage").unwrap();
+    let before = ui.node(card).image.as_ref().unwrap().sprite.unwrap();
+    let mut loads = Vec::new();
+    ui.switch_textures(root, 1, &mut |b: &str, path: &str| {
+        loads.push((b.to_string(), path.to_string()));
+        aerugo_ui::load_sprites(&en, b, path).ok()
+    });
+    assert!(loads.contains(&(
+        "ui_tex_en".to_string(),
+        "Assets/AssetBundle/AssetData/dds3data/UI/tex_en/fiction_en.png".to_string()
+    )));
+    let after = ui.node(card).image.as_ref().unwrap().sprite.unwrap();
+    assert_ne!(before, after);
+    assert_eq!(ui.sprites[after].name, ui.sprites[before].name);
+    assert_eq!(ui.sprites[after].texture.bundle.as_ref(), "ui_tex_en");
+}
+
+#[test]
+fn message_lines_measure_with_the_window_text() {
+    use aerugo_ui::font::FontAsset;
+    use aerugo_ui::text::preferred_width;
+    let Some(ar) = bundle("common") else {
+        eprintln!("AERUGO_GAME_DIR not set, skipping");
+        return;
+    };
+    let p =
+        Prefab::load(&ar, "common", "Assets/AssetBundle/AssetData/dds3data/UI/talkUI_oubei.prefab").unwrap();
+    let mut ui = UiTree::new("Canvas_UI", Canvas::DESIGN);
+    let root = ui.instantiate(&p, ui.root());
+    let line = ui.find(root, "talk01/talk_window/Text01TM").unwrap();
+    let t = ui.text(line).unwrap().clone();
+    let fonts = bundle("font-en").unwrap();
+    let font = fonts
+        .container
+        .iter()
+        .filter(|(p, _)| p.ends_with("fot-matissepron-b sdf.asset"))
+        .find_map(|(_, r)| FontAsset::load(&fonts, *r).ok())
+        .unwrap();
+    let w = |s: &str| preferred_width(s, &font, &|_| None, &t.style);
+    let first = w("...A world that loses its power will fade into nothing.");
+    let long = w("The world will fall for its sins, and everyone living will vanish...");
+    eprintln!("size {} first {first} long {long}", t.style.font_size);
+    // The first line fits the English line width (1494); trailing spaces do not count.
+    assert!(first > 1000.0 && first < 1494.0);
+    assert_eq!(w("...A world. "), w("...A world."));
+    assert!(long > first);
+}

@@ -1,0 +1,448 @@
+//! Script processes: each runs one procedure of a flow script, a slice per tick, and carries out the
+//! script's commands.
+
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use crate::fade::FadeHost;
+use crate::global::GlobalHost;
+use crate::message::{MessageEnv, MessageHost, MessageManager};
+use crate::name_entry::{self, NameEntryHost};
+use crate::process::{ProcessFn, ProcessId, Scheduler};
+use crate::scene::{self, SceneHost};
+use crate::script::{GLOBAL_VARIABLES, Script, ScriptHost, ScriptWork, Trace};
+use crate::script_commands::COMMAND_ARGUMENTS;
+use crate::sequence;
+use crate::sound::{self, SoundBackend, Sounds};
+
+/// Priority of an event's main script.
+pub const EVENT_SCRIPT_PRIORITY: u32 = 0x3EB;
+
+/// Script command numbers the port carries out.
+mod cmd {
+    pub const MESSAGE: u16 = 0;
+    pub const OPEN_WINDOW: u16 = 1;
+    pub const CLOSE_WINDOW: u16 = 2;
+    pub const SELECT: u16 = 3;
+    pub const FLAG_CHECK: u16 = 7;
+    pub const FLAG_SET: u16 = 8;
+    pub const NEXT_FRAME: u16 = 13;
+    pub const WAIT: u16 = 14;
+    pub const FADE_IN: u16 = 15;
+    pub const FADE_OUT: u16 = 16;
+    pub const RUN_PROCEDURE: u16 = 165;
+    pub const WAIT_PROCESS: u16 = 167;
+    pub const EXIT_EVENT: u16 = 46;
+    pub const SELECT_CAMERA: u16 = 18;
+    pub const MOVE_CAMERA: u16 = 19;
+    pub const SET_SKY: u16 = 20;
+    pub const REMOVE_UNIT: u16 = 22;
+    pub const BLURS_OFF: u16 = 67;
+    pub const SOFTEN: u16 = 71;
+    pub const SKY_ALPHA: u16 = 72;
+    pub const PLACE_UNIT: u16 = 74;
+    pub const WAIT_MOTION: u16 = 75;
+    pub const REMOVE_FIELD: u16 = 78;
+    pub const SHOW_UNIT: u16 = 105;
+    pub const HIDE_UNIT: u16 = 106;
+    pub const MOTION: u16 = 115;
+    pub const SEARCH: u16 = 148;
+    pub const FADE_UNIT: u16 = 179;
+    pub const LIGHT_COLOR: u16 = 180;
+    pub const LIGHT_DIRECTION: u16 = 181;
+    pub const AMBIENT: u16 = 182;
+    pub const FOG_COLOR: u16 = 187;
+    pub const FOG: u16 = 188;
+    pub const LOAD_PACK: u16 = 200;
+    pub const ADD_UNIT: u16 = 201;
+    pub const SHOW_FIELD: u16 = 202;
+    pub const LOOP_PATH: u16 = 232;
+    pub const MULTI_BLUR: u16 = 234;
+    pub const MULTI_BLUR_COLOR: u16 = 235;
+    pub const MULTI_BLUR_AREA: u16 = 236;
+    pub const MULTI_BLUR_ON: u16 = 237;
+    pub const DISTORTION: u16 = 239;
+    pub const DISTORTION_COLOR: u16 = 240;
+    pub const DISTORTION_AREA: u16 = 241;
+    pub const DISTORTION_ON: u16 = 242;
+    pub const UNIT_SHADOW_OFF: u16 = 292;
+    pub const SKY_BLUR_ON: u16 = 293;
+    pub const FILTER: u16 = 301;
+    pub const FILTER_COLOR: u16 = 302;
+    pub const FILTER_ON: u16 = 304;
+    pub const FILTER_OFF: u16 = 305;
+    pub const LOAD_SOUND: u16 = 141;
+    pub const PLAY_MUSIC: u16 = 142;
+    pub const PLAY_EFFECT: u16 = 143;
+    pub const FADE_OUT_MUSIC: u16 = 144;
+    pub const NAME_ENTRY: u16 = 289;
+    pub const CHANGE_MUSIC: u16 = 312;
+    pub const WINDOW_TYPE: u16 = 352;
+}
+
+/// The flag-check command reads a configuration bit instead of an event flag for this flag number.
+const CONFIG_FLAG: i32 = 0xAF2;
+/// That configuration bit.
+const CONFIG_FLAG_BIT: u32 = 9;
+
+/// What script processes need from the game.
+pub trait ScriptProcessHost: MessageHost + FadeHost + GlobalHost + NameEntryHost + SceneHost {
+    /// The sound system and what plays its clips.
+    fn sounds(&mut self) -> (&mut Sounds, &mut dyn SoundBackend);
+    /// A game configuration bit.
+    fn config_bit(&self, bit: u32) -> bool;
+    /// Commands already reported as not ported (each is reported once).
+    fn unported_commands(&mut self) -> &mut HashSet<u16>;
+}
+
+/// A script process's data.
+type Data = Option<ScriptWork>;
+
+/// Start a script process running procedure `start` of `script`: messages get their own instance. Returns
+/// the process.
+pub fn start<C: ScriptProcessHost>(
+    ctx: &mut C,
+    s: &mut Scheduler<C>,
+    priority: u32,
+    script: Rc<Script>,
+    start: usize,
+    start_delay: i32,
+) -> Option<ProcessId> {
+    let name: String = script
+        .procedures
+        .get(start)
+        .map(|p| p.name.chars().filter(|&c| c != '\0').collect())
+        .unwrap_or_default();
+    let messages = script.messages.clone();
+    let mut work = ScriptWork::new(script, start);
+    if !messages.is_empty() {
+        work.message_handle = ctx.with_messages(|m, _| m.initialize(messages));
+    }
+    let data: Box<Data> = Box::new(Some(work));
+    s.start(
+        &name,
+        priority,
+        start_delay,
+        1,
+        Some(ProcessFn(run::<C>)),
+        Some(ProcessFn(shutdown::<C>)),
+        Some(data),
+    )
+}
+
+fn take_work<C>(s: &mut Scheduler<C>, id: ProcessId) -> Option<ScriptWork> {
+    s.data_mut(id).and_then(|d| d.downcast_mut::<Data>()).and_then(Option::take)
+}
+
+fn run<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<ProcessFn<C>> {
+    let mut work = take_work(s, id)?;
+    let trace = {
+        let mut r = Runner { ctx, s, me: id };
+        work.trace(&mut r)
+    };
+    if let Some(d) = s.data_mut(id).and_then(|d| d.downcast_mut::<Data>()) {
+        *d = Some(work);
+    }
+    if trace == Trace::Ended {
+        s.request_end(id);
+    }
+    None
+}
+
+/// The script ended: its message instance is released.
+fn shutdown<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<ProcessFn<C>> {
+    if let Some(work) = take_work(s, id)
+        && work.message_handle >= 0
+    {
+        let h = work.message_handle;
+        ctx.with_messages(|m, env| m.release(h, env.view));
+    }
+    s.set_data(id, None);
+    None
+}
+
+/// The script host while one process runs.
+struct Runner<'a, C> {
+    ctx: &'a mut C,
+    s: &'a mut Scheduler<C>,
+    me: ProcessId,
+}
+
+impl<C: ScriptProcessHost> Runner<'_, C> {
+    fn messages<R>(&mut self, f: impl FnOnce(&mut MessageManager, &mut MessageEnv) -> R) -> R {
+        self.ctx.with_messages(f)
+    }
+}
+
+impl<C: ScriptProcessHost> Runner<'_, C> {
+    /// Arguments `from`, `from + 1` and so on as floats.
+    fn floats<const N: usize>(&mut self, work: &ScriptWork, from: usize) -> [f32; N] {
+        let mut v = [0.0; N];
+        for (i, x) in v.iter_mut().enumerate() {
+            *x = work.float_arg(self, from + i);
+        }
+        v
+    }
+
+    /// The first four arguments as a color.
+    fn rgba(&mut self, work: &ScriptWork) -> [u8; 4] {
+        let mut v = [0; 4];
+        for (i, x) in v.iter_mut().enumerate() {
+            *x = work.int_arg(self, i) as u8;
+        }
+        v
+    }
+
+    /// Commands of the 3D scene. False when `index` is none of them.
+    fn scene_command(&mut self, index: u16, work: &mut ScriptWork) -> bool {
+        let mut i = [0; 6];
+        // (The search command's argument is a string.)
+        let count = if index == cmd::SEARCH { 0 } else { self.command_arguments(index).min(i.len()) };
+        for (n, v) in i.iter_mut().enumerate().take(count) {
+            *v = work.int_arg(self, n);
+        }
+        match index {
+            cmd::LOAD_PACK => scene::load_pack(self.ctx, i[0]),
+            cmd::SHOW_FIELD => scene::load_field(self.ctx, i[0], i[1]),
+            cmd::REMOVE_FIELD => scene::clear_field(self.ctx),
+            cmd::ADD_UNIT => {
+                let id = scene::add_unit(self.ctx, i[0], i[1]);
+                work.set_return(id);
+            }
+            cmd::REMOVE_UNIT => scene::remove_unit(self.ctx, i[0]),
+            cmd::SEARCH => {
+                let name = String::from_utf8_lossy(work.str_arg(0)).trim_end_matches('\0').to_string();
+                let id = self.ctx.scene().search(&name);
+                work.set_return(id);
+            }
+            cmd::SELECT_CAMERA => self.ctx.scene().select_camera(i[0]),
+            cmd::MOVE_CAMERA => self.ctx.scene().move_camera(i[0], i[1]),
+            cmd::LOOP_PATH => self.ctx.scene().loop_path(i[0]),
+            cmd::PLACE_UNIT => self.ctx.scene().place_unit(i[0], i[1]),
+            cmd::SHOW_UNIT => self.ctx.scene().show_unit(i[0], true),
+            cmd::HIDE_UNIT => self.ctx.scene().show_unit(i[0], false),
+            cmd::WAIT_MOTION => self.ctx.scene().set_wait_motion(i[0], i[1]),
+            cmd::MOTION => self.ctx.scene().start_motion(i[0], i[1], i[2], i[3], i[4]),
+            cmd::FADE_UNIT => {
+                let alpha = work.float_arg(self, 2);
+                self.ctx.scene().fade_unit(i[0], i[1], alpha);
+            }
+            cmd::LIGHT_COLOR => {
+                let v = self.floats(work, 1);
+                self.ctx.scene().set_light_color(i[0], v);
+            }
+            cmd::LIGHT_DIRECTION => {
+                let v = self.floats(work, 1);
+                self.ctx.scene().set_light_dir(i[0], v);
+            }
+            cmd::AMBIENT => {
+                let v = self.floats(work, 1);
+                self.ctx.scene().set_ambient(i[0], v);
+            }
+            cmd::FOG_COLOR => {
+                let v = self.floats(work, 1);
+                self.ctx.scene().set_fog_color(i[0], v);
+            }
+            cmd::FOG => {
+                // Maximum, near, minimum, far.
+                let v = [i[1], i[3], i[2], i[4]].map(|v| v as f32);
+                self.ctx.scene().set_fog(i[0], v);
+            }
+            cmd::SET_SKY => self.ctx.scene().set_sky(i[0], i[1]),
+            cmd::SKY_ALPHA => self.ctx.scene().set_sky_alpha(i[0], i[1]),
+            cmd::MULTI_BLUR => {
+                let [rotation, scale] = self.floats(work, 0);
+                self.ctx.scene().effects.set_multi_blur(rotation, scale, i[2]);
+            }
+            cmd::MULTI_BLUR_COLOR => {
+                let c = self.rgba(work);
+                self.ctx.scene().effects.set_multi_blur_color(c);
+            }
+            cmd::MULTI_BLUR_AREA => self.ctx.scene().effects.set_multi_blur_area(i[0], [i[1], i[2]]),
+            cmd::MULTI_BLUR_ON => self.ctx.scene().effects.multi_blur_on(i[0]),
+            cmd::DISTORTION => {
+                // Number, width, interval, speed, rotation, distortion, blend.
+                let [speed, _, distortion] = self.floats(work, 3);
+                let blend = work.int_arg(self, 6);
+                self.ctx.scene().effects.set_distortion(i[1], speed, distortion, blend);
+            }
+            cmd::DISTORTION_COLOR => {
+                let c = self.rgba(work);
+                self.ctx.scene().effects.set_distortion_color(c);
+            }
+            cmd::DISTORTION_AREA => self.ctx.scene().effects.set_distortion_area(i[0], [i[1], i[2]]),
+            cmd::DISTORTION_ON => self.ctx.scene().effects.distortion_on(i[0]),
+            cmd::BLURS_OFF => self.ctx.scene().effects.blurs_off(),
+            cmd::FILTER => self.ctx.scene().effects.set_filter(i[0]),
+            cmd::FILTER_COLOR => {
+                let c = self.rgba(work);
+                self.ctx.scene().effects.set_filter_color(c);
+            }
+            cmd::FILTER_ON => self.ctx.scene().effects.filter_on(i[0]),
+            cmd::FILTER_OFF => self.ctx.scene().effects.filter_off(i[0]),
+            // Toon softness is the units' own in the events ported so far; unit shadows and the sky's blur are
+            // not ported.
+            cmd::SOFTEN | cmd::UNIT_SHADOW_OFF | cmd::SKY_BLUR_ON => {}
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
+    fn global_ints(&mut self) -> &mut [i32; GLOBAL_VARIABLES] {
+        &mut self.ctx.global().ints
+    }
+
+    fn global_floats(&mut self) -> &mut [f32; GLOBAL_VARIABLES] {
+        &mut self.ctx.global().floats
+    }
+
+    fn command_arguments(&self, index: u16) -> usize {
+        COMMAND_ARGUMENTS.get(usize::from(index)).map_or(0, |&n| usize::from(n))
+    }
+
+    fn command(&mut self, index: u16, work: &mut ScriptWork) -> bool {
+        let handle = work.message_handle;
+        match index {
+            cmd::MESSAGE => {
+                if handle < 0 {
+                    return true;
+                }
+                let n = work.int_arg(self, 0);
+                self.messages(|m, env| m.message_command(handle, n, env))
+            }
+            cmd::OPEN_WINDOW => {
+                if handle >= 0 {
+                    self.messages(|m, _| m.open_window_command(handle));
+                }
+                true
+            }
+            cmd::CLOSE_WINDOW => {
+                if handle < 0 {
+                    return true;
+                }
+                self.messages(|m, env| m.close_window_command(handle, env.view))
+            }
+            cmd::SELECT => {
+                if handle < 0 {
+                    return true;
+                }
+                let n = work.int_arg(self, 0);
+                match self.messages(|m, env| m.select_command(handle, n, env)) {
+                    Some(chosen) => {
+                        work.set_return(chosen);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            cmd::WINDOW_TYPE => {
+                if handle >= 0 {
+                    let (t, a) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                    self.messages(|m, _| m.window_type_command(handle, t, a));
+                }
+                true
+            }
+            cmd::FLAG_CHECK => {
+                let n = work.int_arg(self, 0);
+                let v = if n == CONFIG_FLAG {
+                    !self.ctx.config_bit(CONFIG_FLAG_BIT)
+                } else {
+                    self.ctx.global().flag(n)
+                };
+                work.set_return(i32::from(v));
+                true
+            }
+            cmd::FLAG_SET => {
+                let n = work.int_arg(self, 0);
+                self.ctx.global().set_flag(n);
+                true
+            }
+            cmd::NEXT_FRAME => work.command_timer != 0,
+            cmd::WAIT => {
+                let n = work.int_arg(self, 0);
+                n < 1 || work.command_timer >= n
+            }
+            cmd::FADE_IN | cmd::FADE_OUT => {
+                // Starts the fade and goes on the next tick (it does not wait for the fade).
+                if work.command_timer != 0 {
+                    return true;
+                }
+                let c = match work.int_arg(self, 0) {
+                    0 => 0,
+                    1 => 0xFF,
+                    _ => return true,
+                };
+                let ticks = work.int_arg(self, 1).clamp(0, i32::from(u16::MAX)) as u16;
+                let f = self.ctx.fade();
+                if index == cmd::FADE_IN {
+                    f.fade_in(c, c, c, ticks);
+                } else {
+                    f.fade_out(c, c, c, ticks);
+                }
+                false
+            }
+            cmd::RUN_PROCEDURE => {
+                let proc = work.int_arg(self, 0);
+                let Ok(p) = usize::try_from(proc) else {
+                    log::warn!("script: run procedure {proc} (negative) is not ported");
+                    return true;
+                };
+                if p >= work.script.procedures.len() {
+                    return true;
+                }
+                let priority = self.s.priority(self.me).wrapping_sub(work.int_arg(self, 1) as u32);
+                let script = work.script.clone();
+                if let Some(child) = start(self.ctx, self.s, priority, script, p, 0) {
+                    work.set_return(self.s.unique_id(child));
+                }
+                true
+            }
+            cmd::EXIT_EVENT => {
+                sequence::exit(self.s);
+                true
+            }
+            // Event music is loaded with the event's files.
+            cmd::LOAD_SOUND => work.command_timer != 0,
+            cmd::PLAY_MUSIC | cmd::PLAY_EFFECT | cmd::FADE_OUT_MUSIC => {
+                let (event, n) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                if let Some(n) = sound::event_sound(event, n) {
+                    let (sounds, backend) = self.ctx.sounds();
+                    match index {
+                        cmd::PLAY_MUSIC => sounds.play_music(backend, n),
+                        cmd::PLAY_EFFECT => sounds.play_effect(backend, n),
+                        _ => sounds.fade_out_music_number(backend, n),
+                    }
+                }
+                true
+            }
+            cmd::CHANGE_MUSIC => {
+                let (event, n) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                let id = if n < 0 { Some(-1) } else { sound::event_sound(event, n) };
+                if let Some(id) = id {
+                    let (sounds, backend) = self.ctx.sounds();
+                    sounds.change_music(backend, id);
+                }
+                true
+            }
+            cmd::NAME_ENTRY => {
+                let (who, mode) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                let done = name_entry::command(self.ctx, self.s, who, mode);
+                work.set_return(i32::from(!done));
+                done
+            }
+            cmd::WAIT_PROCESS => {
+                let unique = work.int_arg(self, 0);
+                !self.s.find_by_unique_id(unique).is_some_and(|p| self.s.exists(p))
+            }
+            _ if self.scene_command(index, work) => true,
+            _ => {
+                if self.ctx.unported_commands().insert(index) {
+                    log::warn!("script command {index} is not ported yet (skipped)");
+                }
+                true
+            }
+        }
+    }
+}

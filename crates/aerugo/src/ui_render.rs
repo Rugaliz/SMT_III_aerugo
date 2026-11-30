@@ -27,20 +27,34 @@ pub struct UiRenderer {
     textures: HashMap<TextureRef, TextureId>,
     failed: HashSet<TextureRef>,
     white: Option<TextureId>,
-    text: TextRenderer,
+    text: Rc<RefCell<TextRenderer>>,
     /// The player's resource files, opened on first use (`None` inside: they failed to open).
     player: Option<Option<PlayerFiles>>,
 }
 
 impl UiRenderer {
-    pub fn new(assets: Rc<RefCell<Assets>>) -> Self {
-        Self {
-            assets,
-            textures: HashMap::new(),
-            failed: HashSet::new(),
-            white: None,
-            text: TextRenderer::default(),
-            player: None,
+    /// `text` is shared with the game, which measures message text with it.
+    pub fn new(assets: Rc<RefCell<Assets>>, text: Rc<RefCell<TextRenderer>>) -> Self {
+        Self { assets, textures: HashMap::new(), failed: HashSet::new(), white: None, text, player: None }
+    }
+
+    /// Measure the text nodes automatic layouts read (before the layout is rebuilt).
+    pub fn measure_layout_texts(&mut self, ui: &mut UiTree, lang: usize) {
+        ui.text_preferred.clear();
+        open_player(&mut self.player, &mut self.assets.borrow_mut());
+        for id in ui.layout_text_nodes() {
+            let Some(t) = ui.text(id) else { continue };
+            let player = self.player.as_mut().and_then(Option::as_mut);
+            let w = self.text.borrow_mut().preferred_width(
+                &mut self.assets.borrow_mut(),
+                player,
+                t,
+                &t.text,
+                lang,
+            );
+            if let Some(w) = w {
+                ui.text_preferred.insert(id, w);
+            }
         }
     }
 
@@ -54,6 +68,8 @@ impl UiRenderer {
             height: 1,
             format: aerugo_unity::TextureFormat::Rgba32,
             mip_count: 1,
+            wrap: [0; 2],
+            point: false,
             data: vec![255; 4],
         };
         let t = gfx.upload_texture(&tex)?;
@@ -93,7 +109,12 @@ impl UiRenderer {
                 tex,
                 pos: q.pos.map(to_ndc),
                 uv: q.uv,
-                color: q.color.to_f32(),
+                color: {
+                    let [r, g, b, a] = q.color.to_f32();
+                    let m = &q.material;
+                    [r * m.color_scale, g * m.color_scale, b * m.color_scale, a * m.alpha_scale]
+                },
+                additive: q.material.additive,
             }));
         };
         for d in ui.draw_list() {
@@ -113,14 +134,9 @@ impl UiRenderer {
                     let (textures, failed) = (&mut self.textures, &mut self.failed);
                     let mut atlas = |a: &mut Assets, r: &TextureRef| texture(a, textures, failed, gfx, r);
                     let mut a = self.assets.borrow_mut();
-                    if self.player.is_none() {
-                        // Type trees for the player files come from a font bundle (materials and shaders).
-                        let game = a.game().to_path_buf();
-                        let p = a.bundle("font-en").and_then(|b| PlayerFiles::open(&game, b));
-                        self.player = Some(p.inspect_err(|e| log::error!("player files: {e:#}")).ok());
-                    }
+                    open_player(&mut self.player, &mut a);
                     let player = self.player.as_mut().and_then(|p| p.as_mut());
-                    for draw in self.text.draw(&mut a, player, ui, &t, lang, view, &mut atlas) {
+                    for draw in self.text.borrow_mut().draw(&mut a, player, ui, &t, lang, view, &mut atlas) {
                         out.push(DrawItem::Text(Box::new(draw)));
                     }
                 }
@@ -136,6 +152,7 @@ impl UiRenderer {
             pos: [[-hw, -hh], [-hw, hh], [hw, -hh], [hw, hh]],
             uv: [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]],
             color,
+            material: Default::default(),
         };
         push(&mut out, &layer, white);
         Ok(out)
@@ -170,6 +187,15 @@ fn texture(
             failed.insert(r.clone());
             None
         }
+    }
+}
+
+/// Open the player's resource files once (type trees for them come from a font bundle: materials and shaders).
+fn open_player(player: &mut Option<Option<PlayerFiles>>, a: &mut Assets) {
+    if player.is_none() {
+        let game = a.game().to_path_buf();
+        let p = a.bundle("font-en").and_then(|b| PlayerFiles::open(&game, b));
+        *player = Some(p.inspect_err(|e| log::error!("player files: {e:#}")).ok());
     }
 }
 

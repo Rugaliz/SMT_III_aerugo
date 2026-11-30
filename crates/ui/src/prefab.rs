@@ -10,8 +10,9 @@ use serde_json::Value;
 use crate::anim::AnimatorDef;
 use crate::color::Color;
 use crate::layout::{CanvasGroup, LayoutElement, LayoutGroup, SizeFitter};
+use crate::tex_switch::TexSwitch;
 use crate::text::TextStyle;
-use crate::tree::{AssetRef, Image, RectTransform, Sprite, Text};
+use crate::tree::{AssetRef, Image, ImageMaterial, RectTransform, Sprite, Text};
 
 /// A texture inside a bundle: the bundle's name and the object.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -35,6 +36,9 @@ pub struct PrefabNode {
     pub layout_group: Option<LayoutGroup>,
     pub layout_element: Option<LayoutElement>,
     pub size_fitter: Option<SizeFitter>,
+    pub tex_switch: Option<TexSwitch>,
+    /// Sorting order, for a nested canvas that overrides it.
+    pub sorting_order: Option<i32>,
 }
 
 impl PrefabNode {
@@ -52,6 +56,8 @@ impl PrefabNode {
             layout_group: None,
             layout_element: None,
             size_fitter: None,
+            tex_switch: None,
+            sorting_order: None,
         }
     }
 }
@@ -62,6 +68,15 @@ pub struct Prefab {
     pub nodes: Vec<PrefabNode>,
     pub sprites: Vec<Sprite>,
 }
+
+/// The shader most image materials use, and its fixed factors: color and opacity.
+const GLOW_SHADER: &str = "Atlus/AtlusMat_UI";
+const GLOW_COLOR_SCALE: f32 = 1.1;
+const GLOW_ALPHA_SCALE: f32 = 1.25;
+/// Blend factors of materials.
+const BLEND_ONE: i32 = 1;
+const BLEND_SRC_ALPHA: i32 = 5;
+const BLEND_ONE_MINUS_SRC_ALPHA: i32 = 10;
 
 /// Objects of one serialized file, indexed by path ID.
 struct File<'a> {
@@ -191,6 +206,28 @@ fn transform(class: &str, v: &Value) -> Result<RectTransform> {
     Ok(t)
 }
 
+/// The sprites stored under container path `asset_path` (a texture and its sprites) in `ar`, a bundle opened
+/// from a file named `bundle`.
+pub fn load_sprites(ar: &Archive, bundle: &str, asset_path: &str) -> Result<Vec<Sprite>> {
+    let want = asset_path.to_lowercase();
+    let refs: Vec<_> = ar.container.iter().filter(|(p, _)| *p == want).map(|(_, r)| *r).collect();
+    let first = refs.first().with_context(|| format!("{bundle}: no asset {asset_path}"))?;
+    let file = File::new(ar, first.node)?;
+    let mut loader = Loader {
+        file: &file,
+        bundle: Rc::from(bundle),
+        prefab: Prefab::default(),
+        sprites: HashMap::new(),
+        materials: HashMap::new(),
+    };
+    for r in refs.iter().filter(|r| r.node == first.node) {
+        if file.read(r.path_id)?.0 == "Sprite" {
+            loader.sprite(r.path_id)?;
+        }
+    }
+    Ok(loader.prefab.sprites)
+}
+
 impl Prefab {
     /// Load the prefab stored at `asset_path` (a container path, compared without case) in `ar`, a bundle
     /// opened from a file named `bundle`.
@@ -208,6 +245,7 @@ impl Prefab {
             bundle: Rc::from(bundle),
             prefab: Prefab::default(),
             sprites: HashMap::new(),
+            materials: HashMap::new(),
         };
         loader.game_object(root.path_id, None)?;
         Ok(loader.prefab)
@@ -219,6 +257,7 @@ struct Loader<'f, 'a> {
     bundle: Rc<str>,
     prefab: Prefab,
     sprites: HashMap<i64, usize>,
+    materials: HashMap<i64, ImageMaterial>,
 }
 
 impl Loader<'_, '_> {
@@ -245,6 +284,8 @@ impl Loader<'_, '_> {
             layout_group: None,
             layout_element: None,
             size_fitter: None,
+            tex_switch: None,
+            sorting_order: None,
         });
         let mut children = Vec::new();
         for c in go["m_Component"].as_array().into_iter().flatten() {
@@ -267,6 +308,13 @@ impl Loader<'_, '_> {
                         alpha: f32_of(&cv["m_Alpha"])?,
                         ignore_parent_groups: flag("m_IgnoreParentGroups"),
                     });
+                }
+                "Canvas" => {
+                    // A nested canvas that does not override sorting draws in its place.
+                    if flag_of(&cv, "m_Enabled") && flag_of(&cv, "m_OverrideSorting") {
+                        self.prefab.nodes[index].sorting_order =
+                            cv["m_SortingOrder"].as_i64().map(|v| v as i32);
+                    }
                 }
                 "Animator" => match self.animator(&cv) {
                     Ok(def) => self.prefab.nodes[index].animator = Some(Rc::new(def)),
@@ -301,6 +349,15 @@ impl Loader<'_, '_> {
                                 cv["m_HorizontalFit"].as_i64().unwrap_or(0) as i32,
                                 cv["m_VerticalFit"].as_i64().unwrap_or(0) as i32,
                             ],
+                        });
+                    }
+                    Some("ChangeTex") => {
+                        let flag = |k: &str| flag_of(&cv, k);
+                        self.prefab.nodes[index].tex_switch = Some(TexSwitch {
+                            tex_path: cv["texPath"].as_str().unwrap_or("").to_string(),
+                            per_controller: flag("GroupCheck"),
+                            button_icon: flag("ButtonChg"),
+                            no_keyboard: flag("NoKeyboard"),
                         });
                     }
                     Some("ChangeFont") => match &mut self.prefab.nodes[index].text {
@@ -375,7 +432,47 @@ impl Loader<'_, '_> {
             kind: v["m_Type"].as_i64().unwrap_or(0) as i32,
             preserve_aspect: flag("m_PreserveAspect"),
             use_sprite_mesh: flag("m_UseSpriteMesh"),
+            fill_center: flag("m_FillCenter"),
+            pixels_per_unit_multiplier: v["m_PixelsPerUnitMultiplier"].as_f64().map_or(1.0, |x| x as f32),
+            material: match local_ref(&v["m_Material"])? {
+                Some(id) => self.material(id)?,
+                None => ImageMaterial::default(),
+            },
         })
+    }
+
+    /// What an image's material changes. Materials of shaders not ported yet draw like the default one.
+    fn material(&mut self, id: i64) -> Result<ImageMaterial> {
+        if let Some(&m) = self.materials.get(&id) {
+            return Ok(m);
+        }
+        let (_, v) = self.file.read(id)?;
+        let name = v["m_Name"].as_str().unwrap_or_default();
+        let shader = match local_ref(&v["m_Shader"])? {
+            Some(s) => {
+                self.file.read(s)?.1["m_ParsedForm"]["m_Name"].as_str().unwrap_or_default().to_string()
+            }
+            None => String::new(),
+        };
+        let mut out = ImageMaterial::default();
+        if shader == GLOW_SHADER {
+            let float = |k: &str| -> Result<f32> {
+                let all = v["m_SavedProperties"]["m_Floats"].as_array().context("material floats")?;
+                let e = all.iter().find(|e| e["first"].as_str() == Some(k));
+                f32_of(&e.with_context(|| format!("material {name} has no {k}"))?["second"])
+            };
+            out.color_scale = GLOW_COLOR_SCALE * float("_RGB_Power")?;
+            out.alpha_scale = GLOW_ALPHA_SCALE * float("_BlendPower")? * 0.01;
+            match (float("_SrcBlend")? as i32, float("_DstBlend")? as i32) {
+                (BLEND_SRC_ALPHA, BLEND_ONE) => out.additive = true,
+                (BLEND_SRC_ALPHA, BLEND_ONE_MINUS_SRC_ALPHA) => {}
+                (s, d) => log::warn!("image material {name}: blend {s}, {d} is not drawn yet"),
+            }
+        } else {
+            log::debug!("image material {name}: shader {shader} is not drawn yet");
+        }
+        self.materials.insert(id, out);
+        Ok(out)
     }
 
     /// A text component's string, settings and font / material references.
@@ -446,6 +543,7 @@ impl Loader<'_, '_> {
             bail!("sprite {id}: texture is a {tclass}");
         }
         let sprite = Sprite {
+            name: s["m_Name"].as_str().unwrap_or("").to_string(),
             texture: TextureRef {
                 bundle: self.bundle.clone(),
                 obj: ObjRef { node: self.file.node, path_id: tex_id },
@@ -454,6 +552,12 @@ impl Loader<'_, '_> {
             rect: rect(&s["m_Rect"])?,
             texture_rect: rect(&rd["textureRect"])?,
             texture_rect_offset: vec2(&rd["textureRectOffset"])?,
+            border: {
+                let b = &s["m_Border"];
+                [f32_of(&b["x"])?, f32_of(&b["y"])?, f32_of(&b["z"])?, f32_of(&b["w"])?]
+            },
+            pixels_per_unit: f32_of(&s["m_PixelsToUnits"])?,
+            downscale: rd["downscaleMultiplier"].as_f64().map_or(1.0, |x| x as f32),
         };
         let i = self.prefab.sprites.len();
         self.prefab.sprites.push(sprite);

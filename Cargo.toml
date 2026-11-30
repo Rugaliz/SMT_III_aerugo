@@ -7,6 +7,7 @@ members = [
     "crates/unity",
     "crates/sim",
     "crates/ui",
+    "crates/scene",
     "crates/audio",
     "crates/media",
 ]
@@ -27,6 +28,7 @@ aerugo-gfx = { path = "crates/gfx" }
 aerugo-unity = { path = "crates/unity" }
 aerugo-sim = { path = "crates/sim" }
 aerugo-ui = { path = "crates/ui" }
+aerugo-scene = { path = "crates/scene" }
 aerugo-audio = { path = "crates/audio" }
 aerugo-media = { path = "crates/media" }
 

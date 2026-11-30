@@ -14,11 +14,12 @@ pub mod localize;
 pub mod material;
 mod math;
 mod prefab;
+pub mod tex_switch;
 pub mod text;
 mod tree;
 
 pub use color::{Color, Color32};
 pub use draw::{Canvas, UiDraw, UiQuad, UiText};
 pub use math::Affine;
-pub use prefab::{Prefab, TextureRef};
+pub use prefab::{Prefab, TextureRef, load_sprites};
 pub use tree::{AssetRef, Image, Node, NodeId, RectTransform, Sprite, Text, UiTree};

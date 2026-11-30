@@ -67,8 +67,19 @@ pub struct Texture2D {
     pub height: u32,
     pub format: TextureFormat,
     pub mip_count: u32,
+    /// Wrapping across and up: 0 repeat, 1 clamp, 2 mirror.
+    pub wrap: [i32; 2],
+    /// Sampled without filtering.
+    pub point: bool,
     /// All mip levels, largest first, rows bottom-up (Unity convention).
     pub data: Vec<u8>,
+}
+
+/// How a texture object says it is sampled: wrapping and point filtering.
+pub fn texture_settings(v: &Value) -> ([i32; 2], bool) {
+    let s = &v["m_TextureSettings"];
+    let int = |k: &str| s[k].as_i64().unwrap_or(0) as i32;
+    ([int("m_WrapU"), int("m_WrapV")], int("m_FilterMode") == 0)
 }
 
 impl Archive {
@@ -155,12 +166,15 @@ impl Archive {
         if data.len() < need {
             bail!("texture data {} < level 0 size {need}", data.len());
         }
+        let (wrap, point) = texture_settings(&v);
         Ok(Texture2D {
             name: v["m_Name"].as_str().unwrap_or("").to_string(),
             width,
             height,
             format,
             mip_count,
+            wrap,
+            point,
             data,
         })
     }

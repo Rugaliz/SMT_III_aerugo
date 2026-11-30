@@ -241,6 +241,7 @@ impl Gfx {
                 view: rgb.view,
                 alloc: rgb.alloc,
                 set: tex_set,
+                sampler: self.sampler,
                 width: rgb.width,
                 height: rgb.height,
             });

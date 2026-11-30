@@ -3,16 +3,34 @@
 //! The logic runs at a fixed tick ([`tick::GAME_TICK_HZ`]) and is deterministic for given inputs.
 //! This crate has no graphics, audio or window dependencies.
 
+pub mod event;
 pub mod fade;
+pub mod global;
 pub mod input;
 pub mod kernel;
+pub mod message;
+pub mod message_text;
+pub mod mode_select;
 pub mod movie;
+pub mod name_entry;
+pub mod name_entry_tables;
+pub mod names;
 pub mod process;
 pub mod rng;
+pub mod scene;
+pub mod scene_files;
+pub mod screen_effects;
+pub mod script;
+pub mod script_commands;
+pub mod script_process;
 pub mod sequence;
+pub mod sound;
 pub mod sound_ids;
+#[cfg(test)]
+mod test_support;
 pub mod tick;
 pub mod title;
+pub mod word_wrap;
 
 pub use fade::{Fade, FadeHost};
 pub use kernel::{Kernel, KernelHost};

@@ -1,0 +1,96 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "scene.glsl"
+layout(set = 1, binding = 0) uniform sampler2D t_main;
+layout(set = 1, binding = 1) uniform sampler2D t_toon;
+layout(location = 0) in vec3 v_pos;
+layout(location = 1) in vec3 v_normal;
+layout(location = 2) in vec2 v_uv;
+layout(location = 3) in vec4 v_color;
+layout(location = 4) in float v_fog;
+layout(location = 0) out vec4 o_color;
+
+vec3 contrast(vec3 c, float k) {
+    return k != 0.0 ? 1.0 / (1.0 + exp2((c - 0.5) * -k * 1.442695022)) : c;
+}
+
+// Fog: towards the fog color, or towards the color itself for a black one; the product of both in mode 4.
+vec3 fogged(vec3 c) {
+    vec3 target = s.fog_color.r + s.fog_color.g + s.fog_color.b == 0.0 ? c : s.fog_color.rgb;
+    vec3 f = mix(c, target, v_fog);
+    if (s.mode.w == 4.0) f = clamp(f * c, 0.0, 1.0);
+    return s.fog.w == 0.0 ? f : c;
+}
+
+vec4 field() {
+    vec4 c = s.uv.z != 0.0 ? texture(t_main, v_uv) : vec4(1.0);
+    c.rgb *= s.main_color.w == 0.0 ? s.main_color.rgb + 0.5 : s.main_color.rgb;
+    c.rgb *= s.adjust.yzw;
+    c.rgb *= s.adjust.x;
+    if (s.uv.w != 0.0) {
+        if (s.mode.y != 0.0) {
+            // Lights off: the scene light still tints the baked colors.
+            vec3 lit = (s.ambient.rgb + 1.0) * s.light_color.rgb * v_color.rgb;
+            c *= s.emission.z != 0.0 ? v_color : vec4(lit, v_color.a);
+        } else {
+            c *= s.emission.z != 0.0 ? v_color : v_color * 1.5;
+            c.rgb *= s.ex_light.rgb;
+        }
+    } else {
+        c.rgb *= s.ex_light.rgb;
+    }
+    vec3 rgb = c.rgb * (s.ambient_light.rgb + 0.5);
+    float a = c.a * s.alpha.x * 0.01;
+    vec3 f = fogged(rgb);
+    if (s.mode.z == 0.0) return vec4(f, clamp(a * s.alpha.y, 0.0, 1.0));
+    // Transparent by the image's alpha.
+    bool blended = s.mode.w == 3.0;
+    float at = a * s.alpha.y;
+    if ((blended ? at + s.alpha.w : at - 0.5 - s.alpha.w) < 0.0) discard;
+    float w = blended ? at : 1.0;
+    return vec4(f * w, w);
+}
+
+vec4 character() {
+    vec4 tex = texture(t_main, v_uv);
+    vec3 c = tex.rgb * (s.main_color.w == 0.0 ? s.main_color.rgb + 0.5 : s.main_color.rgb);
+    c *= s.adjust.yzw * s.adjust.x;
+    vec3 n = normalize(v_normal);
+    vec3 l = normalize(s.light_vector.xyz);
+    if (!gl_FrontFacing) c *= (1.0 - dot(-n, l) * 0.5) * s.emission.y;
+    float div = s.toon.z * 0.2;
+    c *= max(dot(n, -l), 0.0) * div - div + 1.0;
+    float ta = tex.a;
+    if (s.uv.w != 0.0) {
+        c *= v_color.rgb;
+        ta *= v_color.a;
+    }
+    // The ramp across the light.
+    float x = clamp(clamp(dot(n, l) + 0.5, 0.0, 1.0) + s.toon.y, 0.0, 1.0);
+    vec3 t = texture(t_toon, vec2(x, s.toon.x * 0.03125)).rgb;
+    c *= s.light_color.rgb * t * 1.2 + (1.0 - t * 1.2) * s.ambient.rgb;
+    // Rim light on the lit side, rim shade on the other.
+    vec3 v = normalize(v_pos - s.camera_pos.xyz);
+    float edge = clamp(dot(n, -v), 0.0, 1.0);
+    float lit = trunc(t.r + 0.5) * texture(t_toon, vec2(edge, s.toon.w * 0.03125)).r;
+    c = (c + 0.01) * 1.4 * lit + c * (1.0 - lit);
+    float shade = trunc(1.5 - t.r) * texture(t_toon, vec2(edge, s.toon.w * 0.03125 - 0.03125)).r;
+    c = c * 0.5 * shade + c * (1.0 - shade);
+    c = c * (s.ambient_light.rgb + 0.5) + tex.rgb * s.emission.x * 0.01;
+    float a = ta * s.alpha.x * 0.01;
+    if (s.alpha.y != 1.0) {
+        if (s.alpha.z != 0.0) c = vec3(s.alpha.z);
+        a *= s.alpha.y;
+    }
+    c = fogged(c);
+    if (s.mode.z != 0.0) {
+        if (a + s.alpha.w < 0.0) discard;
+        c *= s.mode.w == 0.0 ? 1.0 : a;
+    }
+    c = s.main_color.w == 0.0 || s.main_color.w == 2.0 ? c * s.all.rgb : vec3(dot(c, vec3(0.3, 0.6, 0.1)));
+    return vec4(clamp(contrast(c, s.emission.w), 0.0, 1.0), clamp(a, 0.0, 1.0));
+}
+
+void main() {
+    o_color = s.mode.x != 0.0 ? character() : clamp(field(), 0.0, 1.0);
+}

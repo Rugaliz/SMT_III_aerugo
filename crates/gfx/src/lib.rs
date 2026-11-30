@@ -13,9 +13,14 @@ use gpu_allocator::vulkan::{
     Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc,
 };
 
+mod scene;
 mod text;
 mod video;
 
+pub use scene::{
+    Bloom, DepthOfField, Sampling, SceneFrame, SceneVertex, ScreenBlur, SkyFilter, SurfaceDraw,
+    SurfaceParams, SurfaceState,
+};
 pub use text::{DrawItem, TextDraw, TextGlobals, TextVertex};
 pub use video::VideoId;
 
@@ -33,6 +38,8 @@ pub struct Sprite {
     pub uv: [[f32; 2]; 4],
     /// Multiplies the texture sample.
     pub color: [f32; 4],
+    /// Add to what is on the screen instead of blending over it.
+    pub additive: bool,
 }
 
 impl Sprite {
@@ -45,6 +52,7 @@ impl Sprite {
             pos: [[x0, y0], [x1, y0], [x0, y1], [x1, y1]],
             uv: [[u0, v0], [u1, v0], [u0, v1], [u1, v1]],
             color,
+            additive: false,
         }
     }
 }
@@ -64,6 +72,7 @@ struct GpuTexture {
     view: vk::ImageView,
     alloc: Option<Allocation>,
     set: vk::DescriptorSet,
+    sampler: vk::Sampler,
     width: u32,
     height: u32,
 }
@@ -101,13 +110,16 @@ pub struct Gfx {
     allocator: ManuallyDrop<Allocator>,
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
+    /// Sprites: blended, added.
+    pipelines: [vk::Pipeline; 2],
     sampler: vk::Sampler,
     desc_pool: vk::DescriptorPool,
     textures: Vec<GpuTexture>,
     videos: Vec<video::VideoTarget>,
     video_pipeline: Option<video::VideoPipeline>,
     text: Option<text::TextPipeline>,
+    scene: Option<scene::SceneRenderer>,
+    samplers: scene::Samplers,
     min_ubo_align: u64,
     pub vsync: bool,
     pub present_mode: vk::PresentModeKHR,
@@ -219,8 +231,10 @@ impl Gfx {
         let qci =
             [vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&prio)];
         let dev_exts = [khr::swapchain::NAME.as_ptr()];
-        let mut f13 =
-            vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+            .dynamic_rendering(true)
+            .synchronization2(true)
+            .shader_demote_to_helper_invocation(true);
         let features = vk::PhysicalDeviceFeatures::default().texture_compression_bc(true);
         // SAFETY: `pdev` belongs to this instance; the create info and its chained structs outlive the call.
         let device = unsafe {
@@ -299,13 +313,15 @@ impl Gfx {
             allocator: ManuallyDrop::new(allocator),
             set_layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
-            pipeline: vk::Pipeline::null(),
+            pipelines: [vk::Pipeline::null(); 2],
             sampler: vk::Sampler::null(),
             desc_pool: vk::DescriptorPool::null(),
             textures: vec![],
             videos: vec![],
             video_pipeline: None,
             text: None,
+            scene: None,
+            samplers: scene::Samplers::new(),
             min_ubo_align,
             vsync,
             present_mode: vk::PresentModeKHR::FIFO,
@@ -318,6 +334,7 @@ impl Gfx {
         gfx.create_swapchain()?;
         gfx.create_sprite_pipeline()?;
         gfx.create_text_pipeline()?;
+        gfx.create_scene_renderer()?;
         Ok(gfx)
     }
 
@@ -476,34 +493,39 @@ impl Gfx {
                 .line_width(1.0);
             let ms = vk::PipelineMultisampleStateCreateInfo::default()
                 .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            let blend = [vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(true)
-                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                .color_blend_op(vk::BlendOp::ADD)
-                .src_alpha_blend_factor(vk::BlendFactor::SRC_ALPHA)
-                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                .alpha_blend_op(vk::BlendOp::ADD)
-                .color_write_mask(vk::ColorComponentFlags::RGBA)];
-            let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
-            let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-            let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
-            let color_formats = [self.sc.format];
-            let mut rendering =
-                vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
-            let info = vk::GraphicsPipelineCreateInfo::default()
-                .stages(&stages)
-                .vertex_input_state(&vin)
-                .input_assembly_state(&ia)
-                .viewport_state(&vp)
-                .rasterization_state(&rs)
-                .multisample_state(&ms)
-                .color_blend_state(&cb)
-                .dynamic_state(&dynamic)
-                .layout(self.pipeline_layout)
-                .push_next(&mut rendering);
-            self.pipeline =
-                d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e)?[0];
+            for (i, dst) in
+                [vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendFactor::ONE].into_iter().enumerate()
+            {
+                let blend = [vk::PipelineColorBlendAttachmentState::default()
+                    .blend_enable(true)
+                    .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                    .dst_color_blend_factor(dst)
+                    .color_blend_op(vk::BlendOp::ADD)
+                    .src_alpha_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                    .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                    .alpha_blend_op(vk::BlendOp::ADD)
+                    .color_write_mask(vk::ColorComponentFlags::RGBA)];
+                let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
+                let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+                let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+                let color_formats = [self.sc.format];
+                let mut rendering =
+                    vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
+                let info = vk::GraphicsPipelineCreateInfo::default()
+                    .stages(&stages)
+                    .vertex_input_state(&vin)
+                    .input_assembly_state(&ia)
+                    .viewport_state(&vp)
+                    .rasterization_state(&rs)
+                    .multisample_state(&ms)
+                    .color_blend_state(&cb)
+                    .dynamic_state(&dynamic)
+                    .layout(self.pipeline_layout)
+                    .push_next(&mut rendering);
+                self.pipelines[i] = d
+                    .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+                    .map_err(|(_, e)| e)?[0];
+            }
             d.destroy_shader_module(vs, None);
             d.destroy_shader_module(fs, None);
             self.sampler = d.create_sampler(
@@ -529,15 +551,24 @@ impl Gfx {
 
     /// Upload mip level 0 of a Unity texture. Block-compressed formats are uploaded as-is.
     pub fn upload_texture(&mut self, tex: &Texture2D) -> Result<TextureId> {
+        self.upload_texture_with(tex, self.sampler, 1)
+    }
+
+    /// Upload the first `mips` levels of a texture, sampled with `sampler`.
+    pub(crate) fn upload_texture_with(
+        &mut self,
+        tex: &Texture2D,
+        sampler: vk::Sampler,
+        mips: u32,
+    ) -> Result<TextureId> {
         let (format, pixels, swizzle) = match tex.format {
             TextureFormat::Dxt1 => (vk::Format::BC1_RGB_UNORM_BLOCK, tex.data.clone(), None),
             TextureFormat::Dxt5 => (vk::Format::BC3_UNORM_BLOCK, tex.data.clone(), None),
             TextureFormat::Bc7 => (vk::Format::BC7_UNORM_BLOCK, tex.data.clone(), None),
             TextureFormat::Rgba32 => (vk::Format::R8G8B8A8_UNORM, tex.data.clone(), None),
             TextureFormat::Rgb24 => {
-                let n = (tex.width * tex.height) as usize;
-                let mut out = Vec::with_capacity(n * 4);
-                for px in tex.data[..n * 3].chunks_exact(3) {
+                let mut out = Vec::with_capacity(tex.data.len() / 3 * 4);
+                for px in tex.data.chunks_exact(3) {
                     out.extend_from_slice(&[px[0], px[1], px[2], 255]);
                 }
                 (vk::Format::R8G8B8A8_UNORM, out, None)
@@ -553,11 +584,26 @@ impl Gfx {
                 }),
             ),
         };
-        let level0 = match tex.format {
-            TextureFormat::Rgb24 => (tex.width * tex.height * 4) as usize,
-            f => f.level_size(tex.width, tex.height),
+        let level_size = |w: u32, h: u32| match tex.format {
+            TextureFormat::Rgb24 => (w * h * 4) as usize,
+            f => f.level_size(w, h),
         };
-        let bytes = &pixels[..level0];
+        // The levels follow each other, largest first.
+        let mut levels = Vec::new();
+        let mut total = 0;
+        for m in 0..mips.clamp(1, tex.mip_count.max(1)) {
+            let (w, h) = ((tex.width >> m).max(1), (tex.height >> m).max(1));
+            let size = level_size(w, h);
+            if total + size > pixels.len() {
+                break;
+            }
+            levels.push((total, w, h));
+            total += size;
+        }
+        let mip_levels = levels.len() as u32;
+        let bytes = &pixels[..total];
+        // Every level of the image.
+        let full_range = |aspect| full_range(aspect).level_count(mip_levels);
         let d = self.device.clone();
         // SAFETY: every handle used belongs to this device; the upload waits for its own fence before the staging buffer is freed.
         unsafe {
@@ -584,7 +630,7 @@ impl Gfx {
                     .image_type(vk::ImageType::TYPE_2D)
                     .format(format)
                     .extent(extent)
-                    .mip_levels(1)
+                    .mip_levels(mip_levels)
                     .array_layers(1)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
@@ -610,14 +656,22 @@ impl Gfx {
                     .image(image)
                     .subresource_range(range)];
                 d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_dst));
-                let region = [vk::BufferImageCopy::default()
-                    .image_subresource(
-                        vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .layer_count(1),
-                    )
-                    .image_extent(extent)];
-                d.cmd_copy_buffer_to_image(cmd, buf, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region);
+                let regions: Vec<_> = levels
+                    .iter()
+                    .enumerate()
+                    .map(|(m, &(offset, width, height))| {
+                        vk::BufferImageCopy::default()
+                            .buffer_offset(offset as u64)
+                            .image_subresource(
+                                vk::ImageSubresourceLayers::default()
+                                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                    .mip_level(m as u32)
+                                    .layer_count(1),
+                            )
+                            .image_extent(vk::Extent3D { width, height, depth: 1 })
+                    })
+                    .collect();
+                d.cmd_copy_buffer_to_image(cmd, buf, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions);
                 let to_read = [vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::COPY)
                     .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -648,7 +702,7 @@ impl Gfx {
                     .set_layouts(&layouts),
             )?[0];
             let img_info = [vk::DescriptorImageInfo::default()
-                .sampler(self.sampler)
+                .sampler(sampler)
                 .image_view(view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let write = [vk::WriteDescriptorSet::default()
@@ -661,6 +715,7 @@ impl Gfx {
                 view,
                 alloc: Some(alloc),
                 set,
+                sampler,
                 width: tex.width,
                 height: tex.height,
             });
@@ -712,9 +767,14 @@ impl Gfx {
         (self.sc.extent.width, self.sc.extent.height)
     }
 
-    /// Record and present one frame: `items` in order. Returns false if the frame was skipped (minimized /
-    /// out of date).
-    pub fn render(&mut self, clear: [f32; 4], items: &[DrawItem]) -> Result<bool> {
+    /// Record and present one frame: the scene (if any), then `items` in order. Returns false if the frame was
+    /// skipped (minimized / out of date).
+    pub fn render(
+        &mut self,
+        clear: [f32; 4],
+        scene: Option<&SceneFrame>,
+        items: &[DrawItem],
+    ) -> Result<bool> {
         if self.want_extent.0 == 0 || self.want_extent.1 == 0 {
             return Ok(false);
         }
@@ -727,6 +787,7 @@ impl Gfx {
         // SAFETY: the fence belongs to this device; once it signals, the frame's buffers are free to rewrite.
         unsafe { self.device.wait_for_fences(&[self.frames[self.frame].fence], true, u64::MAX)? };
         let text_ranges = self.prepare_text(items)?;
+        let prepared = scene.map(|s| self.prepare_scene(s)).transpose()?;
         let f = &self.frames[self.frame];
         let d = &self.device;
         // SAFETY: the frame's fence is waited on before its command buffer and semaphore are reused; every handle belongs to this device.
@@ -763,6 +824,9 @@ impl Gfx {
                 cmd,
                 &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
+            if let Some(p) = &prepared {
+                self.record_scene(cmd, p);
+            }
             let img = self.sc.images[image_index as usize];
             let range = full_range(vk::ImageAspectFlags::COLOR);
             let to_color = [vk::ImageMemoryBarrier2::default()
@@ -785,6 +849,9 @@ impl Gfx {
                 cmd,
                 &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&attach),
             );
+            if let Some(p) = prepared.as_ref().and_then(|p| p.present.as_ref()) {
+                self.draw_post(cmd, p);
+            }
             let vp = vk::Viewport {
                 x: 0.0,
                 y: 0.0,
@@ -795,8 +862,8 @@ impl Gfx {
             };
             d.cmd_set_viewport(cmd, 0, &[vp]);
             d.cmd_set_scissor(cmd, 0, &[area]);
-            // Which pipeline is bound: false sprites, true text.
-            let mut bound: Option<bool> = None;
+            // Which pipeline is bound: a sprite one, or null for text.
+            let mut bound: Option<vk::Pipeline> = None;
             let mut text_ranges = text_ranges.into_iter();
             for item in items {
                 let s = match item {
@@ -806,17 +873,18 @@ impl Gfx {
                         if r.count == 0 {
                             continue;
                         }
-                        if bound != Some(true) {
+                        if bound != Some(vk::Pipeline::null()) {
                             self.bind_text(cmd);
-                            bound = Some(true);
+                            bound = Some(vk::Pipeline::null());
                         }
                         self.record_text(cmd, t, r);
                         continue;
                     }
                 };
-                if bound != Some(false) {
-                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
-                    bound = Some(false);
+                let pipeline = self.pipelines[usize::from(s.additive)];
+                if bound != Some(pipeline) {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                    bound = Some(pipeline);
                 }
                 let t = &self.textures[s.tex.0];
                 d.cmd_bind_descriptor_sets(
@@ -978,6 +1046,10 @@ impl Drop for Gfx {
             let _ = self.device.device_wait_idle();
             self.destroy_videos();
             self.destroy_text_pipeline();
+            self.destroy_scene_renderer();
+            for (_, s) in self.samplers.drain() {
+                self.device.destroy_sampler(s, None);
+            }
             for t in self.textures.drain(..) {
                 self.device.destroy_image_view(t.view, None);
                 self.device.destroy_image(t.image, None);
@@ -987,7 +1059,9 @@ impl Drop for Gfx {
             }
             self.device.destroy_descriptor_pool(self.desc_pool, None);
             self.device.destroy_sampler(self.sampler, None);
-            self.device.destroy_pipeline(self.pipeline, None);
+            for p in self.pipelines {
+                self.device.destroy_pipeline(p, None);
+            }
             self.device.destroy_pipeline_layout(self.pipeline_layout, None);
             self.device.destroy_descriptor_set_layout(self.set_layout, None);
             for f in self.frames.drain(..) {

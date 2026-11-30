@@ -31,6 +31,14 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// A text asset's data: its name, then its bytes, each with its length first and padded to four bytes.
+fn text_asset_bytes(d: &[u8]) -> Option<Vec<u8>> {
+    let length = |at: usize| Some(u32::from_le_bytes(d.get(at..at + 4)?.try_into().ok()?) as usize);
+    let data = (4 + length(0)?).next_multiple_of(4);
+    let n = length(data)?;
+    Some(d.get(data + 4..data + 4 + n)?.to_vec())
+}
+
 impl PlayerFiles {
     /// Open the player files of the installation `game`; `trees` supplies type trees (a bundle with the classes
     /// to read).
@@ -76,6 +84,18 @@ impl PlayerFiles {
         let v = ValueReader::new(tree, sf.object_bytes(o)?, sf.big_endian, opts).read_root()?;
         let externals = sf.externals.iter().map(|e| file_name(&e.path).to_string()).collect();
         Ok((sf.class_name(o), v, externals))
+    }
+
+    /// The bytes of the text asset at `Resources` path `path`.
+    pub fn text_bytes(&mut self, path: &str) -> Result<Vec<u8>> {
+        let (file, id) = self.resource(path).with_context(|| format!("no resource {path}"))?;
+        self.file(&file)?;
+        let data = &self.files[&file];
+        let mut sf = SerializedFile::parse(data)?;
+        self.trees.complete(&mut sf);
+        let o =
+            sf.objects.iter().find(|o| o.path_id == id).with_context(|| format!("{file}: no object {id}"))?;
+        text_asset_bytes(sf.object_bytes(o)?).with_context(|| format!("text asset {path}"))
     }
 
     /// The object a `Resources` path names (case-insensitive): file name and path id.

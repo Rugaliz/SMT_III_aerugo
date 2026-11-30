@@ -1,0 +1,570 @@
+//! The 3D scene on the screen: the field's and units' models, their animation, and the list of surfaces and
+//! effects the renderer draws.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use aerugo_gfx::{
+    Bloom, DepthOfField, Gfx, Sampling, SceneFrame, SceneVertex, ScreenBlur, SkyFilter, SurfaceDraw,
+    SurfaceParams, SurfaceState, TextureId,
+};
+use aerugo_scene::generated::{DISTORTION_SIZE, TOON_SIZE, distortion_texture, toon_texture};
+use aerugo_scene::math::{Mat4, quat_mul, quat_y};
+use aerugo_scene::model::TextureRef;
+use aerugo_scene::{Material, Model, ModelInstance};
+use aerugo_sim::scene::{self, FieldModel, SceneState, SceneView, Unit};
+use aerugo_unity::{ObjRef, Texture2D, TextureFormat};
+use anyhow::{Context, Result};
+
+use crate::assets::Assets;
+
+/// The scene camera's near and far plane.
+const NEAR: f32 = 0.16;
+const FAR: f32 = 800.0;
+/// Model units per scene unit.
+const UNIT: f32 = 100.0;
+/// Render queue of blended surfaces; queues up to this are opaque.
+const OPAQUE_LIMIT: i32 = 2500;
+const BLENDED_QUEUE: i32 = 3000;
+/// Fog never starts nearer than this.
+const FOG_NEAR_LIMIT: f32 = 255.0;
+/// Color bytes count from 128 in light and fog.
+const BYTE_ONE: f32 = 128.0;
+/// Bloom settings no event changes.
+const BLOOM_CLAMP: f32 = 65472.0;
+const BLOOM_DIFFUSION: f32 = 7.0;
+/// The depth-of-field kernel (medium).
+const DOF_KERNEL: u32 = 1;
+/// Rim ramp of characters.
+const RIM_RAMP: f32 = 31.0;
+/// Sky filters: their file, record size, rows and columns.
+const SKY_BUNDLE: &str = "f_bin";
+const SKY_FILE: &str = "dds3data/fld/f/bin/filter.fld.bytes";
+const SKY_RECORD: usize = 0x124;
+const SKY_COLUMNS: usize = 9;
+/// Screen height over a filter row's height.
+const SKY_ROWS_PER_SCREEN: f32 = 1080.0 / 155.0;
+/// The filter's colors are brightened when drawn, and again when shown.
+const SKY_BRIGHTEN: f32 = 1.1;
+const SKY_COLOR_SCALE: f32 = (0.501_960_8 + 0.5) * 1.5;
+/// Sky filter blend mode: added to the screen.
+const SKY_ADD: i32 = 1;
+
+#[derive(Debug)]
+struct UnitModel {
+    prefab: String,
+    instance: ModelInstance,
+    /// Ticks its picture sequence has run.
+    flip_ticks: usize,
+}
+
+/// The scene's models and textures.
+#[derive(Debug)]
+pub struct SceneScreen {
+    assets: Rc<RefCell<Assets>>,
+    field: Option<ModelInstance>,
+    units: HashMap<i32, UnitModel>,
+    textures: HashMap<TextureRef, Option<TextureId>>,
+    toon: Option<TextureId>,
+    distortion: Option<TextureId>,
+    /// The sky filter rows loaded last.
+    sky: Option<(usize, [[f32; 3]; 8])>,
+    /// Field of view of the last two ticks, and the camera they are of.
+    fovy: [f32; 2],
+    fovy_camera: String,
+}
+
+/// Where a list of surfaces is being built.
+struct Builder<'a> {
+    frame: SceneFrame,
+    /// Queue, distance and order of each draw.
+    order: Vec<(i32, f32, usize)>,
+    view: Mat4,
+    view_proj: Mat4,
+    camera: [f32; 3],
+    scene: &'a SceneState,
+}
+
+/// Lighting of a model.
+#[derive(Clone, Copy)]
+struct Lighting {
+    color: [f32; 3],
+    ambient: [f32; 3],
+    ramp: f32,
+    start: f32,
+    /// Black fog counts as nearly black.
+    field: bool,
+}
+
+impl SceneScreen {
+    pub fn new(assets: Rc<RefCell<Assets>>) -> Self {
+        Self {
+            assets,
+            field: None,
+            units: HashMap::new(),
+            textures: HashMap::new(),
+            toon: None,
+            distortion: None,
+            sky: None,
+            fovy: [0.0; 2],
+            fovy_camera: String::new(),
+        }
+    }
+
+    fn load(&self, bundle: &str, dir: &str, prefab: &str) -> Result<ModelInstance> {
+        let path = format!("Assets/AssetBundle/AssetData/{dir}/{prefab}.prefab");
+        let mut assets = self.assets.borrow_mut();
+        let model = Model::load(assets.bundle(bundle)?, &path)?;
+        Ok(ModelInstance::new(Rc::new(model)))
+    }
+
+    /// After each tick.
+    pub fn tick(&mut self, scene: &SceneState) {
+        if scene.event == 0 {
+            self.field = None;
+            self.units.clear();
+            return;
+        }
+        for u in &scene.units {
+            if let Some(m) = self.units.get_mut(&u.id)
+                && u.shown
+            {
+                m.flip_ticks += 1;
+            }
+        }
+        if let Some(c) = scene.camera() {
+            let last = if c.name == self.fovy_camera { self.fovy[1] } else { c.fovy };
+            self.fovy = [last, c.fovy];
+            self.fovy_camera = c.name;
+        }
+    }
+
+    /// Animations run in real time, between and across ticks.
+    pub fn advance(&mut self, dt: f32) {
+        if let Some(f) = &mut self.field {
+            f.advance(dt);
+        }
+        for u in self.units.values_mut() {
+            u.instance.advance(dt);
+        }
+    }
+
+    fn texture(&mut self, gfx: &mut Gfx, r: &TextureRef) -> Option<TextureId> {
+        if let Some(t) = self.textures.get(r) {
+            return *t;
+        }
+        let t = self
+            .read_texture(r)
+            .and_then(|t| gfx.upload_scene_texture(&t, Sampling { wrap: t.wrap, point: t.point }))
+            .inspect_err(|e| log::error!("texture {} of {}: {e:#}", r.path_id, r.file))
+            .ok();
+        self.textures.insert(r.clone(), t);
+        t
+    }
+
+    fn read_texture(&self, r: &TextureRef) -> Result<Texture2D> {
+        let mut assets = self.assets.borrow_mut();
+        let (bundle, node) = assets
+            .opened_file(&r.file)
+            .map(|(b, n)| (b.to_string(), n))
+            .with_context(|| format!("file {} is not open", r.file))?;
+        assets.bundle(&bundle)?.texture2d(ObjRef { node, path_id: r.path_id })
+    }
+
+    /// A texture the game generates.
+    fn generated(
+        gfx: &mut Gfx,
+        name: &str,
+        size: usize,
+        data: Vec<u8>,
+        sampling: Sampling,
+    ) -> Option<TextureId> {
+        let t = Texture2D {
+            name: name.to_string(),
+            width: size as u32,
+            height: size as u32,
+            format: TextureFormat::Rgba32,
+            mip_count: 1,
+            wrap: sampling.wrap,
+            point: sampling.point,
+            data,
+        };
+        gfx.upload_scene_texture(&t, sampling).inspect_err(|e| log::error!("{name}: {e:#}")).ok()
+    }
+
+    /// The sky filter's rows as drawn.
+    fn sky_rows(&mut self, index: usize) -> Option<[[f32; 3]; 8]> {
+        if let Some((i, rows)) = self.sky
+            && i == index
+        {
+            return Some(rows);
+        }
+        let data = self
+            .assets
+            .borrow_mut()
+            .file_bytes(SKY_BUNDLE, SKY_FILE)
+            .inspect_err(|e| log::error!("sky filters: {e:#}"))
+            .ok()?;
+        let record = data.get(index * SKY_RECORD..(index + 1) * SKY_RECORD)?;
+        let color = |row: usize, column: usize| {
+            let o = 4 + 4 * (row * SKY_COLUMNS + column);
+            [record[o], record[o + 1], record[o + 2]]
+        };
+        let mut rows = [[0.0; 3]; 8];
+        for (r, row) in rows.iter_mut().enumerate() {
+            let c = color(r, 0);
+            if (1..SKY_COLUMNS).any(|k| color(r, k) != c) {
+                log::warn!("sky filter {index} varies across the screen (not ported)");
+            }
+            *row = c.map(|v| (f32::from(v) / 255.0 * SKY_BRIGHTEN).min(1.0));
+        }
+        self.sky = Some((index, rows));
+        Some(rows)
+    }
+
+    /// The scene of this frame. `alpha` is how far the frame lies between the last two ticks; `ticked` whether a
+    /// tick has passed since the last frame.
+    pub fn frame(
+        &mut self,
+        gfx: &mut Gfx,
+        scene: &SceneState,
+        alpha: f32,
+        ticked: bool,
+    ) -> Option<SceneFrame> {
+        if scene.event == 0 {
+            return None;
+        }
+        let mut frame = SceneFrame {
+            depth_range: [NEAR, FAR],
+            brightness: 1.0,
+            accumulate: ticked,
+            hold: true,
+            ..SceneFrame::default()
+        };
+        let Some(camera) = scene.camera().filter(|_| !scene.hold) else { return Some(frame) };
+        frame.hold = false;
+        if self.toon.is_none() {
+            let clamp = Sampling { wrap: [1, 1], point: true };
+            self.toon = Self::generated(gfx, "toon ramps", TOON_SIZE, toon_texture(), clamp);
+            let repeat = Sampling { wrap: [0, 0], point: false };
+            self.distortion =
+                Self::generated(gfx, "distortion", DISTORTION_SIZE, distortion_texture(), repeat);
+        }
+        frame.distortion_texture = self.distortion;
+        let (w, h) = gfx.extent();
+        let fovy = self.fovy[0] + (self.fovy[1] - self.fovy[0]) * alpha;
+        let pos = place(camera.pos);
+        let view = Mat4::view(pos, turn(camera.rot));
+        let proj = Mat4::perspective(fovy, w as f32 / h as f32, NEAR, FAR);
+        let mut b =
+            Builder { frame, order: Vec::new(), view, view_proj: proj.mul(&view), camera: pos, scene };
+        let (light, ambient) = (scene.light_color.now, scene.ambient.now);
+        if let Some(mut f) = self.field.take() {
+            let l = Lighting { color: light, ambient, ramp: 0.0, start: 0.0, field: true };
+            self.add_model(gfx, &mut b, &mut f, l, None, None);
+            self.field = Some(f);
+        }
+        for u in &scene.units {
+            let Some(mut m) = self.units.remove(&u.id) else { continue };
+            if u.shown {
+                m.instance.root =
+                    Some((place(u.place.pos), quat_mul(turn(u.place.rot), quat_y(180.0)), u.place.scale));
+                let t = scene::unit_light(&m.prefab).unwrap_or(scene::UnitLight {
+                    ramp: 0.0,
+                    start: 0.0,
+                    light: 1.0,
+                    ambient: 1.0,
+                });
+                let l = Lighting {
+                    color: light.map(|v| v * t.light),
+                    ambient: ambient.map(|v| v * t.ambient),
+                    ramp: t.ramp,
+                    start: t.start,
+                    field: false,
+                };
+                self.add_model(gfx, &mut b, &mut m.instance, l, u.transparency, Some(m.flip_ticks));
+            }
+            self.units.insert(u.id, m);
+        }
+        // Opaque surfaces, then blended ones from far to near; equal ones in order.
+        b.order.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)).then(x.2.cmp(&y.2)));
+        let Builder { mut frame, order, .. } = b;
+        let mut draws: Vec<Option<SurfaceDraw>> =
+            std::mem::take(&mut frame.draws).into_iter().map(Some).collect();
+        frame.draws = order.iter().filter_map(|o| draws[o.2].take()).collect();
+        let look = scene::camera_look(scene.event, &camera.name);
+        frame.depth_of_field = look.depth_of_field.map(|[focus_distance, aperture, focal_length]| {
+            DepthOfField { focus_distance, aperture, focal_length, kernel: DOF_KERNEL }
+        });
+        let [intensity, threshold, soft_knee] = look.bloom;
+        frame.bloom =
+            Some(Bloom { intensity, threshold, soft_knee, clamp: BLOOM_CLAMP, diffusion: BLOOM_DIFFUSION });
+        frame.blur = screen_blur(scene);
+        frame.sky_filter = self.sky_filter(scene);
+        Some(frame)
+    }
+
+    fn sky_filter(&mut self, scene: &SceneState) -> Option<SkyFilter> {
+        let (index, mode, offset) = scene.sky.filter(|s| s.0 != 0)?;
+        if mode != SKY_ADD {
+            log::warn!("sky filter blend mode {mode} is not ported");
+            return None;
+        }
+        let rows = self.sky_rows(index)?;
+        // The offset dims both the filter's picture and how strongly it is shown.
+        let k = (1.0 + 2.0 * offset as f32 / 255.0).clamp(0.0, 1.0);
+        Some(SkyFilter {
+            rows,
+            rows_per_screen: SKY_ROWS_PER_SCREEN,
+            color_scale: SKY_COLOR_SCALE,
+            strength: (1.5 * k * k).min(1.0),
+        })
+    }
+
+    fn add_model(
+        &mut self,
+        gfx: &mut Gfx,
+        b: &mut Builder,
+        m: &mut ModelInstance,
+        light: Lighting,
+        transparency: Option<f32>,
+        flip: Option<usize>,
+    ) {
+        let world = m.world();
+        let model = m.model.clone();
+        // Vertices of each drawn object, once.
+        let mut placed: HashMap<usize, (u32, [f32; 3])> = HashMap::new();
+        let mut skinned = Vec::new();
+        for s in m.surfaces() {
+            let mesh = &model.meshes[s.mesh];
+            let node = &model.nodes[s.node];
+            let Some(renderer) = &node.renderer else { continue };
+            let (base, center) = *placed.entry(s.node).or_insert_with(|| {
+                let base = b.frame.vertices.len() as u32;
+                let bones: Vec<Mat4> =
+                    renderer.bones.iter().map(|o| o.map_or(Mat4::IDENTITY, |o| world[o])).collect();
+                mesh.skin(&bones, &m.shapes[s.node], &mut skinned);
+                let rigid = (mesh.influences.is_empty()).then(|| (world[s.node], normals(&world[s.node])));
+                let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+                for (v, &(p, n)) in mesh.vertices.iter().zip(&skinned) {
+                    let (pos, normal) = match &rigid {
+                        Some((w, nw)) => (w.point(p), nw.vector(n)),
+                        None => (p, n),
+                    };
+                    for a in 0..3 {
+                        lo[a] = lo[a].min(pos[a]);
+                        hi[a] = hi[a].max(pos[a]);
+                    }
+                    b.frame.vertices.push(SceneVertex {
+                        pos,
+                        normal,
+                        uv0: v.uv0,
+                        uv1: v.uv1,
+                        color: v.color,
+                    });
+                }
+                (base, [0, 1, 2].map(|a| (lo[a] + hi[a]) * 0.5))
+            });
+            let sub = mesh.sub_meshes[s.sub_mesh];
+            let range = sub.first_index as usize..(sub.first_index + sub.index_count) as usize;
+            let Some(indices) = mesh.indices.get(range) else { continue };
+            let material = &m.materials[s.material];
+            let float = |n: &str, d: f32| material.float(n).unwrap_or(d);
+            let mut state = SurfaceState {
+                cull: float("_Cull", 2.0) as i32,
+                mirrored: mesh.influences.is_empty() && world[s.node].det3() < 0.0,
+                src: float("_SrcBlend", 1.0) as i32,
+                dst: float("_DstBlend", 0.0) as i32,
+                op: float("_BlendOp", 0.0) as i32,
+                depth_write: float("_ZWrite", 1.0) != 0.0,
+            };
+            let mut queue = material.queue;
+            let mut params = params(material, light, b);
+            if let Some(a) = transparency {
+                if state.src != 5 {
+                    (state.op, state.src, state.dst, state.depth_write) = (0, 5, 10, true);
+                    queue = BLENDED_QUEUE;
+                }
+                params.alpha[1] = a;
+                params.alpha[2] = 0.0;
+            }
+            // A picture sequence replaces the main texture.
+            let images = &node.flip_images;
+            let sequence = flip.filter(|&t| t > 0 && images.len() > 1);
+            let main = match sequence {
+                Some(t) => images.get((t + 1).min(images.len() - 1)).cloned(),
+                None => material.textures.get("_MainTex").map(|t| t.0.clone()),
+            };
+            let main = main.and_then(|r| self.texture(gfx, &r));
+            let d = [0, 1, 2].map(|a| center[a] - b.camera[a]);
+            let distance = d.iter().map(|v| v * v).sum::<f32>();
+            // Opaque surfaces in any order, blended ones farthest first.
+            let key = if queue <= OPAQUE_LIMIT { 0.0 } else { -distance };
+            b.order.push((queue, key, b.frame.draws.len()));
+            b.frame.draws.push(SurfaceDraw {
+                base_vertex: (base as i32 + sub.base_vertex) as u32,
+                indices: indices.to_vec(),
+                params,
+                state,
+                textures: [main, self.toon],
+            });
+        }
+    }
+}
+
+/// A scene position in model units.
+fn place(p: [f32; 3]) -> [f32; 3] {
+    [p[0] / UNIT, -p[1] / UNIT, p[2] / UNIT]
+}
+
+/// A scene rotation as the models use it.
+fn turn(r: [f32; 4]) -> [f32; 4] {
+    [r[0], -r[1], r[2], r[3]]
+}
+
+/// The matrix normals follow: the transposed inverse.
+fn normals(m: &Mat4) -> Mat4 {
+    let i = m.affine_inverse();
+    let mut out = Mat4::IDENTITY;
+    for c in 0..3 {
+        for r in 0..3 {
+            out.c[c][r] = i.c[r][c];
+        }
+    }
+    out
+}
+
+fn vec4(v: [f32; 3], w: f32) -> [f32; 4] {
+    [v[0], v[1], v[2], w]
+}
+
+/// A material's shader parameters in this light.
+fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
+    let f = |n: &str, d: f32| m.float(n).unwrap_or(d);
+    let color = |n: &str, d: [f32; 4]| m.color(n).unwrap_or(d);
+    let flag = |k: &str| f32::from(u8::from(m.has_keyword(k)));
+    let character = m.float("_ToonType").is_some();
+    let scene = b.scene;
+    let dir = scene.light_dir.now;
+    let mut fog_color = scene.fog_color.now.map(|v| v * 255.0 / BYTE_ONE);
+    if light.field && fog_color == [0.0; 3] {
+        fog_color = [0.01; 3];
+    }
+    let [_, fog_min, fog_near, _] = scene.fog.now;
+    let fog = [0.0, fog_near.max(FOG_NEAR_LIMIT) / 10.0, (256.0 - fog_min) / BYTE_ONE, f("_Use_FogOff", 0.0)];
+    let main = color("_MainColor", [0.5, 0.5, 0.5, 0.0]);
+    let st = m.textures.get("_MainTex").map_or([1.0, 1.0, 0.0, 0.0], |t| t.1);
+    SurfaceParams {
+        view_proj: b.view_proj.c,
+        view_z: [b.view.c[0][2], b.view.c[1][2], b.view.c[2][2], b.view.c[3][2]],
+        camera_pos: vec4(b.camera, 1.0),
+        light_vector: [dir[0], -dir[1], dir[2], 0.0],
+        light_color: vec4(light.color, 1.0),
+        ambient: vec4(light.ambient, 1.0),
+        ambient_light: color("_AmbientLight", [0.5, 0.5, 0.5, 1.0]),
+        ex_light: color("_ExLightColor", [1.0; 4]),
+        main_color: [main[0], main[1], main[2], f("_mDirect", 0.0)],
+        fog_color: vec4(fog_color.map(|v| v * 0.5), 1.0),
+        fog,
+        main_st: st,
+        uv: [
+            f("_MainAngleW", 0.0),
+            if character { 0.0 } else { f("_MainUVset", 0.0) },
+            flag("ENABLE_MAINTEXURE"),
+            flag("ENABLE_VERTEXCOLOR"),
+        ],
+        mode: [
+            f32::from(u8::from(character)),
+            flag("LIGHTOFF_USE"),
+            flag("MAINIMGALF_USE"),
+            f("_ModeOp", 0.0),
+        ],
+        adjust: [f("_Adj_Bright", 1.0), f("_Adj_ColorR", 1.0), f("_Adj_ColorG", 1.0), f("_Adj_ColorB", 1.0)],
+        alpha: [
+            f("_BlendPower", 100.0),
+            f("_AlfPower", 1.0),
+            f("_AlfRGBPower", 0.0),
+            f("_MainUse_ImgVal", 0.0),
+        ],
+        emission: [f("_EmiPower", 0.0), f("_Ura_Bright", 1.0), f("_Use_pMesh", 0.0), 0.0],
+        toon: [light.ramp, light.start, f("_ToonTypeDiv", 1.0), RIM_RAMP],
+        all: [f("_all_r", 1.0), f("_all_g", 1.0), f("_all_b", 1.0), 1.0],
+    }
+}
+
+/// The screen effects as the renderer takes them.
+fn screen_blur(scene: &SceneState) -> ScreenBlur {
+    let e = scene.effects.drawn();
+    ScreenBlur {
+        blur_blend: e.blur.blend as i32,
+        blur_rotation: e.blur.rotation,
+        blur_scale: e.blur.scale,
+        blur_color: e.blur.color,
+        blur_center: e.blur.center,
+        multi_blend: e.multi.blend as i32,
+        multi_rotation: e.multi.rotation,
+        multi_scale: e.multi.scale,
+        multi_area: e.multi.area,
+        multi_color: e.multi.color,
+        multi_center: e.multi.center,
+        distortion_blend: e.distortion.blend as i32,
+        distortion_time: e.distortion.time,
+        distortion: e.distortion.strength,
+        distortion_color: e.distortion.color,
+        distortion_area: e.distortion.area,
+        distortion_center: e.distortion.center,
+        haze_rotation: e.distortion.haze_rotation,
+        haze_alpha: e.distortion.haze_alpha,
+        haze_color: e.distortion.haze_color,
+        haze_size: e.distortion.haze_size,
+        filter_blend: e.filter.blend as i32,
+        filter_color: e.filter.color,
+    }
+}
+
+impl SceneView for SceneScreen {
+    fn show_field(&mut self, field: &FieldModel) {
+        match self.load(&field.bundle, &field.dir, &field.prefab) {
+            Ok(mut m) => {
+                let (p, r, s) = m.locals[0];
+                m.root = Some((p, quat_mul(r, quat_y(180.0)), s));
+                self.field = Some(m);
+            }
+            Err(e) => log::error!("field {}: {e:#}", field.prefab),
+        }
+    }
+
+    fn hide_field(&mut self) {
+        self.field = None;
+    }
+
+    fn add_unit(&mut self, unit: &Unit) {
+        match self.load(&unit.bundle, &unit.dir, &unit.prefab) {
+            Ok(instance) => {
+                let prefab = unit.prefab.clone();
+                self.units.insert(unit.id, UnitModel { prefab, instance, flip_ticks: 0 });
+            }
+            Err(e) => log::error!("unit {}: {e:#}", unit.prefab),
+        }
+    }
+
+    fn remove_unit(&mut self, id: i32) {
+        self.units.remove(&id);
+    }
+
+    fn play_motion(&mut self, id: i32, motion: i32, blend: f32) {
+        let Some(u) = self.units.get_mut(&id) else { return };
+        let name = format!("{motion:02}");
+        for (_, a) in &mut u.instance.animators {
+            if a.has_state(0, &name) {
+                a.cross_fade(0, &name, blend);
+            }
+        }
+    }
+
+    fn motion_ended(&self, id: i32) -> bool {
+        let Some(u) = self.units.get(&id) else { return false };
+        u.instance.animators.iter().any(|(_, a)| a.normalized_time(0).is_some_and(|t| t >= 1.0))
+    }
+}

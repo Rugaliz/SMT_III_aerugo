@@ -1,0 +1,217 @@
+//! The event sequence: loading an event's script and text, then running its script.
+
+use std::rc::Rc;
+
+use crate::process::{ProcessFn, ProcessId, Scheduler};
+use crate::script::Script;
+use crate::script_process::{self, EVENT_SCRIPT_PRIORITY, ScriptProcessHost};
+use crate::sequence::{CallData, SequenceHooks};
+
+/// Sequence number of events.
+pub const SEQUENCE: i32 = 8;
+/// Priority of the event loader.
+const LOADER_PRIORITY: u32 = 0x3EB;
+/// Events without a text table.
+const NO_TEXT_EVENTS: [i32; 13] =
+    [0x262, 0x2A4, 699, 700, 701, 702, 0x2EF, 0x2F0, 0x2F1, 0x2F2, 0x2F3, 0x2F4, 0x32A];
+/// The event whose loader stays alive after starting the script.
+const LOADER_KEPT_EVENT: i32 = 0x329;
+/// Special-event numbers: event text tables are this plus the event number.
+const SPECIAL_TEXT_BASE: i32 = 5000;
+/// Events from this number on have no special loads.
+const SPECIAL_EVENT_LIMIT: i32 = 900;
+
+/// What events need from the game.
+pub trait EventHost: ScriptProcessHost {
+    fn event(&mut self) -> &mut EventState;
+    /// The language's bundle appendix (e.g. "_en") and whether the language is Japanese.
+    fn language_appendix(&self) -> String;
+    fn event_bundle_loaded(&self, key: &str) -> bool;
+    fn load_event_bundle(&mut self, key: &str);
+    /// Bytes of file `path` (without the bundle's asset prefix) in bundle `key`.
+    fn event_file(&mut self, key: &str, path: &str) -> Option<Vec<u8>>;
+    /// Load event text table `name` from bundle `key`.
+    fn load_event_text(&mut self, key: &str, name: &str);
+}
+
+/// The event being loaded or run.
+#[derive(Clone, Debug, Default)]
+pub struct EventState {
+    pub number: i32,
+    /// Script file path in its bundle.
+    pub path: String,
+    step: i32,
+    special: Vec<i32>,
+    special_index: usize,
+    special_phase: i32,
+}
+
+/// Hooks of the event sequence.
+pub fn hooks<C: EventHost>() -> SequenceHooks<C> {
+    SequenceHooks { start: Some(start::<C>), end: Some(end::<C>), check: Some(check::<C>) }
+}
+
+/// Entering: the call data is the event number.
+fn start<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _back: bool, data: Option<CallData>) -> i32 {
+    let Some(no) = data.as_ref().and_then(|d| d.downcast_ref::<i32>()).copied() else {
+        log::error!("event sequence entered without an event number");
+        return 1;
+    };
+    if no > 0 {
+        log::info!("event sky is not ported yet");
+        start_event(ctx, s, no);
+    }
+    1
+}
+
+/// Leaving: the original returns to the field here, which is not ported yet.
+fn end<C: EventHost>(ctx: &mut C, _: &mut Scheduler<C>) -> i32 {
+    ctx.scene().begin(0);
+    log::info!("leaving an event: the field is not ported yet");
+    0
+}
+
+fn check<C: EventHost>(_: &mut C, _: &mut Scheduler<C>) -> i32 {
+    0
+}
+
+/// The DLC tag of an event's files (none for the events of the main game in this port).
+fn dlc_tag(no: i32) -> &'static str {
+    let in_set = (0x2CA..0x2CA + 0x11).contains(&no) && 0x1C203u32 >> ((no - 0x2CA) & 0x1F) & 1 != 0;
+    if in_set || no == 0x2DB {
+        log::warn!("event {no}: downloadable-content events are not ported");
+    }
+    ""
+}
+
+/// Start loading event `no`.
+pub fn start_event<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, no: i32) {
+    let tag = dlc_tag(no);
+    ctx.scene().begin(no);
+    let e = ctx.event();
+    e.number = no;
+    e.path = format!("dds3data/event/e{no:03}{tag}/e{no:03}.bf");
+    e.step = 0;
+    s.start("EventLoad", LOADER_PRIORITY, 0, 0, Some(ProcessFn(load::<C>)), None, None);
+}
+
+/// The loader, one step per tick.
+fn load<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<ProcessFn<C>> {
+    let no = ctx.event().number;
+    let tag = dlc_tag(no);
+    let akey = format!("e{no:03}{tag}");
+    let tkey = format!("{akey}{}", ctx.language_appendix());
+    match ctx.event().step {
+        0 => {
+            if !ctx.event_bundle_loaded(&akey) {
+                ctx.load_event_bundle(&akey);
+            }
+            ctx.event().step = 1;
+        }
+        1 => {
+            if !ctx.event_bundle_loaded(&akey) {
+                return None;
+            }
+            let no_text = NO_TEXT_EVENTS.contains(&no)
+                || tkey.to_uppercase() == format!("E715M{}", ctx.language_appendix()).to_uppercase();
+            if ctx.event_bundle_loaded(&tkey) {
+                ctx.event().step = 3;
+            } else if no_text {
+                ctx.event().step = 4;
+            } else {
+                ctx.load_event_bundle(&tkey);
+                ctx.event().step = 3;
+            }
+        }
+        3 => {
+            if !ctx.event_bundle_loaded(&tkey) {
+                return None;
+            }
+            ctx.load_event_text(&tkey, &akey.to_uppercase());
+            ctx.event().step = 4;
+        }
+        4 => {
+            let special = special_loads(no);
+            let e = ctx.event();
+            e.step = if special.is_empty() { 6 } else { 5 };
+            e.special = special;
+            e.special_index = 0;
+            e.special_phase = 0;
+        }
+        5 => {
+            if special_load_step(ctx) {
+                ctx.event().step = 6;
+            }
+        }
+        6 => {
+            // The event's text (already loaded above), its sound keys and voices.
+            ctx.load_event_text(&tkey, &akey.to_uppercase());
+            if no == 0x2C1 {
+                log::warn!("event {no}: its flag fix-ups are not ported yet");
+            }
+            let path = ctx.event().path.clone();
+            match ctx.event_file(&akey, &format!("{path}.bytes")).map(|d| Script::parse(&d)) {
+                Some(Ok(script)) => {
+                    script_process::start(ctx, s, EVENT_SCRIPT_PRIORITY, Rc::new(script), 0, 1);
+                }
+                Some(Err(e)) => log::error!("event script {path}: {e}"),
+                None => log::error!("event script {path} not found in bundle {akey}"),
+            }
+            if no != LOADER_KEPT_EVENT {
+                s.kill(ctx, id, 0);
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// The special loads an event needs before its script starts.
+fn special_loads(no: i32) -> Vec<i32> {
+    let mut v = Vec::new();
+    if no < SPECIAL_EVENT_LIMIT && !NO_TEXT_EVENTS.contains(&no) {
+        v.push(SPECIAL_TEXT_BASE + no);
+    }
+    if no == 0x2CA || no == 0x2CB || no == 0x2D0 {
+        log::warn!("event {no}: its additional special loads are not ported yet");
+    }
+    v
+}
+
+/// One tick of the special loads; true when all are done.
+fn special_load_step<C: EventHost>(ctx: &mut C) -> bool {
+    let e = ctx.event();
+    let Some(&n) = e.special.get(e.special_index) else {
+        return true;
+    };
+    let phase = e.special_phase;
+    if !(SPECIAL_TEXT_BASE..SPECIAL_TEXT_BASE + 1000).contains(&n) {
+        log::warn!("special event load {n} is not ported yet");
+        return true;
+    }
+    let event = n - SPECIAL_TEXT_BASE;
+    let key = format!("e{event:03}{}{}", dlc_tag(event), ctx.language_appendix());
+    match phase {
+        0 => {
+            if !ctx.event_bundle_loaded(&key) {
+                ctx.load_event_bundle(&key);
+            }
+            ctx.event().special_phase = 1;
+            false
+        }
+        _ => {
+            if !ctx.event_bundle_loaded(&key) {
+                return false;
+            }
+            ctx.load_event_text(&key, &format!("E{event:03}"));
+            log::info!("event {event}: event voices are not ported yet");
+            let e = ctx.event();
+            e.special_index += 1;
+            if e.special_index >= e.special.len() {
+                return true;
+            }
+            e.special_phase = 0;
+            false
+        }
+    }
+}

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use aerugo_gfx::{TextDraw, TextGlobals, TextVertex};
 use aerugo_ui::font::FontAsset;
 use aerugo_ui::material::{BRIGHTNESS_LEVELS, CONTRAST_LEVELS, DEFAULT_LEVEL, TextMaterial};
-use aerugo_ui::text::{GlyphQuad, MaterialMetrics, TextStyle, layout};
+use aerugo_ui::text::{GlyphQuad, MaterialMetrics, TextStyle, layout, preferred_width};
 use aerugo_ui::{Affine, AssetRef, NodeId, TextureRef, UiText, UiTree};
 use aerugo_unity::{ObjRef, ReadOpts};
 use anyhow::{Context, Result, bail};
@@ -82,6 +82,8 @@ pub struct TextRenderer {
     layouts: HashMap<NodeId, (LayoutKey, Rc<Vec<GlyphQuad>>)>,
     /// Materials named by text tags (`None`: could not be loaded).
     tag_materials: HashMap<String, Option<Rc<Material>>>,
+    /// Fonts resolved for measuring, by the component's font settings.
+    measure_resolved: HashMap<(Option<AssetRef>, Option<AssetRef>, bool), Option<Resolved>>,
 }
 
 impl std::fmt::Debug for TextRenderer {
@@ -183,6 +185,35 @@ impl TextRenderer {
         }
         let material = material.or(own).context("font without a material")?;
         Ok(Resolved { font, material, line_spacing })
+    }
+
+    /// The preferred width of `text` drawn with text component `t`'s font and settings, or `None` when its
+    /// font cannot be resolved (reported once per component setting).
+    pub fn preferred_width(
+        &mut self,
+        assets: &mut Assets,
+        player: Option<&mut PlayerFiles>,
+        t: &aerugo_ui::Text,
+        text: &str,
+        lang: usize,
+    ) -> Option<f32> {
+        let key = (t.font.clone(), t.material.clone(), t.change_font);
+        if !self.measure_resolved.contains_key(&key) {
+            let r = self.resolve(assets, t, lang).inspect_err(|e| log::error!("text measure: {e:#}")).ok();
+            self.measure_resolved.insert(key.clone(), r);
+        }
+        let r = self.measure_resolved.get(&key)?.clone()?;
+        let font = self.fonts.get(&r.font)?.clone();
+        if t.style.rich_text && player.is_some() {
+            self.load_tag_materials(player, text, t.style.extra_padding);
+        }
+        // Tags only matter for which characters are measured: names not loaded yet count as materials.
+        let tags = &self.tag_materials;
+        let lookup = |name: &str| match tags.get(name) {
+            Some(m) => m.clone().map(|m| m.metrics),
+            None => Some(MaterialMetrics { padding: 0.0, is_sdf: true, gradient: None }),
+        };
+        Some(preferred_width(text, &font.asset, &lookup, &t.style))
     }
 
     /// The glyph mesh of one text item, or `None` when it cannot be drawn (reported once).

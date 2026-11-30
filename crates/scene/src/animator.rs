@@ -1,0 +1,241 @@
+//! The animator: layers playing the controller's states, with cross-fades.
+
+use std::rc::Rc;
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+use crate::clip::{Clip, Property, crc32};
+use crate::math::{Quat, Vec3, lerp3, quat_nlerp, quat_normalize};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StateDef {
+    /// Hash of the state's name.
+    pub name: u32,
+    pub clip: Option<usize>,
+    pub speed: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LayerDef {
+    pub weight: f32,
+    pub default_state: usize,
+    pub states: Vec<StateDef>,
+}
+
+/// A controller: its layers and clips.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Controller {
+    pub layers: Vec<LayerDef>,
+    pub clips: Vec<Clip>,
+}
+
+impl Controller {
+    /// From a controller object's value and the values of the clips it lists.
+    pub fn load(controller: &Value, clips: Vec<Clip>) -> Result<Self> {
+        let c = &controller["m_Controller"];
+        let machines = c["m_StateMachineArray"].as_array().context("state machines")?;
+        let mut layers = Vec::new();
+        for (i, l) in c["m_LayerArray"].as_array().context("layers")?.iter().enumerate() {
+            let l = &l["data"];
+            let sm = l["m_StateMachineIndex"].as_u64().context("layer state machine")? as usize;
+            let sm = &machines.get(sm).context("state machine")?["data"];
+            let mut states = Vec::new();
+            for s in sm["m_StateConstantArray"].as_array().context("states")? {
+                let s = &s["data"];
+                // Only states with a single clip: the first node of the first blend tree.
+                let node = &s["m_BlendTreeConstantArray"][0]["data"]["m_NodeArray"][0]["data"];
+                let clip = node["m_ClipID"].as_u64().map(|c| c as usize).filter(|&c| c < clips.len());
+                states.push(StateDef {
+                    name: s["m_NameID"].as_u64().context("state name")? as u32,
+                    clip,
+                    speed: s["m_Speed"].as_f64().unwrap_or(1.0) as f32,
+                });
+            }
+            layers.push(LayerDef {
+                // The first layer always counts fully.
+                weight: if i == 0 { 1.0 } else { l["m_DefaultWeight"].as_f64().unwrap_or(0.0) as f32 },
+                default_state: sm["m_DefaultState"].as_u64().unwrap_or(0) as usize,
+                states,
+            });
+        }
+        Ok(Self { layers, clips })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Playing {
+    state: usize,
+    /// Seconds since the state was entered.
+    time: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct LayerState {
+    current: Playing,
+    /// The state being faded to, how far the fade is and how long it lasts.
+    next: Option<(Playing, f32, f32)>,
+}
+
+/// What an animator poses.
+pub trait Target {
+    /// The object a path hash names.
+    fn object(&self, path: u32) -> Option<usize>;
+    fn local(&self, object: usize) -> (Vec3, Quat, Vec3);
+    /// The object's own (unanimated) transform.
+    fn rest(&self, object: usize) -> (Vec3, Quat, Vec3);
+    fn set_local(&mut self, object: usize, pose: (Vec3, Quat, Vec3));
+    /// The blend shape's current and unanimated weight.
+    fn shape(&self, object: usize, shape: u32) -> Option<(f32, f32)>;
+    fn set_shape(&mut self, object: usize, shape: u32, weight: f32);
+}
+
+#[derive(Clone, Debug)]
+pub struct Animator {
+    pub def: Rc<Controller>,
+    layers: Vec<LayerState>,
+}
+
+impl Animator {
+    pub fn new(def: Rc<Controller>) -> Self {
+        let layers = def
+            .layers
+            .iter()
+            .map(|l| LayerState { current: Playing { state: l.default_state, time: 0.0 }, next: None })
+            .collect();
+        Self { def, layers }
+    }
+
+    fn state(&self, layer: usize, name: &str) -> Option<usize> {
+        let h = crc32(name.as_bytes());
+        self.def.layers.get(layer)?.states.iter().position(|s| s.name == h)
+    }
+
+    /// Whether `layer` has a state of this name.
+    pub fn has_state(&self, layer: usize, name: &str) -> bool {
+        self.state(layer, name).is_some()
+    }
+
+    /// Enter a state at its start, at once.
+    pub fn play(&mut self, layer: usize, name: &str) {
+        if let Some(state) = self.state(layer, name) {
+            self.layers[layer] = LayerState { current: Playing { state, time: 0.0 }, next: None };
+        }
+    }
+
+    /// Fade to a state over `duration` seconds.
+    pub fn cross_fade(&mut self, layer: usize, name: &str, duration: f32) {
+        if duration <= 0.0 {
+            return self.play(layer, name);
+        }
+        if let Some(state) = self.state(layer, name) {
+            self.layers[layer].next = Some((Playing { state, time: 0.0 }, 0.0, duration));
+        }
+    }
+
+    /// How many times the layer's newest state has played through (fractional).
+    pub fn normalized_time(&self, layer: usize) -> Option<f32> {
+        let l = self.layers.get(layer)?;
+        let p = l.next.map_or(l.current, |n| n.0);
+        let clip = self.clip(layer, p.state)?;
+        let len = clip.length();
+        (len > 0.0).then(|| p.time / len)
+    }
+
+    fn clip(&self, layer: usize, state: usize) -> Option<&Clip> {
+        self.def.clips.get(self.def.layers.get(layer)?.states.get(state)?.clip?)
+    }
+
+    pub fn advance(&mut self, dt: f32) {
+        for (l, def) in self.layers.iter_mut().zip(&self.def.layers) {
+            let speed = |s: usize| def.states.get(s).map_or(1.0, |s| s.speed);
+            l.current.time += dt * speed(l.current.state);
+            if let Some((p, at, duration)) = &mut l.next {
+                p.time += dt * speed(p.state);
+                *at += dt;
+                if at >= duration {
+                    l.current = *p;
+                    l.next = None;
+                }
+            }
+        }
+    }
+
+    /// Pose the target from the current states.
+    pub fn apply(&self, target: &mut impl Target) {
+        for (li, l) in self.layers.iter().enumerate() {
+            if self.def.layers[li].weight <= 0.0 {
+                continue;
+            }
+            let from = self.clip(li, l.current.state).map(|c| (c, c.time_at(l.current.time)));
+            let Some((p, at, duration)) = l.next else {
+                if let Some((c, t)) = from {
+                    apply_clip(target, c, t, 1.0);
+                }
+                continue;
+            };
+            if let Some((c, t)) = from {
+                apply_clip(target, c, t, 1.0);
+            }
+            let k = (at / duration).clamp(0.0, 1.0);
+            let to = self.clip(li, p.state).map(|c| (c, c.time_at(p.time)));
+            // What the new clip does not drive fades back to its own transform.
+            if let (Some((old, _)), Some((new, _))) = (from, to) {
+                fade_missing(target, old, new, k);
+            }
+            if let Some((c, t)) = to {
+                apply_clip(target, c, t, k);
+            }
+        }
+    }
+}
+
+/// Set (weight 1) or blend towards (by `k`) the clip's values at time `t`.
+fn apply_clip(target: &mut impl Target, clip: &Clip, t: f32, k: f32) {
+    for b in &clip.bindings {
+        let Some(o) = target.object(b.path) else { continue };
+        let v = |i: usize| clip.curve(b.curve + i, t);
+        let (mut p, mut r, mut s) = target.local(o);
+        match b.property {
+            Property::Position => p = lerp3(p, [v(0), v(1), v(2)], k),
+            Property::Rotation => {
+                let q = quat_normalize([v(0), v(1), v(2), v(3)]);
+                r = if k >= 1.0 { q } else { quat_nlerp(r, q, k) };
+            }
+            Property::Scale => s = lerp3(s, [v(0), v(1), v(2)], k),
+            Property::BlendShape(shape) => {
+                if let Some((w, _)) = target.shape(o, shape) {
+                    target.set_shape(o, shape, w + (v(0) - w) * k);
+                }
+                continue;
+            }
+            Property::Other => continue,
+        }
+        target.set_local(o, (p, r, s));
+    }
+}
+
+/// Fade the properties only `old` drives back to the objects' own values.
+fn fade_missing(target: &mut impl Target, old: &Clip, new: &Clip, k: f32) {
+    for b in &old.bindings {
+        if new.bindings.iter().any(|n| n.path == b.path && n.property == b.property) {
+            continue;
+        }
+        let Some(o) = target.object(b.path) else { continue };
+        let (mut p, mut r, mut s) = target.local(o);
+        let rest = target.rest(o);
+        match b.property {
+            Property::Position => p = lerp3(p, rest.0, k),
+            Property::Rotation => r = quat_nlerp(r, rest.1, k),
+            Property::Scale => s = lerp3(s, rest.2, k),
+            Property::BlendShape(shape) => {
+                if let Some((w, rest)) = target.shape(o, shape) {
+                    target.set_shape(o, shape, w + (rest - w) * k);
+                }
+                continue;
+            }
+            Property::Other => continue,
+        }
+        target.set_local(o, (p, r, s));
+    }
+}

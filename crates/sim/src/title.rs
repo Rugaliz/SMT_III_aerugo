@@ -8,7 +8,10 @@
 use crate::fade::FadeHost;
 use crate::movie::{self, MovieHost};
 use crate::process::{ProcessFn, ProcessId, Scheduler};
-use crate::sequence::{CallData, SequenceHooks};
+use std::rc::Rc;
+
+use crate::mode_select;
+use crate::sequence::{self, CallData, SequenceHooks};
 
 /// Name of the title process.
 pub const PROCESS_NAME: &str = "titleProc";
@@ -72,6 +75,10 @@ pub trait TitleView {
     /// The name entry window inside the menu group.
     fn name_window_shown(&self) -> bool;
     fn set_name_window_shown(&mut self, shown: bool);
+    /// Remove the menu screen (once; later calls do nothing).
+    fn destroy_menu(&mut self);
+    /// Remove the two logo screens (likewise).
+    fn destroy_logos(&mut self);
 }
 
 /// The title sprites, in the order the title addresses them (paths below the menu screen).
@@ -196,6 +203,8 @@ const CONFIRM_FADE_NEW_GAME: (u16, i32) = (0x3C, 0x2D);
 const CONFIRM_FADE: (u16, i32) = (0xF, 4);
 /// Fade out when cancelling the menu.
 const CANCEL_FADE: u16 = 0xE;
+/// Ticks the new game entries wait after their fade (already passed when it ends).
+const NEW_GAME_WAIT: i32 = 0x1E;
 /// Cursor positions with special rules: the continue entry, the exit entry.
 const POS_CONTINUE: i32 = 4;
 const POS_LICENSE: i32 = 7;
@@ -203,8 +212,8 @@ const POS_EXIT: i32 = 9;
 /// Message table of the title's dialogs, and its bundle key.
 const MESSAGES: &str = "CAMP";
 const MESSAGES_BUNDLE: &str = "common";
-/// Language number whose menu hides the chronicle entry.
-const LANGUAGE_ID_KOREAN: i32 = 7;
+/// Language number whose menu hides the third entry.
+pub const LANGUAGE_ID_KOREAN: i32 = 7;
 /// Step of the name entry, which keeps the name window.
 const STEP_NAME_ENTRY: i32 = 0x27;
 
@@ -260,6 +269,9 @@ pub struct Title {
     pub use_lang_cnt: i32,
     /// Hold after the confirm fade.
     pub fadeout_time: i32,
+    /// The new game chosen is the second (or ninth) content set's.
+    pub dlc2_game: bool,
+    pub dlc9_game: bool,
     pub dlc_msg_save: bool,
     /// Steps not ported yet were reached (reported once).
     unported_reported: bool,
@@ -299,6 +311,8 @@ impl Default for Title {
             main_index: 0,
             use_lang_cnt: 0,
             fadeout_time: 0,
+            dlc2_game: false,
+            dlc9_game: false,
             dlc_msg_save: false,
             unported_reported: false,
         }
@@ -660,7 +674,7 @@ fn next(t: &mut Title) {
     t.step += 1;
 }
 
-fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<ProcessFn<C>> {
+fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<ProcessFn<C>> {
     if ctx.title_view().menu_loaded() && !ctx.title().title_set_up {
         let v = ctx.title_view();
         v.set_title_shown(true);
@@ -998,6 +1012,46 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
             }
             next(ctx.title());
         }
+        0x15 => {
+            if ctx.title().cnt < ctx.title().fadeout_time {
+                ctx.title().cnt += 1;
+                return None;
+            }
+            let pos = ctx.title().pos;
+            if !matches!(pos, 1..=3) {
+                report_unported(ctx.title(), &format!("main menu entry {pos}"));
+                return None;
+            }
+            if ctx.title().cnt < NEW_GAME_WAIT {
+                ctx.title().cnt += 1;
+            } else {
+                s.request_end(id);
+                let mode = ctx.title().title2_mode;
+                sequence::call(s, mode_select::SEQUENCE, Some(Rc::new(mode) as CallData), 0, false);
+                let t = ctx.title();
+                t.step = 0x2B;
+                // (The button guide is not ported.)
+                t.dlc2_game = pos == 3;
+                t.dlc9_game = pos == 2;
+                if pos != 1 {
+                    t.title2_flag = 0;
+                    t.title2_mode = 0;
+                }
+            }
+            // Entries other than the store, license and exit leave the title's screens.
+            ctx.title_view().destroy_menu();
+            ctx.title_view().destroy_logos();
+            let t = ctx.title();
+            t.movie_skip = false;
+            t.title_main_init_flag = 0;
+            t.title_main_cursor = 0;
+            t.menu_cursor_cnt = pos + 1;
+            t.title_set_up = false;
+        }
+        0x2B => {
+            s.request_end(id);
+            ctx.title_view().destroy_logos();
+        }
         0x1A => {
             draw_menu(ctx);
             if ctx.title().cnt > MENU_CANCEL_TICKS {
@@ -1063,222 +1117,7 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fade::Fade;
-    use crate::process::ProcessHost;
-
-    #[derive(Default)]
-    struct View {
-        loaded: bool,
-        title_shown: bool,
-        title_pos: [f32; 3],
-        atlus: bool,
-        atlus_color: [f32; 4],
-        rd: bool,
-        warning: bool,
-        sprite_colors: [[f32; 4]; 7],
-        press_anim: bool,
-        press_played: Vec<String>,
-        menu: bool,
-        items: [bool; MENU_ITEMS],
-        item_text: [String; MENU_ITEMS],
-        notes: [String; 5],
-        cursor: [f32; 3],
-        name_window: bool,
-    }
-
-    impl TitleView for View {
-        fn load(&mut self) {
-            self.loaded = true;
-        }
-        fn unload(&mut self) {
-            self.loaded = false;
-        }
-        fn menu_loaded(&self) -> bool {
-            self.loaded
-        }
-        fn set_title_shown(&mut self, shown: bool) {
-            self.title_shown = shown;
-        }
-        fn set_title_position(&mut self, pos: [f32; 3]) {
-            self.title_pos = pos;
-        }
-        fn atlus_logo_shown(&self) -> bool {
-            self.atlus
-        }
-        fn set_atlus_logo_shown(&mut self, shown: bool) {
-            self.atlus = shown;
-        }
-        fn set_atlus_logo_color(&mut self, rgba: [f32; 4]) {
-            self.atlus_color = rgba;
-        }
-        fn rd_logo_shown(&self) -> bool {
-            self.rd
-        }
-        fn set_rd_logo_shown(&mut self, shown: bool) {
-            self.rd = shown;
-        }
-        fn warning_shown(&self) -> bool {
-            self.warning
-        }
-        fn set_warning_shown(&mut self, shown: bool) {
-            self.warning = shown;
-        }
-        fn set_title_sprite_color(&mut self, index: usize, rgba: [f32; 4]) {
-            self.sprite_colors[index] = rgba;
-        }
-        fn press_anim_enabled(&self) -> bool {
-            self.press_anim
-        }
-        fn set_press_anim_enabled(&mut self, enabled: bool) {
-            self.press_anim = enabled;
-        }
-        fn play_press_anim(&mut self, state: &str, _: f32) {
-            self.press_played.push(state.to_string());
-        }
-        fn menu_shown(&self) -> bool {
-            self.menu
-        }
-        fn set_menu_shown(&mut self, shown: bool) {
-            self.menu = shown;
-        }
-        fn menu_item_shown(&self, n: i32) -> bool {
-            self.items[n as usize - 1]
-        }
-        fn set_menu_item_shown(&mut self, n: i32, shown: bool) {
-            self.items[n as usize - 1] = shown;
-        }
-        fn set_menu_item_text(&mut self, n: i32, text: &str) {
-            self.item_text[n as usize - 1] = text.to_string();
-        }
-        fn menu_item_position(&self, n: i32) -> Option<[f32; 3]> {
-            Some([0.0, -70.0 * n as f32, 0.0])
-        }
-        fn set_menu_cursor_position(&mut self, pos: [f32; 3]) {
-            self.cursor = pos;
-        }
-        fn set_menu_note_text(&mut self, n: i32, text: &str) -> bool {
-            self.notes[n as usize - 1] = text.to_string();
-            true
-        }
-        fn name_window_shown(&self) -> bool {
-            self.name_window
-        }
-        fn set_name_window_shown(&mut self, shown: bool) {
-            self.name_window = shown;
-        }
-    }
-
-    #[derive(Default)]
-    struct Player {
-        played: Vec<i32>,
-        playing: bool,
-        frame: Option<i64>,
-    }
-
-    impl crate::movie::MovieBackend for Player {
-        fn load_bundle(&mut self, _: &str) {}
-        fn bundle_loaded(&self, _: &str) -> bool {
-            true
-        }
-        fn unload_bundle(&mut self, _: &str) {}
-        fn create(&mut self, req: &crate::movie::MovieRequest) {
-            self.played.push(req.id);
-            self.playing = true;
-        }
-        fn is_prepared(&self) -> bool {
-            true
-        }
-        fn is_playing(&self) -> bool {
-            self.playing
-        }
-        fn frame(&self) -> Option<i64> {
-            self.frame
-        }
-        fn release(&mut self) {
-            self.playing = false;
-        }
-    }
-
-    #[derive(Default)]
-    struct Ctx {
-        title: Title,
-        fade: Fade,
-        view: View,
-        movies: Player,
-        movie: crate::movie::MovieManager,
-        language: i32,
-        pressed: bool,
-        /// Buttons pressed this tick (trigger and repeat).
-        triggered: Vec<u32>,
-    }
-
-    impl ProcessHost for Ctx {
-        fn process_input(&mut self, _: bool) {}
-    }
-
-    impl FadeHost for Ctx {
-        fn fade(&mut self) -> &mut Fade {
-            &mut self.fade
-        }
-    }
-
-    impl TitleHost for Ctx {
-        fn title(&mut self) -> &mut Title {
-            &mut self.title
-        }
-        fn title_view(&mut self) -> &mut dyn TitleView {
-            &mut self.view
-        }
-        fn pad_press(&self, _: u32) -> bool {
-            self.pressed
-        }
-        fn pad_trigger(&self, button: u32) -> bool {
-            self.triggered.contains(&button)
-        }
-        fn pad_repeat(&self, button: u32) -> bool {
-            self.triggered.contains(&button)
-        }
-        fn localize(&self, id: &str) -> String {
-            match id {
-                "TSELHELP_L0004" => "line one\nline two".to_string(),
-                _ => id.to_string(),
-            }
-        }
-        fn dlc9_installed(&self) -> bool {
-            false
-        }
-        fn load_messages(&mut self, _: &str, _: &str) {}
-        fn remove_messages(&mut self, _: &str) {}
-        fn language_group(&self) -> i32 {
-            self.language
-        }
-        fn dlc2_installed(&self) -> bool {
-            false
-        }
-        fn sound_fade_out(&mut self, _: u32) {}
-        fn play_se(&mut self, _: u32) {}
-        fn ui_shown(&self, _: i32) -> bool {
-            true
-        }
-        fn suspend_data_exists(&self) -> bool {
-            false
-        }
-        fn dlc_message_pending(&mut self) -> bool {
-            false
-        }
-    }
-
-    impl MovieHost for Ctx {
-        fn movie(&mut self) -> &mut crate::movie::MovieManager {
-            &mut self.movie
-        }
-        fn movie_backend(&mut self) -> &mut dyn crate::movie::MovieBackend {
-            &mut self.movies
-        }
-        fn language_id(&self) -> usize {
-            1
-        }
-    }
+    use crate::test_support::Ctx;
 
     /// One tick: the title process, then the drawing process that advances the fade.
     fn tick(ctx: &mut Ctx, s: &mut Scheduler<Ctx>) {

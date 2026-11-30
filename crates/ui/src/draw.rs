@@ -3,7 +3,7 @@
 use crate::color::{Color, Color32};
 use crate::math::Affine;
 use crate::prefab::TextureRef;
-use crate::tree::{Image, NodeId, UiTree};
+use crate::tree::{Image, ImageMaterial, NodeId, ROOT_SORTING_ORDER, UiTree};
 
 /// A text component to draw: the node, its rectangle in its local space, its transform to canvas units and
 /// its scale relative to the canvas (the product of the local y scales below the canvas).
@@ -45,14 +45,17 @@ pub struct UiQuad {
     /// Texture coordinates with v up (row 0 of the stored texture is v = 0).
     pub uv: [[f32; 2]; 4],
     pub color: Color32,
+    pub material: ImageMaterial,
 }
 
 impl UiTree {
-    /// Every shown, enabled image and text, in drawing order (parents before children, siblings in order).
+    /// Every shown, enabled image and text, in drawing order: canvases by sorting order, inside one canvas (and
+    /// among canvases of the same order) parents before children and siblings in order.
     pub fn draw_list(&self) -> Vec<UiDraw> {
         let mut out = Vec::new();
-        self.visit(self.root(), Affine::IDENTITY, 1.0, 1.0, &mut out);
-        out
+        self.visit(self.root(), Affine::IDENTITY, 1.0, 1.0, ROOT_SORTING_ORDER, &mut out);
+        out.sort_by_key(|(order, _)| *order);
+        out.into_iter().map(|(_, d)| d).collect()
     }
 
     /// Only the image quads of [`draw_list`](Self::draw_list).
@@ -66,11 +69,20 @@ impl UiTree {
             .collect()
     }
 
-    fn visit(&self, id: NodeId, parent: Affine, parent_scale: f32, parent_alpha: f32, out: &mut Vec<UiDraw>) {
+    fn visit(
+        &self,
+        id: NodeId,
+        parent: Affine,
+        parent_scale: f32,
+        parent_alpha: f32,
+        parent_order: i32,
+        out: &mut Vec<(i32, UiDraw)>,
+    ) {
         let n = self.node(id);
         if !n.active_self {
             return;
         }
+        let order = n.sorting_order.unwrap_or(parent_order);
         // Canvas groups multiply the alpha of everything below them (one ignoring its parents starts over).
         let alpha = match &n.canvas_group {
             Some(g) if g.enabled && g.ignore_parent_groups => g.alpha,
@@ -83,23 +95,80 @@ impl UiTree {
         let scale = if id == self.root() { 1.0 } else { parent_scale * n.transform.local_scale[1] };
         if let Some(img) = &n.image
             && img.enabled
-            && let Some(mut q) = self.image_quad(img, rect, n.transform.pivot, &m)
         {
-            if alpha != 1.0 {
-                q.color =
-                    Color32::from(Color::new(img.color.r, img.color.g, img.color.b, img.color.a * alpha));
+            for mut q in self.image_quads(img, rect, n.transform.pivot, &m) {
+                if alpha != 1.0 {
+                    q.color =
+                        Color32::from(Color::new(img.color.r, img.color.g, img.color.b, img.color.a * alpha));
+                }
+                out.push((order, UiDraw::Quad(q)));
             }
-            out.push(UiDraw::Quad(q));
         }
         if let Some(t) = &n.text
             && t.enabled
             && !t.text.is_empty()
         {
-            out.push(UiDraw::Text(UiText { node: id, rect, to_canvas: m, scale_ratio: scale, alpha }));
+            out.push((
+                order,
+                UiDraw::Text(UiText { node: id, rect, to_canvas: m, scale_ratio: scale, alpha }),
+            ));
         }
         for &c in &n.children {
-            self.visit(c, m, scale, alpha, out);
+            self.visit(c, m, scale, alpha, order, out);
         }
+    }
+
+    /// Mesh of an image: simple (one quad) or sliced (up to nine).
+    fn image_quads(&self, img: &Image, rect: [f32; 4], pivot: [f32; 2], m: &Affine) -> Vec<UiQuad> {
+        match (img.kind, img.sprite) {
+            (IMAGE_SLICED, Some(si)) if !img.use_sprite_mesh => {
+                if self.sprites[si].has_border() {
+                    self.sliced_quads(img, si, rect, m)
+                } else {
+                    // Without borders a sliced image draws as a simple one, its aspect ratio not kept.
+                    let simple = Image { preserve_aspect: false, kind: IMAGE_SIMPLE, ..img.clone() };
+                    self.image_quad(&simple, rect, pivot, m).into_iter().collect()
+                }
+            }
+            _ => self.image_quad(img, rect, pivot, m).into_iter().collect(),
+        }
+    }
+
+    /// Nine-slice mesh: corners keep their size, edges stretch along one axis, the middle along both.
+    fn sliced_quads(&self, img: &Image, si: usize, rect: [f32; 4], m: &Affine) -> Vec<UiQuad> {
+        let s = &self.sprites[si];
+        let color = Color32::from(img.color);
+        let ppu = s.pixels_per_unit / REFERENCE_PIXELS_PER_UNIT * img.pixels_per_unit_multiplier;
+        let [x, y, w, h] = rect;
+        let border = adjusted_borders(s.border.map(|b| b / ppu), [w, h]);
+        let pad = s.padding().map(|p| p / ppu);
+        let xs = [pad[0], border[0], w - border[2], w - pad[2]].map(|v| v + x);
+        let ys = [pad[1], border[1], h - border[3], h - pad[3]].map(|v| v + y);
+        let (outer, inner) = (s.outer_uv(), s.inner_uv());
+        let us = [outer[0], inner[0], inner[2], outer[2]];
+        let vs = [outer[1], inner[1], inner[3], outer[3]];
+        let corner = |x: f32, y: f32| {
+            let p = m.apply([x, y, 0.0]);
+            [p[0], p[1]]
+        };
+        let mut out = Vec::with_capacity(9);
+        for i in 0..3 {
+            for j in 0..3 {
+                if !img.fill_center && i == 1 && j == 1 {
+                    continue;
+                }
+                let (x0, x1, y0, y1) = (xs[i], xs[i + 1], ys[j], ys[j + 1]);
+                let (u0, u1, v0, v1) = (us[i], us[i + 1], vs[j], vs[j + 1]);
+                out.push(UiQuad {
+                    texture: Some(s.texture.clone()),
+                    pos: [corner(x0, y0), corner(x0, y1), corner(x1, y0), corner(x1, y1)],
+                    uv: [[u0, v0], [u0, v1], [u1, v0], [u1, v1]],
+                    color,
+                    material: img.material,
+                });
+            }
+        }
+        out
     }
 
     /// Mesh of a simple image: the node rectangle (shrunk by the sprite's transparent padding, optionally
@@ -118,9 +187,10 @@ impl UiTree {
                 pos: [corner(x, y), corner(x, y + h), corner(x + w, y), corner(x + w, y + h)],
                 uv: [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]],
                 color,
+                material: img.material,
             });
         };
-        if img.kind != 0 || img.use_sprite_mesh {
+        if img.kind != IMAGE_SIMPLE || img.use_sprite_mesh {
             static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 log::warn!("image kind {} (sprite mesh {}) is not drawn yet", img.kind, img.use_sprite_mesh);
@@ -143,8 +213,30 @@ impl UiTree {
             pos: [corner(d[0], d[1]), corner(d[0], d[3]), corner(d[2], d[1]), corner(d[2], d[3])],
             uv: [[uv[0], uv[1]], [uv[0], uv[3]], [uv[2], uv[1]], [uv[2], uv[3]]],
             color,
+            material: img.material,
         })
     }
+}
+
+/// Image kinds.
+const IMAGE_SIMPLE: i32 = 0;
+const IMAGE_SLICED: i32 = 1;
+/// Sprite pixels per canvas unit of the root canvas.
+pub const REFERENCE_PIXELS_PER_UNIT: f32 = 100.0;
+
+/// Borders (left, bottom, right, top) scaled down on an axis where the two together exceed the size. (They
+/// are also scaled by the drawn rectangle over the node rectangle, which are the same on a canvas that is not
+/// pixel-perfect.)
+fn adjusted_borders(mut border: [f32; 4], size: [f32; 2]) -> [f32; 4] {
+    for axis in 0..2 {
+        let combined = border[axis] + border[axis + 2];
+        if size[axis] < combined && combined != 0.0 {
+            let ratio = size[axis] / combined;
+            border[axis] *= ratio;
+            border[axis + 2] *= ratio;
+        }
+    }
+    border
 }
 
 /// Shrink `r` to the sprite's aspect ratio, keeping the pivot point in place.
@@ -182,13 +274,20 @@ mod tests {
             kind: 0,
             preserve_aspect: false,
             use_sprite_mesh: false,
+            fill_center: true,
+            pixels_per_unit_multiplier: 1.0,
+            material: ImageMaterial::default(),
         });
         let sprite = Sprite {
+            name: "logo".into(),
             texture: TextureRef { bundle: "b".into(), obj: ObjRef { node: 0, path_id: 7 } },
             texture_size: [1920.0, 1080.0],
             rect: [0.0, 0.0, 1920.0, 1080.0],
             texture_rect: [0.0, 0.0, 1920.0, 1080.0],
             texture_rect_offset: [0.0, 0.0],
+            border: [0.0; 4],
+            pixels_per_unit: 100.0,
+            downscale: 1.0,
         };
         Prefab { nodes: vec![root, img], sprites: vec![sprite] }
     }
@@ -216,5 +315,60 @@ mod tests {
         let mut r = [0.0, 0.0, 200.0, 100.0];
         preserve_aspect(&mut r, [1.0, 1.0], [0.0, 0.0]);
         assert_eq!(r, [0.0, 0.0, 100.0, 100.0]);
+    }
+
+    #[test]
+    fn sliced_image_keeps_its_corners() {
+        // A 40x40 sprite with 10-pixel borders, trimmed by 2 pixels on the left, stretched over 200x100.
+        let mut p = logo_prefab();
+        p.nodes[1].transform.size_delta = [200.0, 100.0];
+        p.nodes[1].image.as_mut().unwrap().kind = IMAGE_SLICED;
+        p.sprites[0] = Sprite {
+            name: "frame".into(),
+            texture: TextureRef { bundle: "b".into(), obj: ObjRef { node: 0, path_id: 7 } },
+            texture_size: [100.0, 100.0],
+            rect: [10.0, 10.0, 40.0, 40.0],
+            texture_rect: [12.0, 10.0, 38.0, 40.0],
+            texture_rect_offset: [2.0, 0.0],
+            border: [10.0, 10.0, 10.0, 10.0],
+            pixels_per_unit: 100.0,
+            downscale: 1.0,
+        };
+        let mut ui = UiTree::new("canvas", Canvas::DESIGN);
+        let root = ui.instantiate(&p, ui.root());
+        let logo = ui.find(root, "logo").unwrap();
+        ui.set_active(logo, true);
+        let q = ui.quads();
+        assert_eq!(q.len(), 9);
+        // Bottom-left corner: from the trimmed edge (2 in) to the border (10 in), its texture cell likewise.
+        assert_eq!(q[0].pos[0], [-98.0, -50.0]);
+        assert_eq!(q[0].pos[3], [-90.0, -40.0]);
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
+        assert!(near(q[0].uv[0], [0.12, 0.1]), "{:?}", q[0].uv[0]);
+        assert!(near(q[0].uv[3], [0.2, 0.2]), "{:?}", q[0].uv[3]);
+        // The middle cell stretches between the borders.
+        assert_eq!(q[4].pos[0], [-90.0, -40.0]);
+        assert_eq!(q[4].pos[3], [90.0, 40.0]);
+        assert!(near(q[4].uv[3], [0.4, 0.4]), "{:?}", q[4].uv[3]);
+    }
+
+    #[test]
+    fn nested_canvases_draw_by_sorting_order() {
+        let mut ui = UiTree::new("canvas", Canvas::DESIGN);
+        let first = ui.instantiate(&logo_prefab(), ui.root());
+        let second = ui.instantiate(&logo_prefab(), ui.root());
+        let colors = |ui: &UiTree| ui.quads().iter().map(|q| q.color).collect::<Vec<_>>();
+        for (id, c) in [(first, Color::new(1.0, 0.0, 0.0, 1.0)), (second, Color::new(0.0, 1.0, 0.0, 1.0))] {
+            let mut stack = vec![id];
+            while let Some(n) = stack.pop() {
+                ui.set_image_color(n, c);
+                stack.extend(ui.node(n).children.clone());
+            }
+        }
+        let order = colors(&ui);
+        ui.node_mut(first).sorting_order = Some(11);
+        let mut expected = order.clone();
+        expected.rotate_left(order.len() / 2);
+        assert_eq!(colors(&ui), expected);
     }
 }
