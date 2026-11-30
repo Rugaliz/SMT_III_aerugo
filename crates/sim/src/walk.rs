@@ -272,7 +272,7 @@ impl Walk {
     }
 
     pub fn controlled(&self) -> Controlled {
-        Controlled { pos: Moving::at(self.shown), heading: Moving::at(self.heading) }
+        Controlled { pos: Moving::at(self.shown), heading: Moving::at(self.heading), mark: None }
     }
 
     /// Where the player is drawn.

@@ -431,6 +431,9 @@ impl ScriptProcessHost for Game {
         log::debug!("configuration bit {bit} read: configuration is not ported yet");
         false
     }
+    fn random(&mut self, limit: u32) -> u32 {
+        self.rng.below(limit)
+    }
     fn unported_commands(&mut self) -> &mut HashSet<u16> {
         &mut self.unported_commands
     }
@@ -458,6 +461,12 @@ impl EventHost for Game {
     }
     fn event_file(&mut self, key: &str, path: &str) -> Option<Vec<u8>> {
         self.assets.borrow_mut().file_bytes(key, path).inspect_err(|e| log::error!("{e:#}")).ok()
+    }
+    fn load_more_text(&mut self, key: &str, name: &str) {
+        let mut assets = self.assets.borrow_mut();
+        if messages::exists(&mut assets, key, name, self.language as usize) {
+            messages::load(&mut assets, &mut self.messages, key, name, self.language as usize);
+        }
     }
     fn load_event_text(&mut self, key: &str, name: &str) {
         messages::load(&mut self.assets.borrow_mut(), &mut self.messages, key, name, self.language as usize);

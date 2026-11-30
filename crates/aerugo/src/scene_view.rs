@@ -10,7 +10,7 @@ use aerugo_gfx::{
     SurfaceParams, SurfaceState, TextureId,
 };
 use aerugo_scene::generated::{DISTORTION_SIZE, TOON_SIZE, distortion_texture, toon_texture};
-use aerugo_scene::math::{Mat4, quat_mul, quat_y};
+use aerugo_scene::math::{Mat4, quat_euler, quat_mul, quat_y};
 use aerugo_scene::model::TextureRef;
 use aerugo_scene::{Material, Model, ModelInstance};
 use aerugo_sim::scene::{self, FieldModel, SceneState, SceneView, Unit};
@@ -19,6 +19,14 @@ use anyhow::{Context, Result};
 
 use crate::assets::Assets;
 
+/// The layer only the overview's second camera draws, flat and over all else: half the height it shows, its near
+/// and far plane, the part of the depth range it gets here and how much later it is drawn.
+const OVER_LAYER: u32 = 19;
+const OVER_HALF_HEIGHT: f32 = 8.4;
+const OVER_NEAR: f32 = 0.16;
+const OVER_FAR: f32 = 800.0;
+const OVER_DEPTH: f32 = 0.5;
+const OVER_QUEUE: i32 = 100_000;
 /// How demons' models are named.
 const DEMON: &str = "devil_";
 /// The scene camera's near and far plane.
@@ -44,7 +52,6 @@ const RIM_RAMP: f32 = 31.0;
 const SKY_BUNDLE: &str = "f_bin";
 const SKY_FILE: &str = "dds3data/fld/f/bin/filter.fld.bytes";
 const SKY_RECORD: usize = 0x124;
-const SKY_COLUMNS: usize = 9;
 /// Screen height over a filter row's height.
 const SKY_ROWS_PER_SCREEN: f32 = 1080.0 / 155.0;
 /// The filter's colors are brightened when drawn, and again when shown.
@@ -59,6 +66,8 @@ struct UnitModel {
     instance: ModelInstance,
     /// Ticks its picture sequence has run.
     flip_ticks: usize,
+    /// Its animations are held.
+    held: bool,
 }
 
 /// The scene's models and textures.
@@ -71,7 +80,7 @@ pub struct SceneScreen {
     toon: Option<TextureId>,
     distortion: Option<TextureId>,
     /// The sky filter rows loaded last.
-    sky: Option<(usize, [[f32; 3]; 8])>,
+    sky: Option<(usize, [[u8; 3]; 72])>,
     /// Field of view of the last two ticks, and the camera they are of.
     fovy: [f32; 2],
     fovy_camera: String,
@@ -84,6 +93,8 @@ struct Builder<'a> {
     order: Vec<(i32, f32, usize)>,
     view: Mat4,
     view_proj: Mat4,
+    /// For surfaces drawn flat over the others (the overview's).
+    over: Option<Mat4>,
     camera: [f32; 3],
     scene: &'a SceneState,
 }
@@ -148,7 +159,7 @@ impl SceneScreen {
         if let Some(f) = &mut self.field {
             f.advance(dt);
         }
-        for u in self.units.values_mut() {
+        for u in self.units.values_mut().filter(|u| !u.held) {
             u.instance.advance(dt);
         }
     }
@@ -197,11 +208,11 @@ impl SceneScreen {
     }
 
     /// The sky filter's rows as drawn.
-    fn sky_rows(&mut self, index: usize) -> Option<[[f32; 3]; 8]> {
-        if let Some((i, rows)) = self.sky
+    fn sky_colors(&mut self, index: usize) -> Option<[[u8; 3]; 72]> {
+        if let Some((i, colors)) = self.sky
             && i == index
         {
-            return Some(rows);
+            return Some(colors);
         }
         let data = self
             .assets
@@ -210,20 +221,12 @@ impl SceneScreen {
             .inspect_err(|e| log::error!("sky filters: {e:#}"))
             .ok()?;
         let record = data.get(index * SKY_RECORD..(index + 1) * SKY_RECORD)?;
-        let color = |row: usize, column: usize| {
-            let o = 4 + 4 * (row * SKY_COLUMNS + column);
+        let colors = std::array::from_fn(|i| {
+            let o = 4 + 4 * i;
             [record[o], record[o + 1], record[o + 2]]
-        };
-        let mut rows = [[0.0; 3]; 8];
-        for (r, row) in rows.iter_mut().enumerate() {
-            let c = color(r, 0);
-            if (1..SKY_COLUMNS).any(|k| color(r, k) != c) {
-                log::warn!("sky filter {index} varies across the screen (not ported)");
-            }
-            *row = c.map(|v| (f32::from(v) / 255.0 * SKY_BRIGHTEN).min(1.0));
-        }
-        self.sky = Some((index, rows));
-        Some(rows)
+        });
+        self.sky = Some((index, colors));
+        Some(colors)
     }
 
     /// The scene of this frame. `alpha` is how far the frame lies between the last two ticks; `ticked` whether a
@@ -260,8 +263,17 @@ impl SceneScreen {
         let pos = place(camera.pos);
         let view = Mat4::view(pos, turn(camera.rot));
         let proj = Mat4::perspective(fovy, w as f32 / h as f32, NEAR, FAR);
+        let over = scene.overview.then(|| {
+            let aspect = w as f32 / h as f32;
+            let mut m = Mat4::orthographic(OVER_HALF_HEIGHT, aspect, OVER_NEAR, OVER_FAR).mul(&view);
+            // In front of all else: the original clears the depth before these.
+            for c in &mut m.c {
+                c[2] *= OVER_DEPTH;
+            }
+            m
+        });
         let mut b =
-            Builder { frame, order: Vec::new(), view, view_proj: proj.mul(&view), camera: pos, scene };
+            Builder { frame, order: Vec::new(), view, view_proj: proj.mul(&view), over, camera: pos, scene };
         let (light, dir, ambient) = (scene.light_color.now, scene.light_dir.now, scene.ambient.now);
         if let Some(mut f) = self.field.take() {
             let l = Lighting { color: light, dir, ambient, ramp: 0.0, start: 0.0, field: true };
@@ -272,7 +284,14 @@ impl SceneScreen {
             let Some(mut m) = self.units.remove(&u.id) else { continue };
             if u.shown {
                 let (p, r) = u.controlled.map_or((u.place.pos, u.place.rot), |c| c.place(alpha));
-                m.instance.root = Some((place(p), quat_mul(turn(r), quat_y(180.0)), u.place.scale));
+                let mark = u.controlled.and_then(|c| c.mark);
+                m.instance.root = Some(match mark {
+                    Some(k) => {
+                        let size = k.size.last + (k.size.now - k.size.last) * alpha;
+                        (place(p), quat_euler([k.lean, 0.0, 0.0], 0), [size; 3])
+                    }
+                    None => (place(p), quat_mul(turn(r), quat_y(180.0)), u.place.scale),
+                });
                 let t = scene::unit_light(&m.prefab).unwrap_or(scene::UnitLight {
                     ramp: 0.0,
                     start: 0.0,
@@ -325,11 +344,12 @@ impl SceneScreen {
             log::warn!("sky filter blend mode {mode} is not ported");
             return None;
         }
-        let rows = self.sky_rows(index)?;
+        let colors = self.sky_colors(index)?;
         // The offset dims both the filter's picture and how strongly it is shown.
         let k = (1.0 + 2.0 * offset as f32 / 255.0).clamp(0.0, 1.0);
         Some(SkyFilter {
-            rows,
+            colors,
+            brighten: SKY_BRIGHTEN,
             rows_per_screen: SKY_ROWS_PER_SCREEN,
             color_scale: SKY_COLOR_SCALE,
             strength: (1.5 * k * k).min(1.0),
@@ -381,6 +401,10 @@ impl SceneScreen {
                 (base, [0, 1, 2].map(|a| (lo[a] + hi[a]) * 0.5))
             });
             let sub = mesh.sub_meshes[s.sub_mesh];
+            let over = node.layer == OVER_LAYER;
+            if over && b.over.is_none() {
+                continue;
+            }
             let range = sub.first_index as usize..(sub.first_index + sub.index_count) as usize;
             let Some(indices) = mesh.indices.get(range) else { continue };
             let material = &m.materials[s.material];
@@ -395,6 +419,10 @@ impl SceneScreen {
             };
             let mut queue = material.queue;
             let mut params = params(material, light, b);
+            if let Some(m) = b.over.filter(|_| over) {
+                params.view_proj = m.c;
+                queue += OVER_QUEUE;
+            }
             if let Some(a) = transparency {
                 if state.src != 5 {
                     (state.op, state.src, state.dst, state.depth_write) = (0, 5, 10, true);
@@ -583,7 +611,7 @@ impl SceneView for SceneScreen {
         match self.load(&unit.bundle, &unit.dir, &unit.prefab) {
             Ok(instance) => {
                 let prefab = unit.prefab.clone();
-                self.units.insert(unit.id, UnitModel { prefab, instance, flip_ticks: 0 });
+                self.units.insert(unit.id, UnitModel { prefab, instance, flip_ticks: 0, held: false });
             }
             Err(e) => log::error!("unit {}: {e:#}", unit.prefab),
         }
@@ -605,6 +633,12 @@ impl SceneView for SceneScreen {
             if a.has_state(0, &name) {
                 a.cross_fade(0, &name, blend);
             }
+        }
+    }
+
+    fn hold_motion(&mut self, id: i32, held: bool) {
+        if let Some(u) = self.units.get_mut(&id) {
+            u.held = held;
         }
     }
 

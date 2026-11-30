@@ -33,6 +33,8 @@ pub trait EventHost: ScriptProcessHost {
     fn event_file(&mut self, key: &str, path: &str) -> Option<Vec<u8>>;
     /// Load event text table `name` from bundle `key`.
     fn load_event_text(&mut self, key: &str, name: &str);
+    /// Load text table `name` of bundle `key`, if there is one.
+    fn load_more_text(&mut self, key: &str, name: &str);
 }
 
 /// The event being loaded or run.

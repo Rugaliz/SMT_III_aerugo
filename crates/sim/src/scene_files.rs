@@ -331,9 +331,10 @@ impl FieldObjects {
         }
         let f = |i: usize| u32_at(d, poly + 4 * i).map(|v| v as usize);
         let (count, triangles, points, faces) = (f(1)?, f(2)?, f(3)?, f(4)?);
-        let corners = if triangles > 0 { 3 } else { 4 };
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
+            // The triangles come first.
+            let corners = if i < triangles { 3 } else { 4 };
             let o = faces + FACE * i;
             let mut face = FieldFace { attributes: u32_at(d, o)?, corners: Vec::new() };
             for c in 0..corners {

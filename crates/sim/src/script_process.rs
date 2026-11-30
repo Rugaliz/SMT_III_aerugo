@@ -40,6 +40,18 @@ mod cmd {
     pub const OPEN_DOOR: u16 = 516;
     pub const DOOR_TIME: u16 = 524;
     pub const DOOR_CAMERA: u16 = 525;
+    pub const LOAD_PICTURE: u16 = 42;
+    pub const SHOW_PICTURE: u16 = 43;
+    pub const HIDE_PICTURE: u16 = 44;
+    pub const REMOVE_PICTURE: u16 = 45;
+    pub const LOWER_MUSIC: u16 = 145;
+    pub const RAISE_MUSIC: u16 = 146;
+    pub const DOOR_EFFECT: u16 = 537;
+    pub const RANDOM: u16 = 10;
+    pub const LOOK_NEXT: u16 = 517;
+    pub const LOOK_LINE: u16 = 518;
+    pub const LOOK_PROMPT: u16 = 519;
+    pub const LOOK_DOOR: u16 = 526;
     pub const RESET_CAMERA: u16 = 164;
     pub const WAIT_UNIT: u16 = 73;
     pub const PLAYER: u16 = 104;
@@ -123,6 +135,8 @@ pub trait ScriptProcessHost:
     /// A game configuration bit.
     fn config_bit(&self, bit: u32) -> bool;
     /// Commands already reported as not ported (each is reported once).
+    /// A random number below `limit`.
+    fn random(&mut self, limit: u32) -> u32;
     fn unported_commands(&mut self) -> &mut HashSet<u16>;
 }
 
@@ -519,6 +533,59 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
             cmd::DOOR_TIME => {
                 let ticks = field::door_time(self.ctx);
                 work.set_return(ticks);
+                true
+            }
+            cmd::LOAD_PICTURE => {
+                let path = String::from_utf8_lossy(work.str_arg(0)).trim_end_matches('\0').to_string();
+                let picture = field::load_picture(self.ctx, &path);
+                work.set_return(picture);
+                true
+            }
+            cmd::SHOW_PICTURE | cmd::HIDE_PICTURE => {
+                let picture = work.int_arg(self, 0);
+                self.ctx.field_view().show_picture(picture, index == cmd::SHOW_PICTURE);
+                true
+            }
+            cmd::REMOVE_PICTURE => {
+                let picture = work.int_arg(self, 0);
+                self.ctx.field_view().remove_picture(picture);
+                true
+            }
+            cmd::LOWER_MUSIC | cmd::RAISE_MUSIC => {
+                let (sounds, _) = self.ctx.sounds();
+                sounds.set_music_quiet(index == cmd::LOWER_MUSIC);
+                true
+            }
+            cmd::RANDOM => {
+                let limit = work.int_arg(self, 0);
+                let n = self.ctx.random(limit as u32) as i32 + 1;
+                work.set_return(n);
+                true
+            }
+            cmd::LOOK_NEXT => {
+                let (line, answer) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                let next = field::look_next(self.ctx, line, answer);
+                work.set_return(next);
+                true
+            }
+            cmd::LOOK_LINE => {
+                let (line, column) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                let v = field::look_line(self.ctx, line, column);
+                work.set_return(v);
+                true
+            }
+            cmd::LOOK_PROMPT => {
+                let prompt = field::look_prompt(self.ctx);
+                work.set_return(prompt);
+                true
+            }
+            cmd::LOOK_DOOR => {
+                field::look_door(self.ctx, self.s);
+                true
+            }
+            cmd::DOOR_EFFECT => {
+                let effect = field::door_effect(self.ctx);
+                work.set_return(effect);
                 true
             }
             cmd::DOOR_CAMERA => {

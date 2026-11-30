@@ -3,10 +3,13 @@
 use std::rc::Rc;
 
 use crate::collision::Collision;
-use crate::event::EventHost;
-use crate::field_files::{self, DOOR_AFTER_EVENT, Door, LEADS_TO_FIELD, Sky};
+use crate::event::{self, EventHost};
+use crate::field_files::{
+    self, DOOR_AFTER_EVENT, Door, LEADS_TO_EVENT, LEADS_TO_FIELD, Look, MESSAGE_LINES, Sky,
+};
 use crate::ground::{self, Area, Touch};
 use crate::input::Check;
+use crate::overview::Overview;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::scene::{self, FieldModel, OwnLight};
 use crate::scene_files::FieldObjects;
@@ -42,8 +45,13 @@ const DEFAULT_LIGHT_DIR: [f32; 3] = [0.5, 0.3, 0.5];
 const DEFAULT_AMBIENT: [f32; 3] = [0.2; 3];
 const DEFAULT_FOG: [f32; 4] = [255.0, 0.0, 19999.0, 20000.0];
 const DEFAULT_FOG_COLOR: [f32; 3] = [0x40 as f32 / 255.0, 0x50 as f32 / 255.0, 0x60 as f32 / 255.0];
-/// First sound number of each field from number 11 on (the ones the port reaches).
-const SOUND_BASES: [(i32, i32); 1] = [(11, 0x43_0000)];
+/// The sound bank of each field (the high half of its sounds' numbers).
+const SOUND_BANKS: [u8; 62] = [
+    0x47, 0x40, 0x41, 0x41, 0x41, 0x41, 0x41, 0x42, 0x41, 0x41, 0x47, 0x43, 0x44, 0x45, 0x46, 0x47, 0x49,
+    0x48, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x4a, 0x54, 0x4a, 0x57, 0x58, 0x59,
+    0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x47, 0x47, 0x47, 0x47, 0x60,
+    0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x60, 0x60, 0x60, 0x70, 0x71,
+];
 /// The player's models, the flag that chooses the first one, and their toon ramp.
 const PLAYER_BUNDLE: &str = "fldplayer";
 const FIRST_LOOK_FLAG: i32 = 0x8B0;
@@ -55,6 +63,12 @@ const COMMON_SOUNDS: [i32; 14] =
 const FIRST_MUSIC: i32 = 1;
 /// The fields that are the world's overview.
 const OVERVIEWS: std::ops::RangeInclusive<i16> = 1..=9;
+/// The script of things to look at; their lines from this number on have messages, this "line" is a door, and
+/// the prompt number of none.
+const LOOK_SCRIPT: &str = "npctalk_label";
+const FIRST_MESSAGE: usize = 10;
+const LOOK_DOOR: i32 = 100;
+const NO_PROMPT: i32 = 199;
 /// The confirm button.
 const CONFIRM: u32 = 1;
 /// The camera mode of doors looked at before leaving.
@@ -62,6 +76,11 @@ const CAMERA_AT_DOOR: u8 = 3;
 /// Ticks doors take to open: those with leaves of kinds 5 and 6, and the others.
 const SLOW_DOOR: i32 = 0x28;
 const QUICK_DOOR: i32 = 0x14;
+/// Events numbered from here on are battles.
+const BATTLES: i32 = 1000;
+/// The sound of a warp, and where the overview's mark is.
+const WARP_SOUND: i32 = 0x38;
+const MARK_DIR: &str = "field/wpc";
 /// The prompt's process.
 const PROMPT_PROCESS: &str = "Prompt";
 const PROMPT_PRIORITY: u32 = 0x2B0B;
@@ -106,11 +125,21 @@ pub struct FieldState {
     areas: Vec<Area>,
     touched_door: Option<usize>,
     doors: Vec<Door>,
+    /// The things to look at; the one being looked at, its area, and whether it leads on through a door.
+    looks: Vec<Look>,
+    look: Option<usize>,
+    touched_look: Option<usize>,
+    look_exit: bool,
     /// The door last touched.
     door: Option<usize>,
     prompt: Prompt,
     /// Walking around, in the area entered.
     pub walk: Walk,
+    /// The mark, when the field is the overview.
+    overview: Option<Overview>,
+    /// The next overview entered starts with the mark growing.
+    arriving: bool,
+    after: After,
     pub encounters: bool,
     pub panels: i32,
 }
@@ -136,14 +165,35 @@ impl Default for FieldState {
             areas: Vec::new(),
             touched_door: None,
             doors: Vec::new(),
+            looks: Vec::new(),
+            look: None,
+            touched_look: None,
+            look_exit: false,
             door: None,
             prompt: Prompt::default(),
             walk: Walk::default(),
+            overview: None,
+            arriving: false,
+            after: After::default(),
             encounters: false,
             panels: 0,
         }
     }
 }
+
+/// What follows going through a door: a script in place of the area's, and then another door.
+#[derive(Clone, Debug, Default)]
+struct After {
+    flags: u8,
+    script: String,
+    door: usize,
+    /// That door's script is running.
+    leaving: bool,
+}
+
+/// [`After`]: the next door is gone through; the script replaces the area's.
+const AFTER_DOOR: u8 = 1;
+const AFTER_SCRIPT: u8 = 2;
 
 /// The prompt saying what the confirm button does.
 #[derive(Clone, Copy, Debug, Default)]
@@ -159,6 +209,12 @@ pub trait FieldView {
     /// Show the prompt; a prompt already shown keeps its text.
     fn show_prompt(&mut self, text: &str);
     fn hide_prompt(&mut self);
+    /// Load the picture at `path` (below the bundles' common folder, without its extension) of a bundle, hidden.
+    /// Its number, 0 when there is none.
+    fn load_picture(&mut self, bundle: &str, path: &str) -> i32;
+    fn show_picture(&mut self, picture: i32, shown: bool);
+    fn remove_picture(&mut self, picture: i32);
+    fn remove_pictures(&mut self);
     /// Make it, hidden. False when it cannot be made.
     fn create_place_title(&mut self) -> bool;
     /// Show place `place`'s name; `special` places have a card of their own.
@@ -183,11 +239,11 @@ pub fn sound_number(field: i32, n: i32) -> Option<i32> {
         log::warn!("field sound {n:#x} is not ported");
         return None;
     }
-    let base = SOUND_BASES.iter().find(|b| b.0 == field);
-    if base.is_none() {
-        log::warn!("sounds of field {field} are not ported");
+    let bank = usize::try_from(field).ok().and_then(|f| SOUND_BANKS.get(f)).filter(|&&b| b != 0);
+    if bank.is_none() {
+        log::warn!("field {field} has no sounds");
     }
-    base.map(|b| b.1 + n)
+    bank.map(|&b| (i32::from(b) << 16) + n)
 }
 
 fn key(field: i32) -> String {
@@ -253,13 +309,21 @@ fn leave_event<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, field: i32, even
     let Some(door) = door.cloned() else {
         return log::error!("field {field} has no door for event {event}");
     };
-    go_through(ctx, s, &door, field);
+    go_through(ctx, s, 0, &door, field);
 }
 
 /// Go where a door of field `field` leads.
-fn go_through<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, door: &Door, field: i32) {
-    if door.leads_to != LEADS_TO_FIELD {
-        return log::warn!("doors leading to {} are not ported", door.leads_to);
+fn go_through<C: ScriptProcessHost>(
+    ctx: &mut C,
+    s: &mut Scheduler<C>,
+    number: usize,
+    door: &Door,
+    field: i32,
+) {
+    match door.leads_to {
+        LEADS_TO_FIELD => {}
+        LEADS_TO_EVENT => return start_event(ctx, s, door, field),
+        k => return log::warn!("doors leading to {k} are not ported"),
     }
     let to = if door.field == 0 { field } else { i32::from(door.field) };
     let area = if door.area == 0 { ctx.field().area } else { i32::from(door.area) };
@@ -270,9 +334,16 @@ fn go_through<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, door: &Do
         fade_music_out(ctx);
         ctx.field().music = i32::from(door.music);
     }
+    let f = ctx.field();
     if door.after_flag != 0 {
-        log::warn!("field {field}: scripts after doors are not ported");
+        f.after = After {
+            flags: door.after_flag,
+            script: door.after_script.clone(),
+            door: number + 1,
+            leaving: false,
+        };
     }
+    f.arriving |= is_overview(to);
     let entry = Entry {
         field: to,
         area,
@@ -283,6 +354,22 @@ fn go_through<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, door: &Do
     call(s, entry);
 }
 
+/// Start the event a door leads to; the field goes on after it.
+fn start_event<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, door: &Door, field: i32) {
+    let event = i32::from(door.field);
+    if event >= BATTLES {
+        return log::warn!("battles by doors are not ported");
+    }
+    let back = if door.area == 0 && door.back != 0 { i32::from(door.back) } else { field };
+    ctx.field().next = (back, event);
+    fade_music_out(ctx);
+    sequence::call(s, event::SEQUENCE, Some(Rc::new(event)), 4, false);
+}
+
+fn is_overview(field: i32) -> bool {
+    i16::try_from(field).is_ok_and(|f| OVERVIEWS.contains(&f))
+}
+
 /// The open door of the area named `name`.
 fn find_door<C: ScriptProcessHost>(ctx: &mut C, name: &str) -> Option<usize> {
     let area = ctx.field().area;
@@ -291,15 +378,16 @@ fn find_door<C: ScriptProcessHost>(ctx: &mut C, name: &str) -> Option<usize> {
         (d.flag == 0 || ctx.global().flag(i32::from(d.flag)))
             && i32::from(d.from) == area
             && d.name == name
-            && door_script(d).is_some()
+            && door_script(d, false).is_some()
     })
 }
 
 /// The script procedure of a door.
-fn door_script(d: &Door) -> Option<&'static str> {
+fn door_script(d: &Door, overview: bool) -> Option<&'static str> {
     use field_files as f;
     Some(match d.kind {
         // Doors to the world's overview ask first.
+        f::DOOR if overview => "dinwarp_label",
         f::DOOR if d.leads_to == LEADS_TO_FIELD && OVERVIEWS.contains(&d.field) => "dexitwarp_label",
         f::DOOR => "doorwarp_label",
         f::DOOR_RUN => "runwarp_label",
@@ -314,15 +402,26 @@ fn door_script(d: &Door) -> Option<&'static str> {
 /// What the player's step touches: scripts start and end.
 fn check_ground<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) {
     let f = ctx.field();
-    let (old, pos) = (f.walk.old, f.walk.pos);
+    let (old, pos) = match &f.overview {
+        Some(o) => (o.old, o.pos),
+        None => (f.walk.old, f.walk.pos),
+    };
     for a in &mut f.areas {
         a.process = a.process.filter(|&p| s.exists(p));
     }
     let mut door = None;
+    let mut look = None;
     for i in 0..f.areas.len() {
         let a = &mut ctx.field().areas[i];
         let touch = a.touch(old, pos);
         let (name, script) = (a.name.clone(), a.script.clone());
+        if let Some(l) = find_look(ctx, &name) {
+            if matches!(touch, Touch::Inside | Touch::Through) {
+                ctx.field().look = Some(l);
+                look = Some(i);
+            }
+            continue;
+        }
         match touch {
             Touch::Nothing => {}
             Touch::Through => {
@@ -349,8 +448,22 @@ fn check_ground<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) {
     }
     let label = |ctx: &mut C, i: usize| {
         let name = ctx.field().areas[i].name.clone();
-        find_door(ctx, &name).and_then(|d| door_script(&ctx.field().doors[d]))
+        find_door(ctx, &name).and_then(|d| {
+            let f = ctx.field();
+            door_script(&f.doors[d], is_overview(f.field))
+        })
     };
+    if let Some(i) = look {
+        if let Some(id) = start_script(ctx, s, LOOK_SCRIPT) {
+            let f = ctx.field();
+            f.areas[i].process = Some(id);
+            (f.touched_look, f.look_exit) = (Some(i), false);
+        }
+        return;
+    }
+    if let Some(i) = ctx.field().touched_look.take() {
+        end_area_script(ctx, s, i, LOOK_SCRIPT);
+    }
     if let Some(i) = door {
         if let Some(script) = label(ctx, i) {
             start_area_script(ctx, s, i, script);
@@ -363,13 +476,123 @@ fn check_ground<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) {
     }
 }
 
-fn start_area_script<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, area: usize, script: &str) {
+/// What is to be looked at at the area named `name`.
+fn find_look<C: ScriptProcessHost>(ctx: &mut C, name: &str) -> Option<usize> {
+    let f = ctx.field();
+    f.looks.iter().position(|l| l.area == f.area && l.name == name)
+}
+
+/// Where line `line` of what is looked at goes on: after a message, by answer.
+fn look_on<C: ScriptProcessHost>(ctx: &mut C, look: &Look, line: i32, answer: i32) -> i32 {
+    let line = line as usize;
+    let go = if line < FIRST_MESSAGE {
+        let Some(l) = line.checked_sub(1).and_then(|i| look.flags.get(i)) else { return 0 };
+        l.go[usize::from(l.flag != 0 && ctx.global().flag(i32::from(l.flag)))]
+    } else {
+        let Some(l) = look.messages.get(line - FIRST_MESSAGE) else { return 0 };
+        l.go.get(answer.max(0) as usize).copied().unwrap_or(0)
+    };
+    i32::from(go)
+}
+
+/// The next line of what is looked at; arriving at a line changes its flags.
+pub fn look_next<C: ScriptProcessHost>(ctx: &mut C, line: i32, answer: i32) -> i32 {
+    let f = ctx.field();
+    let Some(look) = f.look.and_then(|l| f.looks.get(l)).cloned() else { return 0 };
+    let to = look_on(ctx, &look, line, answer);
+    let arrived = usize::try_from(to).ok().and_then(|t| t.checked_sub(FIRST_MESSAGE));
+    if to != LOOK_DOOR
+        && let Some(l) = arrived.and_then(|i| look.messages.get(i))
+    {
+        if l.flags[0] != 0 {
+            ctx.global().clear_flag(i32::from(l.flags[0]));
+        }
+        if l.flags[1] != 0 {
+            ctx.global().set_flag(i32::from(l.flags[1]));
+        }
+        if l.view != 0 || l.extra != 0 {
+            log::warn!("views and extras of things to look at are not ported");
+        }
+    }
+    to
+}
+
+/// The kind (`column` 0) or message (1) of a line of what is looked at.
+pub fn look_line<C: ScriptProcessHost>(ctx: &mut C, line: i32, column: i32) -> i32 {
+    let f = ctx.field();
+    let look = f.look.and_then(|l| f.looks.get(l));
+    let i = usize::try_from(line).ok().and_then(|l| l.checked_sub(FIRST_MESSAGE));
+    let Some(l) = look.zip(i).and_then(|(k, i)| k.messages.get(i)) else { return 0 };
+    match column {
+        0 => i32::from(l.kind),
+        1 => i32::from(l.message),
+        _ => 0,
+    }
+}
+
+/// Which prompt what is looked at has.
+pub fn look_prompt<C: ScriptProcessHost>(ctx: &mut C) -> i32 {
+    let f = ctx.field();
+    let Some(look) = f.look.and_then(|l| f.looks.get(l)).cloned() else { return 0 };
+    let mut line = 1;
+    // (A bound for files that go in circles; port design.)
+    for _ in 0..FIRST_MESSAGE + MESSAGE_LINES {
+        line = look_on(ctx, &look, line, 0);
+        match line {
+            0 => return 0,
+            LOOK_DOOR if look.action == 0 => return NO_PROMPT,
+            LOOK_DOOR => {
+                let Some(d) = find_door(ctx, &look.name) else { return LOOK_DOOR };
+                let f = ctx.field();
+                let (overview, kind) = (is_overview(f.field), f.doors[d].kind);
+                let exit = door_script(&f.doors[d], overview) == Some("dexitwarp_label");
+                return match kind {
+                    field_files::DOOR if overview => LOOK_DOOR + 7,
+                    field_files::DOOR if exit => LOOK_DOOR + 6,
+                    field_files::DOOR_JUMP => LOOK_DOOR + 2,
+                    _ => LOOK_DOOR,
+                };
+            }
+            l if l > LOOK_DOOR => return l,
+            l if (l as usize) < FIRST_MESSAGE => {}
+            l => match look.messages.get(l as usize - FIRST_MESSAGE).map(|m| m.kind) {
+                Some(-1) => {}
+                Some(0 | 1) => {
+                    return match look.action {
+                        0 => NO_PROMPT,
+                        1 => 2,
+                        3 => 1,
+                        _ => 0,
+                    };
+                }
+                _ => return 0,
+            },
+        }
+    }
+    0
+}
+
+/// Go on through the door of what is looked at.
+pub fn look_door<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>) {
+    let Some(i) = ctx.field().touched_look else { return };
+    let name = ctx.field().areas[i].name.clone();
+    let Some(d) = find_door(ctx, &name) else { return };
+    let f = ctx.field();
+    f.door = Some(d);
+    let script = door_script(&f.doors[d], is_overview(f.field));
+    f.look_exit = true;
+    if let Some(script) = script {
+        start_area_script(ctx, s, i, script);
+    }
+}
+
+fn start_area_script<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, area: usize, script: &str) {
     if let Some(id) = start_script(ctx, s, script) {
         ctx.field().areas[area].process = Some(id);
     }
 }
 
-fn end_area_script<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, area: usize, script: &str) {
+fn end_area_script<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, area: usize, script: &str) {
     ctx.field().areas[area].process = None;
     if let Some(id) = s.find_by_name(script) {
         s.kill(ctx, id, 0);
@@ -383,6 +606,10 @@ fn area_of<C: ScriptProcessHost>(ctx: &mut C, id: ProcessId) -> Option<usize> {
 
 /// Whether the player faces the area whose script is running.
 pub fn faces_area<C: ScriptProcessHost>(ctx: &mut C, id: ProcessId) -> bool {
+    // On the overview the mark faces everything.
+    if ctx.field().overview.is_some() {
+        return true;
+    }
     let Some(i) = area_of(ctx, id) else { return false };
     let Some((pos, way)) = ctx.scene().player_unit().map(|u| (u.place.pos, u.way())) else { return false };
     ctx.field().areas[i].faced(pos, way)
@@ -390,11 +617,11 @@ pub fn faces_area<C: ScriptProcessHost>(ctx: &mut C, id: ProcessId) -> bool {
 
 /// Show prompt `message` at the area whose script is running. Whether the player confirms.
 pub fn prompt<C: ScriptProcessHost>(ctx: &mut C, id: ProcessId, message: i32) -> bool {
-    if !faces_area(ctx, id) {
+    if area_of(ctx, id).is_none() || !faces_area(ctx, id) {
         return false;
     }
     let shown = ctx.walk_input().shown;
-    let confirmed = shown && ctx.name_pad(CONFIRM, 0, Check::Trigger);
+    let confirmed = shown && (ctx.field().look_exit || ctx.name_pad(CONFIRM, 0, Check::Trigger));
     ctx.field().prompt.message = message;
     ctx.field().prompt.wanted = !confirmed;
     confirmed
@@ -405,22 +632,66 @@ fn area_name<C: ScriptProcessHost>(ctx: &mut C, id: ProcessId) -> Option<String>
     area_of(ctx, id).map(|i| ctx.field().areas[i].name.clone())
 }
 
+/// The door the running script is about.
+fn door_of<C: ScriptProcessHost>(ctx: &mut C, id: ProcessId) -> Option<usize> {
+    if ctx.field().after.leaving {
+        return ctx.field().door;
+    }
+    area_name(ctx, id).and_then(|n| find_door(ctx, &n))
+}
+
+/// Whether the door the running script is about has the warp's looks.
+pub fn door_effect<C: ScriptProcessHost>(ctx: &mut C) -> i32 {
+    let f = ctx.field();
+    f.door.map_or(0, |d| i32::from(f.doors[d].event))
+}
+
+/// The player is back in control after a door's script: go on through the next door. Whether there is one.
+fn leave_again<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> bool {
+    let after = ctx.field().after.clone();
+    if after.flags & AFTER_DOOR == 0 {
+        return false;
+    }
+    if after.flags & AFTER_SCRIPT != 0
+        && let Some(id) = s.find_by_name(&after.script)
+    {
+        s.kill(ctx, id, 0);
+    }
+    let f = ctx.field();
+    f.after = After::default();
+    let area = f.area;
+    let next =
+        f.doors.get(after.door).filter(|d| i32::from(d.from) == area && d.kind == field_files::DOOR_WARP);
+    if next.is_none() {
+        log::warn!("no door to go on through");
+        return false;
+    }
+    f.door = Some(after.door);
+    f.after.leaving = true;
+    start_script(ctx, s, "warp_label");
+    true
+}
+
 /// Go through the door of the area whose script is running.
 pub fn enter_door<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) {
-    let Some(d) = area_name(ctx, id).and_then(|n| find_door(ctx, &n)) else {
+    let Some(d) = door_of(ctx, id) else {
         return log::error!("no door to go through");
     };
     let field = ctx.field().field;
     let door = ctx.field().doors[d].clone();
-    go_through(ctx, s, &door, field);
+    go_through(ctx, s, d, &door, field);
 }
 
 /// Begin opening the door of the area whose script is running.
 pub fn open_door<C: ScriptProcessHost>(ctx: &mut C, id: ProcessId) {
-    let Some(d) = area_name(ctx, id).and_then(|n| find_door(ctx, &n)) else { return };
+    if let Some(o) = &mut ctx.field().overview {
+        return o.leave();
+    }
+    let Some(d) = door_of(ctx, id) else { return };
     ctx.field().door = Some(d);
     let door = ctx.field().doors[d].clone();
     match door.kind {
+        field_files::DOOR_WARP => sound(ctx, WARP_SOUND, true),
         field_files::DOOR => {
             sound(ctx, i32::from(door.sound), true);
             if door.event != 0 || door.leaves != 0 {
@@ -453,6 +724,21 @@ pub fn door_camera<C: ScriptProcessHost>(ctx: &mut C, id: ProcessId) {
             u.shown = false;
         }
     }
+}
+
+/// Load the picture a script names by its old path (`/fld/f/f001/name.tmx`, `/event/e601/name.tmx`).
+pub fn load_picture<C: ScriptProcessHost>(ctx: &mut C, path: &str) -> i32 {
+    let path = path.to_lowercase();
+    let path = path.rsplit_once('.').map_or(path.as_str(), |p| p.0);
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let bundle = match parts.as_slice() {
+        ["fld", _, bundle, ..] | ["event", bundle, ..] => bundle,
+        _ => {
+            log::warn!("picture {path} is not ported");
+            return 0;
+        }
+    };
+    ctx.field_view().load_picture(bundle, &format!("dds3data{path}"))
 }
 
 /// The prompt's process.
@@ -565,9 +851,6 @@ fn start<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, back: bool, data: Opti
         return 1;
     };
     log::info!("field {} area {} at {}", entry.field, entry.area, entry.point);
-    if i16::try_from(entry.field).is_ok_and(|f| OVERVIEWS.contains(&f)) {
-        log::warn!("the world's overview is not ported");
-    }
     let f = ctx.field();
     f.entry = entry;
     f.phase = 0;
@@ -588,6 +871,7 @@ fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
         }
     }
     ctx.field().encounters = false;
+    ctx.field_view().remove_pictures();
     ctx.scene().begin(0);
     0
 }
@@ -635,6 +919,9 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
         }
         6 => {
             ctx.field().gradual_sky = true;
+            if ctx.field().pad && leave_again(ctx, s) {
+                return None;
+            }
             walk(ctx);
             if ctx.field().pad {
                 check_ground(ctx, s);
@@ -655,6 +942,16 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
 fn set_control<C: ScriptProcessHost>(ctx: &mut C, on: bool) {
     place_player(ctx);
     ctx.field().pad = on;
+    if ctx.field().overview.is_some() {
+        if on && let Some(o) = &mut ctx.field().overview {
+            o.give_control();
+        }
+        let (scene, view) = ctx.scene_view();
+        if let Some(id) = scene.player {
+            view.hold_motion(id, !on);
+        }
+        return;
+    }
     if on {
         ctx.field().walk.give_control();
     }
@@ -664,12 +961,40 @@ fn set_control<C: ScriptProcessHost>(ctx: &mut C, on: bool) {
     }
 }
 
+/// One tick of the mark on the overview.
+fn move_mark<C: ScriptProcessHost>(ctx: &mut C) {
+    let input = ctx.walk_input();
+    let f = ctx.field();
+    let pad = f.pad;
+    let Some(o) = &mut f.overview else { return };
+    if pad {
+        o.tick(&input);
+    } else {
+        o.tick_waiting();
+    }
+    let (pos, shown, size) = (o.pos, o.shown(), o.size());
+    if let Some(u) = ctx.scene().player_unit() {
+        u.place.pos = pos;
+        if pad {
+            u.shown = true;
+        }
+        if let Some(c) = &mut u.controlled {
+            c.pos.to(shown);
+            if let Some(m) = &mut c.mark {
+                m.size.to(size);
+            }
+        }
+    }
+}
+
 /// Scripts give the player control and take it.
 pub fn script_control<C: ScriptProcessHost>(ctx: &mut C, on: bool) {
     place_player(ctx);
     let free = ctx.scene().following;
-    let change = ctx.field().walk.held_motion(free);
-    change_motion(ctx, change);
+    if ctx.field().overview.is_none() {
+        let change = ctx.field().walk.held_motion(free);
+        change_motion(ctx, change);
+    }
     set_control(ctx, on);
 }
 
@@ -698,6 +1023,9 @@ fn change_motion<C: ScriptProcessHost>(ctx: &mut C, change: MotionChange) {
 
 /// One tick of the player.
 fn walk<C: ScriptProcessHost>(ctx: &mut C) {
+    if ctx.field().overview.is_some() {
+        return move_mark(ctx);
+    }
     place_player(ctx);
     if !ctx.field().pad {
         return;
@@ -727,8 +1055,16 @@ fn camera<C: ScriptProcessHost>(ctx: &mut C) {
     let input = ctx.walk_input();
     let f = ctx.field();
     let control = f.pad;
-    f.walk.tick_camera(&input, control);
-    let (eye, target) = f.walk.eye_and_target();
+    let (eye, target) = match &mut f.overview {
+        Some(o) => {
+            o.tick_camera();
+            o.eye_and_target()
+        }
+        None => {
+            f.walk.tick_camera(&input, control);
+            f.walk.eye_and_target()
+        }
+    };
     if let Some(c) = &mut ctx.scene().follow {
         c.eye.to(eye);
         c.target.to(target);
@@ -737,6 +1073,9 @@ fn camera<C: ScriptProcessHost>(ctx: &mut C) {
 
 /// Put the camera that follows the player behind them.
 pub fn reset_camera<C: ScriptProcessHost>(ctx: &mut C) {
+    if ctx.field().overview.is_some() {
+        return;
+    }
     place_player(ctx);
     let w = &mut ctx.field().walk;
     if !w.holds_still() {
@@ -770,6 +1109,8 @@ fn enter<C: EventHost>(ctx: &mut C) {
         ctx.load_event_bundle(&sounds);
         ctx.load_event_bundle(&texts);
         ctx.load_event_text(&texts, &sounds.to_uppercase());
+        // What is said at things to look at.
+        ctx.load_more_text(&texts, &format!("{}INF", sounds.to_uppercase()));
     }
     if !same && field < SKY_FIELDS {
         match file(ctx, field, &format!("{k}.sky")).map(|d| field_files::parse_skies(&d)) {
@@ -808,23 +1149,49 @@ fn enter<C: EventHost>(ctx: &mut C) {
     let model = FieldModel { bundle: k.clone(), dir: format!("field/f/{k}"), prefab: name };
     scene::place_area(ctx, objects, model);
     let first = ctx.global().flag(FIRST_LOOK_FLAG);
+    let overview = is_overview(field);
     let prefab = match field {
+        _ if overview => "mark_wpc",
         11 | 14 if first => "player_first",
         11 | 14 => "player_first2",
         _ => "player_tatoo",
     };
     let light = OwnLight { color: [0.0; 3], dir: [0.0; 3], ambient: [0.0; 3], ramp: PLAYER_RAMP };
     let point = ctx.field().entry.point.clone();
-    scene::add_player(ctx, PLAYER_BUNDLE, &format!("charactor/f/{prefab}"), prefab, &point, light);
+    let dir = if overview { MARK_DIR.to_string() } else { format!("charactor/f/{prefab}") };
+    scene::add_player(ctx, PLAYER_BUNDLE, &dir, prefab, &point, light);
+    ctx.scene().overview = overview;
     set_sky(ctx, sky, 0);
     let doors = load_doors(ctx, field);
+    let looks = match file(ctx, field, &format!("{k}.inf")).map(|d| field_files::parse_looks(&d)) {
+        Some(Ok(l)) => l,
+        Some(Err(e)) => {
+            log::error!("things to look at of field {field}: {e:#}");
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
     let areas = ground::areas(ctx.scene().objects());
     let f = ctx.field();
     (f.doors, f.areas, f.door, f.touched_door) = (doors, areas, None, None);
+    (f.looks, f.look, f.touched_look, f.look_exit) = (looks, None, None, false);
     let collision = Collision::new(ctx.scene().collision());
     log::debug!("{} collision faces", collision.face_count());
     let scene = ctx.scene();
-    if let Some((pos, heading)) = scene.player_unit().map(|u| (u.place.pos, u.heading())) {
+    let Some((pos, heading)) = scene.player_unit().map(|u| (u.place.pos, u.heading())) else { return };
+    if overview {
+        let o = Overview::new(collision, pos, std::mem::take(&mut ctx.field().arriving));
+        let scene = ctx.scene();
+        scene.follow = Some(o.camera_view());
+        scene.select_follow_camera();
+        if let Some(u) = scene.player_unit() {
+            u.controlled = Some(o.controlled());
+        }
+        let f = ctx.field();
+        (f.overview, f.pad) = (Some(o), false);
+    } else {
+        ctx.field().overview = None;
+        let scene = ctx.scene();
         let w = Walk::new(collision, pos, heading);
         scene.follow = Some(w.camera_view());
         scene.select_follow_camera();
@@ -876,7 +1243,10 @@ pub fn set_sky<C: ScriptProcessHost>(ctx: &mut C, index: i32, ticks: i32) {
 
 /// Start the area's script.
 fn run_start_script<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) {
-    let (field, name) = (ctx.field().field, ctx.field().start_script.clone());
+    let f = ctx.field();
+    let after = f.after.flags & AFTER_SCRIPT != 0 && !f.after.script.is_empty();
+    let name = if after { f.after.script.clone() } else { f.start_script.clone() };
+    let field = f.field;
     if name.is_empty() {
         return;
     }
@@ -891,7 +1261,11 @@ fn run_start_script<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) {
 }
 
 /// Start the script procedure named `name`.
-pub fn start_script<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, name: &str) -> Option<ProcessId> {
+pub fn start_script<C: ScriptProcessHost>(
+    ctx: &mut C,
+    s: &mut Scheduler<C>,
+    name: &str,
+) -> Option<ProcessId> {
     let script = ctx.field().script.clone()?;
     if s.find_by_name(name).is_some() {
         return None;

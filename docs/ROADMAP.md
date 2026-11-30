@@ -57,7 +57,8 @@
       train announcement and the arrival at the station
 - [x] The field: walking, collision, the follow camera
 - [x] The field: areas that start scripts, doors to other fields, the prompt, other characters
-- [ ] The field: the town's overview, things to examine, moving doors, panels, map
+- [x] The town's overview, its places' pictures, things to examine on the ground
+- [ ] The field: people to talk to, moving doors, panels, map
 - [ ] Scene: shadows, final dithering, gradual sky fades, other events' looks, anti-aliasing option
 - [ ] Variables in messages, button guides, the mouse, the other languages' name entry screens
 - [ ] Text colour tags, fallback fonts, line-breaking rules for Japanese, Chinese and Korean

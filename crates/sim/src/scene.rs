@@ -290,6 +290,15 @@ fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 pub struct Controlled {
     pub pos: Moving<[f32; 3]>,
     pub heading: Moving<f32>,
+    /// When the unit is a mark on the overview.
+    pub mark: Option<Mark>,
+}
+
+/// A mark: how it leans (degrees), and its size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mark {
+    pub lean: f32,
+    pub size: Moving<f32>,
 }
 
 impl Controlled {
@@ -348,6 +357,8 @@ pub trait SceneView {
     fn show_field_part(&mut self, name: &str, shown: bool);
     fn add_unit(&mut self, unit: &Unit);
     fn remove_unit(&mut self, id: i32);
+    /// Hold a unit's animation, or let it run.
+    fn hold_motion(&mut self, id: i32, held: bool);
     /// Start motion `motion` of a unit, blending over `blend` seconds.
     fn play_motion(&mut self, id: i32, motion: i32, blend: f32);
     /// Change to motion `motion` of a unit over `blend` seconds, once a change under way is over.
@@ -383,6 +394,8 @@ pub struct SceneState {
     /// The camera following the player, and whether it is the active one.
     pub follow: Option<FollowCamera>,
     pub following: bool,
+    /// The field is the overview.
+    pub overview: bool,
     /// Cameras, as paths move them.
     cameras: Vec<FieldCamera>,
     moves: Vec<Option<PathMotion>>,
@@ -709,6 +722,9 @@ impl SceneState {
         for c in self.units.iter_mut().filter_map(|u| u.controlled.as_mut()) {
             c.pos.settle();
             c.heading.settle();
+            if let Some(m) = &mut c.mark {
+                m.size.settle();
+            }
         }
         let camera = self.camera_name().map(str::to_string);
         self.effects.tick(self.event, camera.as_deref());
@@ -1001,6 +1017,7 @@ mod tests {
             self.played.push((id, motion, blend));
             self.ended = false;
         }
+        fn hold_motion(&mut self, _: i32, _: bool) {}
         fn change_motion(&mut self, _: i32, _: i32, _: f32) {}
         fn motion_ended(&self, _: i32) -> bool {
             self.ended

@@ -74,6 +74,8 @@ pub struct Node {
     pub renderer: Option<Renderer>,
     /// Material float curves that play on their own: (property, curve).
     pub material_curves: Vec<(String, FloatCurve)>,
+    /// The layer cameras pick it by.
+    pub layer: u32,
     /// Textures shown one after another.
     pub flip_images: Vec<TextureRef>,
 }
@@ -217,6 +219,7 @@ impl Loader<'_> {
             scale: vec3(&t["m_LocalScale"])?,
             renderer: None,
             material_curves: Vec::new(),
+            layer: go["m_Layer"].as_u64().unwrap_or(0) as u32,
             flip_images: Vec::new(),
         });
         let mesh_id = components

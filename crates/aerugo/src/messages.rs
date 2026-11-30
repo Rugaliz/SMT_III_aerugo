@@ -16,6 +16,13 @@ const DEFAULT_TABLES: [&str; 14] = [
 const PLATFORM_TAG: &str = "STEAM";
 const PLATFORM_TABLE: &str = "ETC";
 
+/// Whether there is a table `filename`.
+pub fn exists(assets: &mut Assets, key: &str, filename: &str, lang: usize) -> bool {
+    let (bundle, asset) = table_location(key, filename, lang);
+    let asset = asset.to_lowercase();
+    assets.bundle(&bundle).is_ok_and(|ar| ar.container.iter().any(|(p, _)| p.to_lowercase() == asset))
+}
+
 /// Load table `filename` from the bundle named by `key` in language `lang` (once; failures are logged).
 pub fn load(assets: &mut Assets, messages: &mut Localize, key: &str, filename: &str, lang: usize) {
     if messages.contains(filename) {

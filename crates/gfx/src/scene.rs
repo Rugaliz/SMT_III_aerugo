@@ -133,10 +133,12 @@ impl ScreenBlur {
     }
 }
 
-/// The additive sky filter: the rows of its gradient, top to bottom.
+/// The additive sky filter: 8 rows (top to bottom) of 9 colors.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkyFilter {
-    pub rows: [[f32; 3]; 8],
+    pub colors: [[u8; 3]; 72],
+    /// What brightens the colors.
+    pub brighten: f32,
     /// How many rows the screen height spans.
     pub rows_per_screen: f32,
     pub color_scale: f32,
@@ -993,14 +995,16 @@ impl Gfx {
         let filled = t.filled || !scene.hold;
         // The finished image, drawn inside the swapchain's pass.
         if filled {
-            let mut p = [[0.0f32; 4]; 10];
+            let mut p = [[0.0f32; 4]; 21];
             p[0] = [1.0, 1.0, 1.0, scene.brightness];
             p[1][0] = scene.contrast;
             if let Some(f) = &scene.sky_filter {
                 p[1] = [scene.contrast, f.strength, f.rows_per_screen, f.color_scale];
-                for (d, s) in p[2..].iter_mut().zip(&f.rows) {
-                    d[..3].copy_from_slice(s);
+                for (i, c) in f.colors.iter().enumerate() {
+                    let packed = u32::from(c[0]) << 16 | u32::from(c[1]) << 8 | u32::from(c[2]);
+                    p[2 + i / 4][i % 4] = packed as f32;
                 }
+                p[20][0] = f.brighten;
             }
             let format = self.sc.format;
             let view = t.color[cur];

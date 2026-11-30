@@ -269,6 +269,44 @@ impl Collision {
         hit.then_some(pos)
     }
 
+    /// As [`check`](Self::check) on the overview, where walls are felt from `reach` on and the ground does not
+    /// push.
+    pub fn check_overview(&self, body: &mut Body, to: Vec3, reach: f32) -> Option<Vec3> {
+        let mut pos = to;
+        pos[1] -= BODY_HEIGHT;
+        let way = sub(pos, body.old);
+        if dot(way, way).sqrt() < STILL {
+            return None;
+        }
+        let last = if way[0].abs() > way[2].abs() { 0 } else { 2 };
+        let mut hit = false;
+        for pass in [false, true] {
+            for f in &self.faces {
+                if (f.axis == last) != pass || f.attributes & AREAS != 0 {
+                    continue;
+                }
+                let height = f.plane.height(pos);
+                if height.abs() >= reach {
+                    continue;
+                }
+                let corner = if f.axis == 1 { FLOOR_REACH } else { reach };
+                let Some(near) = f.reach(pos, reach, corner) else { continue };
+                let n = f.plane.normal;
+                if f.axis == 1 {
+                    let y = (f.plane.distance - n[0] * pos[0] - n[2] * pos[2]) / n[1];
+                    pos[1] = y - BODY_HEIGHT;
+                } else if height < 0.0 {
+                    continue;
+                } else {
+                    pos = along(along(pos, n, -height), n, near.max(height));
+                }
+                hit = true;
+            }
+        }
+        body.old = pos;
+        hit.then_some(pos)
+    }
+
     /// Move a camera at `eye` looking at `at` in front of the faces between them. `tilted` cameras are kept in
     /// front of floors too.
     pub fn camera(&self, eye: Vec3, at: Vec3, tilted: bool) -> Vec3 {
@@ -330,6 +368,17 @@ mod tests {
             [2000.0, 0.0, -1000.0],
         ]);
         Collision::new(&[vec![wall, floor]])
+    }
+
+    #[test]
+    fn the_overview_keeps_marks_on_the_ground_and_off_walls() {
+        let c = room();
+        let mut b = Body::default();
+        let p = c.check_overview(&mut b, [0.0, 20.0, 0.0], 25.0).unwrap();
+        assert_eq!(p, [0.0, -BODY_HEIGHT, 0.0]);
+        let p = c.check_overview(&mut b, [0.0, 20.0, -990.0], 25.0).unwrap();
+        assert_eq!(p, [0.0, -BODY_HEIGHT, -975.0]);
+        assert!(c.check_overview(&mut b, [0.0, -100.0, 0.0], 25.0).is_none());
     }
 
     #[test]

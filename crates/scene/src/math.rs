@@ -168,6 +168,18 @@ impl Mat4 {
         flip.mul(&inv)
     }
 
+    /// Orthographic projection of a view space looking along -z, to clip space with y up and depth 0..1.
+    pub fn orthographic(half_height: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+        let h = 1.0 / half_height;
+        let a = 1.0 / (near - far);
+        Mat4::from_rows([
+            [h / aspect, 0.0, 0.0, 0.0],
+            [0.0, h, 0.0, 0.0],
+            [0.0, 0.0, a, near * a],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+    }
+
     /// Perspective projection of a view space looking along -z, to clip space with y up and depth 0..1.
     pub fn perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
         let f = 1.0 / (fov_y * 0.5).tan();

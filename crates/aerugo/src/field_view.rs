@@ -28,6 +28,10 @@ pub struct PlaceTitle {
 const PROMPT: [&str; 3] = ["Canvas_UI", "fieldUI", "fannounce"];
 const PROMPT_TEXT: &str = "guidetext/TextTM";
 
+fn picture_node(pictures: &[NodeId], picture: i32) -> Option<NodeId> {
+    usize::try_from(picture).ok()?.checked_sub(1).and_then(|i| pictures.get(i)).copied()
+}
+
 impl FieldView for TitleScreens {
     fn show_prompt(&mut self, text: &str) {
         if self.prompt.is_none() {
@@ -45,6 +49,51 @@ impl FieldView for TitleScreens {
         if let Some(p) = self.prompt {
             self.ui.set_active(p, false);
         }
+    }
+
+    fn load_picture(&mut self, bundle: &str, path: &str) -> i32 {
+        let asset = format!("Assets/AssetBundle/AssetData/{path}.png");
+        let sprites = {
+            let mut a = self.assets.borrow_mut();
+            a.bundle(bundle).and_then(|ar| load_sprites(ar, bundle, &asset))
+        };
+        let sprite = match sprites.map(|s| s.into_iter().next()) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                log::error!("picture {path} has no image");
+                return 0;
+            }
+            Err(e) => {
+                log::error!("picture {path}: {e:#}");
+                return 0;
+            }
+        };
+        let root = self.ui.root();
+        let node = self.ui.add_image("picture", root, sprite);
+        // Behind the rest of the interface.
+        self.ui.move_first(node);
+        self.ui.set_active(node, false);
+        self.pictures.push(node);
+        self.pictures.len() as i32
+    }
+
+    fn show_picture(&mut self, picture: i32, shown: bool) {
+        if let Some(n) = picture_node(&self.pictures, picture).filter(|&n| self.ui.is_alive(n)) {
+            self.ui.set_active(n, shown);
+        }
+    }
+
+    fn remove_picture(&mut self, picture: i32) {
+        if let Some(n) = picture_node(&self.pictures, picture).filter(|&n| self.ui.is_alive(n)) {
+            self.ui.destroy(n);
+        }
+    }
+
+    fn remove_pictures(&mut self) {
+        for i in 1..=self.pictures.len() as i32 {
+            self.remove_picture(i);
+        }
+        self.pictures.clear();
     }
 
     fn create_place_title(&mut self) -> bool {

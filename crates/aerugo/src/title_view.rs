@@ -101,6 +101,8 @@ pub struct TitleScreens {
     /// The name entry screen, while it exists.
     pub(crate) names: Option<crate::name_view::NameNodes>,
     pub(crate) prompt: Option<NodeId>,
+    /// The scripts' pictures, by number.
+    pub(crate) pictures: Vec<NodeId>,
     pub(crate) place_title: Option<crate::field_view::PlaceTitle>,
     /// Sprites of language textures already read (bundle, container path).
     switched_sprites: HashMap<(String, String), Option<Vec<Sprite>>>,
@@ -120,6 +122,7 @@ impl TitleScreens {
             talk: None,
             names: None,
             prompt: None,
+            pictures: Vec::new(),
             place_title: None,
         }
     }

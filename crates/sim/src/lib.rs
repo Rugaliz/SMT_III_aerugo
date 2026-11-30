@@ -19,6 +19,7 @@ pub mod movie;
 pub mod name_entry;
 pub mod name_entry_tables;
 pub mod names;
+pub mod overview;
 pub mod process;
 pub mod rng;
 pub mod scene;

@@ -102,6 +102,11 @@ fn float(v: &Value) -> Result<f32> {
     v.as_f64().map(|f| f as f32).context("expected a number")
 }
 
+/// A curve's slope (infinite ones, of steps, have no number).
+fn slope(v: &Value) -> f32 {
+    v.as_f64().map_or(f32::INFINITY, |f| f as f32)
+}
+
 fn floats(v: &Value) -> Result<Vec<f32>> {
     v.as_array().context("expected an array")?.iter().map(float).collect()
 }
@@ -236,12 +241,7 @@ impl FloatCurve {
     pub fn load(curve: &Value) -> Result<Self> {
         let mut keys = Vec::new();
         for k in curve["m_Curve"].as_array().context("curve keys")? {
-            keys.push([
-                float(&k["time"])?,
-                float(&k["value"])?,
-                float(&k["inSlope"])?,
-                float(&k["outSlope"])?,
-            ]);
+            keys.push([float(&k["time"])?, float(&k["value"])?, slope(&k["inSlope"]), slope(&k["outSlope"])]);
         }
         Ok(Self { keys })
     }
@@ -253,6 +253,9 @@ impl FloatCurve {
         let i = self.keys.partition_point(|k| k[0] <= t).saturating_sub(1);
         let a = &self.keys[i];
         let Some(b) = self.keys.get(i + 1) else { return Some(a[1]) };
+        if a[3].is_infinite() || b[2].is_infinite() {
+            return Some(a[1]);
+        }
         let dt = b[0] - a[0];
         let s = (t - a[0]) / dt;
         let (s2, s3) = (s * s, s * s * s);

@@ -20,6 +20,8 @@ pub const DOOR_LADDER: u8 = 5;
 pub const DOOR_WARP: u8 = 10;
 /// What a door leads to: a field.
 pub const LEADS_TO_FIELD: u8 = 0;
+/// An event (the door's field is its number).
+pub const LEADS_TO_EVENT: u8 = 3;
 
 /// A way from one place to another.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -41,6 +43,8 @@ pub struct Door {
     /// Field (0: the same one) and area.
     pub field: i16,
     pub area: i16,
+    /// For events: the field to go on in, when not the door's own.
+    pub back: i16,
     pub point: String,
     pub camera_mode: u8,
     pub camera: String,
@@ -77,6 +81,7 @@ pub fn parse_doors(d: &[u8]) -> Result<Vec<Door>> {
             zone: r[49],
             field: i16_at(r, 50),
             area: i16_at(r, 52),
+            back: i16_at(r, 54),
             point: name(&r[56..56 + NAME_BYTES]),
             camera_mode: r[68],
             camera: name(&r[70..70 + NAME_BYTES]),
@@ -85,6 +90,74 @@ pub fn parse_doors(d: &[u8]) -> Result<Vec<Door>> {
             after_script: name(&r[85..DOOR_BYTES]),
         })
         .collect())
+}
+
+/// Things to look at: groups, views and extras come before the records themselves.
+const LOOKS_START: usize = 0xAC0;
+const LOOKS: usize = 40;
+const LOOK_BYTES: usize = 0x138;
+const LOOK_NAME: usize = 12;
+/// Lines with a flag, and lines with a message.
+pub const FLAG_LINES: usize = 4;
+pub const MESSAGE_LINES: usize = 20;
+/// Records for areas on the ground.
+const LOOK_AT_AREA: i16 = 1;
+
+/// A line that branches on an event flag (0: none): where to go when it is clear and set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlagLine {
+    pub flag: i16,
+    pub go: [u8; 2],
+}
+
+/// A line with a message: its kind (0 message, 1 choice, -1 none), where each answer goes, the flags it clears and
+/// sets, and what else it does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MessageLine {
+    pub kind: i16,
+    pub message: i16,
+    pub go: [u8; 4],
+    pub flags: [i16; 2],
+    pub view: u8,
+    pub extra: u8,
+}
+
+/// What is said and done at a place of a field.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Look {
+    pub area: i32,
+    pub action: u8,
+    /// The area on the ground it is about.
+    pub name: String,
+    pub flags: [FlagLine; FLAG_LINES],
+    pub messages: [MessageLine; MESSAGE_LINES],
+}
+
+/// The things to look at of a field that are areas on the ground.
+pub fn parse_looks(d: &[u8]) -> Result<Vec<Look>> {
+    ensure!(d.len() >= LOOKS_START + LOOKS * LOOK_BYTES, "look file too short");
+    let records = d[LOOKS_START..].chunks_exact(LOOK_BYTES).take(LOOKS);
+    let look = |r: &[u8]| Look {
+        area: i32::from(r[2]),
+        action: r[3],
+        name: name(&r[4..4 + LOOK_NAME]),
+        flags: std::array::from_fn(|i| {
+            let o = 4 + LOOK_NAME + 4 * i;
+            FlagLine { flag: i16_at(r, o), go: [r[o + 2], r[o + 3]] }
+        }),
+        messages: std::array::from_fn(|i| {
+            let o = 4 + LOOK_NAME + 4 * FLAG_LINES + 14 * i;
+            MessageLine {
+                kind: i16_at(r, o),
+                message: i16_at(r, o + 2),
+                go: [r[o + 4], r[o + 5], r[o + 6], r[o + 7]],
+                flags: [i16_at(r, o + 8), i16_at(r, o + 10)],
+                view: r[o + 12],
+                extra: r[o + 13],
+            }
+        }),
+    };
+    Ok(records.filter(|r| i16_at(r, 0) == LOOK_AT_AREA).map(look).collect())
 }
 
 /// A record of a field's sky table: the sky filter, the fog and the lights.
@@ -167,6 +240,27 @@ mod tests {
             doors[1],
             Door { kind: 8, event: 601, area: 2, point: "01pos_01".into(), music: 1, ..Door::default() }
         );
+    }
+
+    #[test]
+    fn looks_on_the_ground() {
+        let mut d = vec![0; LOOKS_START + LOOKS * LOOK_BYTES];
+        let r = &mut d[LOOKS_START + LOOK_BYTES..];
+        r[..4].copy_from_slice(&[1, 0, 2, 3]);
+        r[4..10].copy_from_slice(b"01d_06");
+        // The second line with a flag, then the last line with a message.
+        r[20..24].copy_from_slice(&[7, 0, 10, 11]);
+        r[LOOK_BYTES - 14..LOOK_BYTES].copy_from_slice(&[1, 0, 5, 0, 1, 2, 3, 4, 8, 0, 9, 0, 6, 7]);
+        let looks = parse_looks(&d).unwrap();
+        assert_eq!(looks.len(), 1);
+        let l = &looks[0];
+        assert_eq!((l.area, l.action, l.name.as_str()), (2, 3, "01d_06"));
+        assert_eq!(l.flags[1], FlagLine { flag: 7, go: [10, 11] });
+        assert_eq!(
+            l.messages[MESSAGE_LINES - 1],
+            MessageLine { kind: 1, message: 5, go: [1, 2, 3, 4], flags: [8, 9], view: 6, extra: 7 }
+        );
+        assert!(parse_looks(&d[1..]).is_err());
     }
 
     #[test]

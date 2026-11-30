@@ -6,7 +6,7 @@ use crate::color::Color;
 use crate::draw::Canvas;
 use crate::layout::{CanvasGroup, LayoutElement, LayoutGroup, SizeFitter};
 use crate::math::Affine;
-use crate::prefab::{Prefab, TextureRef};
+use crate::prefab::{Prefab, PrefabNode, TextureRef};
 use crate::text::TextStyle;
 
 /// Handle to a node of a [`UiTree`].
@@ -281,6 +281,41 @@ impl UiTree {
         let root = NodeId(base);
         self.nodes[parent.0 as usize].children.push(root);
         root
+    }
+
+    /// Add an image of `sprite`, as large as it, in the middle of `parent`.
+    pub fn add_image(&mut self, name: &str, parent: NodeId, sprite: Sprite) -> NodeId {
+        let transform = RectTransform {
+            anchor_min: [0.5; 2],
+            anchor_max: [0.5; 2],
+            pivot: [0.5; 2],
+            ..RectTransform::default()
+        };
+        let mut node = PrefabNode::new(name, None, Vec::new(), transform);
+        node.active = true;
+        node.image = Some(Image {
+            enabled: true,
+            color: Color::new(1.0, 1.0, 1.0, 1.0),
+            sprite: Some(0),
+            kind: 0,
+            preserve_aspect: false,
+            use_sprite_mesh: false,
+            fill_center: true,
+            pixels_per_unit_multiplier: 1.0,
+            material: ImageMaterial::default(),
+        });
+        let id = self.instantiate(&Prefab { nodes: vec![node], sprites: vec![sprite] }, parent);
+        self.set_native_size(id);
+        id
+    }
+
+    /// Draw a node before its siblings.
+    pub fn move_first(&mut self, id: NodeId) {
+        if let Some(p) = self.node(id).parent {
+            let children = &mut self.node_mut(p).children;
+            children.retain(|&c| c != id);
+            children.insert(0, id);
+        }
     }
 
     /// Remove a node and everything below it.

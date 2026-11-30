@@ -186,6 +186,8 @@ pub struct Sounds {
     voices_on: bool,
     /// A voice is playing: music is lowered.
     lowered: bool,
+    /// Scripts have music lowered.
+    quiet: bool,
 }
 
 /// Volume of music under a voice.
@@ -220,6 +222,7 @@ impl Default for Sounds {
             event_voices: HashMap::new(),
             voices_on: true,
             lowered: false,
+            quiet: false,
         }
     }
 }
@@ -399,6 +402,7 @@ impl Sounds {
         let Some(i) = again.or_else(|| (0..MUSIC_CHANNELS).find(|&i| !self.music_playing(b, i))) else {
             return;
         };
+        self.quiet = false;
         let target = self.music_volume();
         let playing = self.music_playing(b, i);
         let ch = &mut self.music[i];
@@ -436,7 +440,12 @@ impl Sounds {
 
     /// Full volume of music, lowered under a voice.
     fn music_volume(&self) -> f32 {
-        if self.lowered { LOWERED_VOLUME } else { 1.0 }
+        if self.lowered || self.quiet { LOWERED_VOLUME } else { 1.0 }
+    }
+
+    /// Lower the music, or raise it again (a new piece starts at full volume).
+    pub fn set_music_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
     }
 
     /// Fade out music `id` (−1: all).
@@ -478,7 +487,7 @@ impl Sounds {
 
     fn step_music(&mut self, b: &mut dyn SoundBackend, i: usize, dt: f32) {
         let target = self.music_volume();
-        let lowered = self.lowered;
+        let lowered = self.lowered || self.quiet;
         let ch = &mut self.music[i];
         let Some(p) = ch.playing else {
             ch.fade = Fade::None;
