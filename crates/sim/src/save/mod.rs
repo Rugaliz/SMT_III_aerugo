@@ -22,6 +22,8 @@ const MAP_EXTRA_BYTES: usize = 256;
 /// After the slots and the suspended game: what goes with that game, the system's, and then what newer slots add.
 const ADDITION_BYTES: usize = 72;
 const SYSTEM_BYTES: usize = 28;
+/// Among the system's: contents whose message was shown, and where that is noted.
+const CONTENT_FLAGS: [(i32, usize); 5] = [(1, 0), (2, 1), (9, 8), (10, 9), (11, 10)];
 const EXTRA_BYTES: usize = 5596;
 
 /// Places in a slot.
@@ -95,6 +97,8 @@ pub struct Slot {
 #[derive(Clone)]
 pub struct SaveFile {
     slots: Vec<Slot>,
+    /// Downloadable contents whose message was shown.
+    pub contents: Vec<i32>,
 }
 
 impl std::fmt::Debug for SaveFile {
@@ -151,7 +155,10 @@ impl SaveFile {
             start += n;
         }
         data.truncate(SLOTS);
-        start += ADDITION_BYTES + SYSTEM_BYTES;
+        start += ADDITION_BYTES;
+        let seen = |i: usize| d.get(start + i).is_some_and(|&b| b != 0);
+        let contents = CONTENT_FLAGS.into_iter().filter(|c| seen(c.1)).map(|c| c.0).collect();
+        start += SYSTEM_BYTES;
         let slots = data
             .into_iter()
             .enumerate()
@@ -160,7 +167,7 @@ impl SaveFile {
                 Slot { header: Header::read(&data, extra), data }
             })
             .collect();
-        Ok(Self { slots })
+        Ok(Self { slots, contents })
     }
 
     pub fn slot(&self, i: usize) -> Option<&Slot> {

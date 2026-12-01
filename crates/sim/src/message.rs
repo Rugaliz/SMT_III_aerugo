@@ -1475,6 +1475,81 @@ impl MessageManager {
     }
 }
 
+/// A message window of the menus' own: one message at a time, outside of scripts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Notice {
+    handle: Option<i32>,
+    step: NoticeStep,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum NoticeStep {
+    #[default]
+    Idle,
+    Shown,
+    Read,
+    Closing,
+}
+
+/// The window's type.
+const NOTICE_WINDOW: i32 = 2;
+
+impl Notice {
+    /// Take a window for the messages of `data`, unless there is one.
+    pub fn open(&mut self, data: Vec<u8>, m: &mut MessageManager) {
+        if self.handle.is_none() {
+            let h = m.initialize(data);
+            m.window_type_command(h, NOTICE_WINDOW, 0);
+            self.handle = Some(h);
+        }
+    }
+
+    pub fn start(&mut self, n: i32, m: &mut MessageManager, env: &mut MessageEnv) {
+        let Some(h) = self.handle else { return };
+        m.open_window_command(h);
+        m.request(h, n, 0, 0, env);
+        m.window_disp_on(h, env.view);
+        self.step = NoticeStep::Shown;
+    }
+
+    /// One tick. True once the message is gone.
+    pub fn update(&mut self, m: &mut MessageManager, env: &mut MessageEnv) -> bool {
+        let Some(h) = self.handle else { return true };
+        match self.step {
+            NoticeStep::Idle => {}
+            NoticeStep::Shown => {
+                if m.phase(h).is_none_or(|p| p < 0) {
+                    self.step = NoticeStep::Read;
+                }
+            }
+            NoticeStep::Read => self.step = NoticeStep::Closing,
+            NoticeStep::Closing => {
+                self.close(m, env);
+            }
+        }
+        self.step == NoticeStep::Idle
+    }
+
+    fn close(&mut self, m: &mut MessageManager, env: &mut MessageEnv) {
+        let Some(h) = self.handle else { return };
+        m.close(h, env.view);
+        m.release_message(h, false, env.view);
+        if let Some(i) = m.inst(h) {
+            i.stat &= !(END_MESSAGE | KEEP_CURSOR);
+            i.phase = 1;
+        }
+        self.step = NoticeStep::Idle;
+    }
+
+    /// The window is given up.
+    pub fn end(&mut self, m: &mut MessageManager, env: &mut MessageEnv) {
+        self.close(m, env);
+        if let Some(h) = self.handle.take() {
+            m.release(h, env.view);
+        }
+    }
+}
+
 /// The original's frame-rate scaling of a few speeds: doubled in one late-game event and one field area,
 /// neither reachable yet (port: always 1).
 fn speed_scale() -> i32 {

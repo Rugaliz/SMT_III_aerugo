@@ -54,8 +54,9 @@ LOAD GAME lists the saved games of the file given with `--save` (the original's 
 read) and goes on from the terminal where one was saved, with its event flags, variables, items and names. The
 party and the menus are not there yet. CONFIG has its six tabs: sound volumes, game options, graphics (render
 scale, shadows, antialiasing, brightness, contrast), display, and gamepad and keyboard bindings; settings are kept in
-`~/.config/aerugo-smt3/settings.txt` (`AERUGO_SETTINGS` names another file). The license information, the
-localization credits and EXIT work too.
+`~/.config/aerugo-smt3/settings.txt` (`AERUGO_SETTINGS` names another file). DOWNLOADABLE CONTENTS
+opens the game's page in Steam, and newly installed contents are announced once before the menu. The license
+information, the localization credits and EXIT work too.
 
 Useful while developing:
 

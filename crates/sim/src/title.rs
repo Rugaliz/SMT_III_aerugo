@@ -117,6 +117,25 @@ const PRESS_START: i32 = 0x32;
 const COPYRIGHT_FADE_TICKS: i32 = 150;
 const COPYRIGHT_ALPHA_DIVISOR: f32 = 60.0;
 
+/// What is done with the window of the messages about new content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeOp {
+    Open,
+    /// Show a message.
+    Start(i32),
+    /// One tick; true once the message is gone.
+    Update,
+    End,
+}
+
+/// Message tables about the contents, and the platform's own.
+const CONTENT_MESSAGES: [(&str, &str); 2] = [("common", "DLC_SHOP"), ("common_STEAM", "DLC_SHOP_STEAM")];
+/// Contents with a message, in order, and its number.
+const CONTENTS: [(i32, i32); 5] = [(1, 0), (2, 1), (10, 10), (11, 11), (9, 9)];
+/// The content without a message in Korean.
+const CONTENT_NOT_KOREAN: i32 = 9;
+const GROUP_KOREAN: i32 = 3;
+
 /// What the title needs from the game.
 pub trait TitleHost: FadeHost + MovieHost + Sized + 'static {
     fn title(&mut self) -> &mut Title;
@@ -151,8 +170,17 @@ pub trait TitleHost: FadeHost + MovieHost + Sized + 'static {
     fn fixed_text(&mut self, n: usize) -> String;
     /// Leave the game.
     fn request_exit(&mut self);
-    /// Newly installed downloadable content has a message to show.
-    fn dlc_message_pending(&mut self) -> bool;
+    /// Downloadable content `n` is installed.
+    fn content_installed(&self, n: i32) -> bool;
+    /// The message about content `n` was shown before.
+    fn content_seen(&self, n: i32) -> bool;
+    fn set_content_seen(&mut self, n: i32);
+    /// Keep which were shown for the next time.
+    fn store_content_seen(&mut self);
+    /// The window of the messages about new content.
+    fn content_notice(&mut self, op: NoticeOp) -> bool;
+    /// Show the game's downloadable contents in the store.
+    fn open_store(&mut self);
     /// Play the music named `name`.
     fn play_menu_music(&mut self, name: &str);
 }
@@ -232,6 +260,7 @@ pub const SEQUENCE: i32 = 2;
 
 const POS_LOAD: i32 = 0;
 const POS_CONFIG: i32 = 5;
+const POS_STORE: i32 = 6;
 const POS_LICENSE: i32 = 7;
 const POS_EXIT: i32 = 9;
 /// Message table of the title's dialogs, and its bundle key.
@@ -257,6 +286,7 @@ const LICENSE_TEXT: usize = 27060;
 const LICENSE_SCROLL: f32 = 0.05;
 const LICENSE_FADE_IN: u16 = 10;
 const CONFIG_FADE_IN: u16 = 10;
+const STORE_FADE_IN: u16 = 10;
 const CONFIG_MUSIC: &str = "BGM_CONF_BGM00";
 
 /// `text` drawn with colour material `n` (`<material="TMCnn">` in front).
@@ -315,6 +345,8 @@ pub struct Title {
     pub dlc2_game: bool,
     pub dlc9_game: bool,
     pub dlc_msg_save: bool,
+    /// Content to show the message about (0: none).
+    pub dlc_msg_num: i32,
     /// The answer under the cursor of the question before leaving: 0 yes, 1 no.
     pub exit_choice: usize,
     /// Where the license information is scrolled to.
@@ -360,6 +392,7 @@ impl Default for Title {
             dlc2_game: false,
             dlc9_game: false,
             dlc_msg_save: false,
+            dlc_msg_num: 0,
             exit_choice: 0,
             license_scroll: 1.0,
             unported_reported: false,
@@ -791,6 +824,24 @@ fn show_license<C: TitleHost>(ctx: &mut C) {
     }
 }
 
+/// An installed content whose message was not shown yet.
+fn new_content<C: TitleHost>(ctx: &mut C) -> Option<i32> {
+    let korean = ctx.language_group() == GROUP_KOREAN;
+    let shown = |n: i32| ctx.content_seen(n) || (n == CONTENT_NOT_KOREAN && korean);
+    CONTENTS.into_iter().map(|c| c.0).find(|&n| ctx.content_installed(n) && !shown(n))
+}
+
+/// True once the message is gone.
+fn show_content_message<C: TitleHost>(ctx: &mut C) -> bool {
+    let n = std::mem::take(&mut ctx.title().dlc_msg_num);
+    if let Some(&(_, message)) = CONTENTS.iter().find(|c| c.0 == n) {
+        ctx.content_notice(NoticeOp::Start(message));
+        ctx.set_content_seen(n);
+        ctx.title().dlc_msg_save = true;
+    }
+    ctx.content_notice(NoticeOp::Update)
+}
+
 /// Report once that the title reached something not ported yet (it holds there).
 fn report_unported(t: &mut Title, what: &str) {
     if !t.unported_reported {
@@ -1075,14 +1126,34 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
                 return None;
             }
             // (The field's auto-map and player are removed here; neither exists on the title in the port.)
-            if ctx.dlc_message_pending() {
-                log::warn!("downloadable content messages are not ported yet");
+            if let Some(n) = new_content(ctx) {
+                for (key, name) in CONTENT_MESSAGES {
+                    ctx.load_messages(key, name);
+                }
+                ctx.content_notice(NoticeOp::Open);
+                let t = ctx.title();
+                (t.dlc_msg_num, t.step) = (n, 0x1E);
                 return None;
             }
             ctx.title().step = if ctx.title().dlc_msg_save { 0x1F } else { 0x22 };
         }
+        0x1E => {
+            move_play_check(ctx, s);
+            if show_content_message(ctx) {
+                ctx.title().step = 0x1D;
+            }
+        }
+        0x1F => {
+            // (The original keeps them in its save file, with the saving icon.)
+            ctx.title().dlc_msg_save = false;
+            ctx.store_content_seen();
+            ctx.title().step = 0x22;
+        }
         0x22 => {
-            // (Ends and removes the message window and its text and the shop message tables; none was opened.)
+            ctx.content_notice(NoticeOp::End);
+            for (_, name) in CONTENT_MESSAGES {
+                ctx.remove_messages(name);
+            }
             ctx.title().step = 0x23;
         }
         0x23 => menu_in(ctx, true),
@@ -1149,7 +1220,7 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
                 return None;
             }
             let pos = ctx.title().pos;
-            if !matches!(pos, POS_LOAD..=3 | POS_CONFIG | POS_LICENSE..=POS_EXIT) {
+            if !matches!(pos, POS_LOAD..=3 | POS_CONFIG..=POS_EXIT) {
                 report_unported(ctx.title(), &format!("main menu entry {pos}"));
                 return None;
             }
@@ -1162,6 +1233,12 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
                 sequence::call(s, config::SEQUENCE, None, 0, false);
                 // (The button guide is not ported.)
                 ctx.title().step = 0x2B;
+            } else if pos == POS_STORE {
+                ctx.open_store();
+                // (The button guide is not ported.)
+                let t = ctx.title();
+                (t.cnt, t.step) = (0, 0x13);
+                ctx.fade().fade_in(0, 0, 0, STORE_FADE_IN);
             } else if pos == POS_LICENSE {
                 ctx.title().step = STEP_LICENSE;
             } else if pos == POS_CREDITS {
@@ -1185,7 +1262,7 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
                 }
             }
             // Entries other than the store, license and exit leave the title's screens.
-            if pos != POS_LICENSE && pos != POS_EXIT {
+            if !matches!(pos, POS_STORE | POS_LICENSE | POS_EXIT) {
                 ctx.title_view().destroy_menu();
                 ctx.title_view().destroy_logos();
             }

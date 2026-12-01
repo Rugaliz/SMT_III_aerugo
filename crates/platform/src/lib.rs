@@ -244,6 +244,11 @@ impl Platform {
         }
     }
 
+    /// Open a page with the program for it.
+    pub fn open_url(&self, url: &str) -> Result<()> {
+        sdl3::url::open_url(url).map_err(|e| anyhow!("{url}: {e}"))
+    }
+
     pub fn toggle_fullscreen(&mut self) {
         let fs = self.window.fullscreen_state() != sdl3::video::FullscreenType::Off;
         let _ = self.window.set_fullscreen(!fs);

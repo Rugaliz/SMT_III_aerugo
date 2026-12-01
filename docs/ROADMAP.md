@@ -35,7 +35,8 @@
 - [x] Load game: the save file, the list of saves, going on in the field at the terminal
 - [x] Exit, license information, localization credits
 - [x] Settings: six tabs, key bindings, kept between runs
-- [ ] Other menu entries' actions (downloadable contents, continue), pointer input, button guide
+- [x] Downloadable contents: the store, messages about new contents
+- [ ] Other menu entries' actions (continue), pointer input, button guide
 - [x] Sliced (nine-slice) images
 - [x] Per-language textures on interface images
 - [ ] Per-controller textures and button icons

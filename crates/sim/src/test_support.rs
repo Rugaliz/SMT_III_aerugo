@@ -393,9 +393,18 @@ impl TitleHost for Ctx {
     fn request_exit(&mut self) {
         self.exit_requested = true;
     }
-    fn dlc_message_pending(&mut self) -> bool {
+    fn content_installed(&self, _: i32) -> bool {
         false
     }
+    fn content_seen(&self, _: i32) -> bool {
+        false
+    }
+    fn set_content_seen(&mut self, _: i32) {}
+    fn store_content_seen(&mut self) {}
+    fn content_notice(&mut self, _: crate::title::NoticeOp) -> bool {
+        true
+    }
+    fn open_store(&mut self) {}
     fn play_menu_music(&mut self, _: &str) {}
 }
 

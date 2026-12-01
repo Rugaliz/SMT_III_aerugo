@@ -15,6 +15,13 @@ const ENTRY_BYTES: usize = 8;
 /// How many there are; in another version of the game the numbers are others.
 const COUNT: usize = 35171;
 
+/// The content messages: their size, the first one's label and where it is, and a message file's mark.
+const CONTENT_BYTES: usize = 0x518;
+const CONTENT_LABEL: &[u8] = b"msg_dlc_difficulty\0";
+const CONTENT_LABEL_AT: usize = 0x90;
+const MESSAGE_MARK: &[u8] = b"MSG1";
+const MESSAGE_MARK_AT: usize = 8;
+
 pub struct FixedTexts {
     data: Vec<u8>,
 }
@@ -52,6 +59,15 @@ impl FixedTexts {
         let t = Self { data: std::fs::read(&path).with_context(|| path.display().to_string())? };
         ensure!(t.at(LIST_BYTES)? == COUNT * ENTRY_BYTES, "fixed texts of another version of the game");
         Ok(t)
+    }
+
+    /// The messages about new downloadable content: a message file among the data.
+    pub fn content_messages(&self) -> Result<Vec<u8>> {
+        let label = self.data.windows(CONTENT_LABEL.len()).position(|w| w == CONTENT_LABEL);
+        let start = label.and_then(|l| l.checked_sub(CONTENT_LABEL_AT)).context("no content messages")?;
+        let d = self.data.get(start..start + CONTENT_BYTES).context("content messages cut short")?;
+        ensure!(d[MESSAGE_MARK_AT..].starts_with(MESSAGE_MARK), "content messages of another version");
+        Ok(d.to_vec())
     }
 
     fn at(&self, o: usize) -> Result<usize> {

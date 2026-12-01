@@ -20,7 +20,15 @@ pub fn path() -> Option<PathBuf> {
     Some(folder.join(FOLDER).join(FILE))
 }
 
-fn parse(text: &str) -> Result<Values> {
+/// What is kept.
+#[derive(Debug, PartialEq)]
+pub struct Kept {
+    pub values: Values,
+    /// Downloadable contents whose message was shown.
+    pub contents: Vec<i32>,
+}
+
+fn parse(text: &str) -> Result<Kept> {
     let mut lines = text.lines();
     if lines.next() != Some(MARK) {
         bail!("not a settings file");
@@ -32,10 +40,12 @@ fn parse(text: &str) -> Result<Values> {
             *v = text.parse().with_context(|| format!("{text:?} is not a setting"))?;
         }
     }
-    Ok(values)
+    let contents =
+        lines.next().unwrap_or_default().split_whitespace().filter_map(|t| t.parse().ok()).collect();
+    Ok(Kept { values, contents })
 }
 
-fn format(values: &Values) -> String {
+fn format(values: &Values, contents: &[i32]) -> String {
     let mut out = format!("{MARK}\n");
     for group in values {
         let used = group.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
@@ -43,11 +53,14 @@ fn format(values: &Values) -> String {
         out.push_str(&line.join(" "));
         out.push('\n');
     }
+    let contents: Vec<String> = contents.iter().map(i32::to_string).collect();
+    out.push_str(&contents.join(" "));
+    out.push('\n');
     out
 }
 
 /// The kept settings, if there are any.
-pub fn load(path: &Path) -> Option<Values> {
+pub fn load(path: &Path) -> Option<Kept> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -59,11 +72,11 @@ pub fn load(path: &Path) -> Option<Values> {
     parse(&text).inspect_err(|e| log::error!("{}: {e:#}", path.display())).ok()
 }
 
-pub fn store(path: &Path, settings: &Settings) -> Result<()> {
+pub fn store(path: &Path, settings: &Settings, contents: &[i32]) -> Result<()> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder).with_context(|| folder.display().to_string())?;
     }
-    std::fs::write(path, format(&settings.kept)).with_context(|| path.display().to_string())
+    std::fs::write(path, format(&settings.kept, contents)).with_context(|| path.display().to_string())
 }
 
 #[cfg(test)]
@@ -73,7 +86,8 @@ mod tests {
     #[test]
     fn kept_settings_come_back() {
         let s = Settings::new(true);
-        assert_eq!(&parse(&format(&s.kept)).unwrap(), &*s.kept);
+        let kept = Kept { values: *s.kept, contents: vec![1, 10] };
+        assert_eq!(parse(&format(&s.kept, &kept.contents)).unwrap(), kept);
         assert!(parse("else").is_err());
         assert!(parse(MARK).is_err());
     }

@@ -160,6 +160,8 @@ fn write_ppm(path: &std::path::Path, c: &aerugo_gfx::Capture) -> Result<()> {
     std::fs::write(path, data).with_context(|| format!("write {}", path.display()))
 }
 
+/// Port design: the game's page in the store's own program. (The original shows it over the game.)
+const STORE: &str = "steam://store/1413480";
 /// Port design: how large the scene is drawn for the window, by its setting. (The original draws it 640x360,
 /// 1280x720 or 1920x1080 large whatever the window's size.)
 const RENDER_SCALES: [f32; 3] = [1.0 / 3.0, 2.0 / 3.0, 1.0];
@@ -312,7 +314,10 @@ fn main() -> Result<()> {
     game.settings_path = settings_file::path();
     let mut applied = Applied::default();
     match game.settings_path.as_deref().and_then(settings_file::load) {
-        Some(values) => game.settings.restore(values),
+        Some(kept) => {
+            game.settings.restore(kept.values);
+            game.contents_seen = kept.contents;
+        }
         None => {
             first_display(&mut game, &platform, args.vsync);
             applied.display_changes = game.settings.display_changes;
@@ -329,6 +334,7 @@ fn main() -> Result<()> {
     }
     let mut captures = capture_requests()?;
     let mut scripted_keys = key_script()?;
+    let unattended = !scripted_keys.is_empty();
     let exit_tick: Option<u32> = match std::env::var("AERUGO_EXIT") {
         Ok(v) => Some(v.parse().with_context(|| format!("AERUGO_EXIT {v:?}"))?),
         Err(_) => None,
@@ -376,6 +382,14 @@ fn main() -> Result<()> {
             kernel.tick(&mut game);
             if game.exit_requested {
                 break 'main;
+            }
+            if std::mem::take(&mut game.store_requested) {
+                // Scripted runs leave the player's desktop alone.
+                if unattended {
+                    log::info!("store: {STORE}");
+                } else if let Err(e) = platform.open_url(STORE) {
+                    log::error!("store: {e:#}");
+                }
             }
         }
         // Animations run in real time, between and across ticks.

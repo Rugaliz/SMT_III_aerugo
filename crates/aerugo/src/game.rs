@@ -7,7 +7,9 @@ use aerugo_sim::field::{self, FieldHost, FieldState, FieldView};
 use aerugo_sim::global::{GlobalHost, GlobalWork};
 use aerugo_sim::input::{self, Check, Keyboard, PadState};
 use aerugo_sim::load_game::{self, LoadGame, LoadHost, LoadView};
-use aerugo_sim::message::{self, MessageEnv, MessageHost, MessageInput, MessageManager, MessageVoices};
+use aerugo_sim::message::{
+    self, MessageEnv, MessageHost, MessageInput, MessageManager, MessageVoices, Notice,
+};
 use aerugo_sim::message_text::{self, TextContext};
 use aerugo_sim::mode_select::{self, GameStateOp, ModeSelect, ModeSelectHost, ModeSelectView};
 use aerugo_sim::movie::{MovieBackend, MovieHost, MovieManager};
@@ -19,7 +21,7 @@ use aerugo_sim::script_process::ScriptProcessHost;
 use aerugo_sim::sequence::{self, SequenceHooks, SequenceHost};
 use aerugo_sim::settings::{self, Settings};
 use aerugo_sim::sound::{self, SoundBackend, Sounds};
-use aerugo_sim::title::{self, Title, TitleHost, TitleView};
+use aerugo_sim::title::{self, NoticeOp, Title, TitleHost, TitleView};
 use aerugo_sim::walk::WalkInput;
 use aerugo_sim::{Fade, FadeHost, Kernel, KernelHost, ProcessHost, Rng};
 
@@ -111,6 +113,11 @@ pub struct Game {
     pub exit_requested: bool,
     /// Texts that are not in the message tables, once asked for.
     fixed_texts: Option<Option<FixedTexts>>,
+    /// Downloadable contents whose message was shown, and the window of these messages.
+    pub contents_seen: Vec<i32>,
+    content_notice: Notice,
+    /// The player wants to see the store.
+    pub store_requested: bool,
     /// The saved games.
     pub saves: Option<Rc<SaveFile>>,
     pub screens: TitleScreens,
@@ -183,6 +190,9 @@ impl Game {
             displays: Vec::new(),
             exit_requested: false,
             fixed_texts: None,
+            contents_seen: Vec::new(),
+            content_notice: Notice::default(),
+            store_requested: false,
             saves: None,
             screens,
             movie: MovieManager::new(),
@@ -207,6 +217,24 @@ impl Game {
             text_renderer,
             wrap_text: None,
             assets,
+        }
+    }
+
+    /// Something of the texts that are not in the message tables.
+    fn fixed<T>(&mut self, f: impl FnOnce(&FixedTexts) -> anyhow::Result<T>) -> Option<T> {
+        let texts = self.fixed_texts.get_or_insert_with(|| {
+            let game = self.assets.borrow().game().to_path_buf();
+            FixedTexts::open(&game).inspect_err(|e| log::error!("{e:#}")).ok()
+        });
+        f(texts.as_ref()?).inspect_err(|e| log::error!("{e:#}")).ok()
+    }
+
+    /// Keep the settings and what else outlasts a run.
+    fn store_kept(&self) {
+        if let Some(path) = &self.settings_path
+            && let Err(e) = settings_file::store(path, &self.settings, &self.contents_seen)
+        {
+            log::error!("settings: {e:#}");
         }
     }
 
@@ -635,19 +663,46 @@ impl TitleHost for Game {
         false
     }
     fn fixed_text(&mut self, n: usize) -> String {
-        let texts = self.fixed_texts.get_or_insert_with(|| {
-            let game = self.assets.borrow().game().to_path_buf();
-            FixedTexts::open(&game).inspect_err(|e| log::error!("{e:#}")).ok()
-        });
-        let text = texts.as_ref().map(|t| t.get(n));
-        text.and_then(|t| t.inspect_err(|e| log::error!("{e:#}")).ok()).unwrap_or_default()
+        self.fixed(|t| t.get(n)).unwrap_or_default()
     }
     fn request_exit(&mut self) {
         self.exit_requested = true;
     }
-    fn dlc_message_pending(&mut self) -> bool {
-        // What was installed before is not remembered yet: nothing is new.
-        false
+    fn content_installed(&self, n: i32) -> bool {
+        self.assets.borrow().downloaded(n)
+    }
+    fn content_seen(&self, n: i32) -> bool {
+        self.contents_seen.contains(&n) || self.saves.as_ref().is_some_and(|s| s.contents.contains(&n))
+    }
+    fn set_content_seen(&mut self, n: i32) {
+        self.contents_seen.push(n);
+    }
+    fn store_content_seen(&mut self) {
+        self.store_kept();
+    }
+    fn content_notice(&mut self, op: NoticeOp) -> bool {
+        let mut notice = self.content_notice;
+        let done = match op {
+            NoticeOp::Open => {
+                let data = self.fixed(FixedTexts::content_messages).unwrap_or_default();
+                notice.open(data, &mut self.message_manager);
+                true
+            }
+            NoticeOp::Start(n) => self.with_messages(|m, env| {
+                notice.start(n, m, env);
+                true
+            }),
+            NoticeOp::Update => self.with_messages(|m, env| notice.update(m, env)),
+            NoticeOp::End => self.with_messages(|m, env| {
+                notice.end(m, env);
+                true
+            }),
+        };
+        self.content_notice = notice;
+        done
+    }
+    fn open_store(&mut self) {
+        self.store_requested = true;
     }
     fn play_menu_music(&mut self, name: &str) {
         self.play_bgm(name);
@@ -665,11 +720,7 @@ impl ConfigHost for Game {
         &mut self.settings
     }
     fn store_settings(&mut self) {
-        if let Some(path) = &self.settings_path
-            && let Err(e) = settings_file::store(path, &self.settings)
-        {
-            log::error!("settings: {e:#}");
-        }
+        self.store_kept();
     }
     fn config_pad(&self, button: u32, context: i32, check: Check) -> bool {
         let pad = self.input_enabled.then_some(&self.pad);
