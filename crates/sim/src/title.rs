@@ -117,14 +117,28 @@ const PRESS_START: i32 = 0x32;
 const COPYRIGHT_FADE_TICKS: i32 = 150;
 const COPYRIGHT_ALPHA_DIVISOR: f32 = 60.0;
 
-/// What is done with the window of the messages about new content.
+/// Message files outside of the message tables' bundles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeFile {
+    /// About new content.
+    Content,
+    /// Of loading, and of going on from a suspended game.
+    Load,
+    Continue,
+}
+
+/// What is done with the menus' message window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeOp {
-    Open,
+    Open(NoticeFile),
     /// Show a message.
     Start(i32),
-    /// One tick; true once the message is gone.
+    /// Show a message and ask for an answer of a selection: their numbers, and the first answer's sound.
+    Ask(i32, i32, u32),
+    /// One tick: 0 once the message is gone, or the answer.
     Update,
+    /// The message goes.
+    Close,
     End,
 }
 
@@ -177,8 +191,8 @@ pub trait TitleHost: FadeHost + MovieHost + Sized + 'static {
     fn set_content_seen(&mut self, n: i32);
     /// Keep which were shown for the next time.
     fn store_content_seen(&mut self);
-    /// The window of the messages about new content.
-    fn content_notice(&mut self, op: NoticeOp) -> bool;
+    /// The menus' message window.
+    fn notice(&mut self, op: NoticeOp) -> Option<i32>;
     /// Show the game's downloadable contents in the store.
     fn open_store(&mut self);
     /// Play the music named `name`.
@@ -192,6 +206,7 @@ const SE_TITLE_CONFIRM: u32 = 0x3A_0001;
 /// Movie ids the title plays.
 const MOVIE_PRESS_START: i32 = 0x12;
 const MOVIE_MENU: i32 = 0xD;
+const MOVIE_CONTINUE: i32 = 0;
 /// Main menu cursor with a suspended game (its last entry, of five).
 const MENU_CURSOR_SUSPEND: i32 = 5;
 
@@ -835,11 +850,11 @@ fn new_content<C: TitleHost>(ctx: &mut C) -> Option<i32> {
 fn show_content_message<C: TitleHost>(ctx: &mut C) -> bool {
     let n = std::mem::take(&mut ctx.title().dlc_msg_num);
     if let Some(&(_, message)) = CONTENTS.iter().find(|c| c.0 == n) {
-        ctx.content_notice(NoticeOp::Start(message));
+        ctx.notice(NoticeOp::Start(message));
         ctx.set_content_seen(n);
         ctx.title().dlc_msg_save = true;
     }
-    ctx.content_notice(NoticeOp::Update)
+    ctx.notice(NoticeOp::Update).is_some()
 }
 
 /// Report once that the title reached something not ported yet (it holds there).
@@ -1130,7 +1145,7 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
                 for (key, name) in CONTENT_MESSAGES {
                     ctx.load_messages(key, name);
                 }
-                ctx.content_notice(NoticeOp::Open);
+                ctx.notice(NoticeOp::Open(NoticeFile::Content));
                 let t = ctx.title();
                 (t.dlc_msg_num, t.step) = (n, 0x1E);
                 return None;
@@ -1150,7 +1165,7 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
             ctx.title().step = 0x22;
         }
         0x22 => {
-            ctx.content_notice(NoticeOp::End);
+            ctx.notice(NoticeOp::End);
             for (_, name) in CONTENT_MESSAGES {
                 ctx.remove_messages(name);
             }
@@ -1220,13 +1235,19 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
                 return None;
             }
             let pos = ctx.title().pos;
-            if !matches!(pos, POS_LOAD..=3 | POS_CONFIG..=POS_EXIT) {
+            if !(POS_LOAD..=POS_EXIT).contains(&pos) {
                 report_unported(ctx.title(), &format!("main menu entry {pos}"));
                 return None;
             }
             if pos == POS_LOAD {
                 sequence::call(s, load_game::SEQUENCE, None, 0, false);
                 ctx.title().step = 0x2B;
+            } else if pos == POS_CONTINUE && ctx.title().cnt < NEW_GAME_WAIT {
+                ctx.title().cnt += 1;
+            } else if pos == POS_CONTINUE {
+                sequence::call(s, load_game::SEQUENCE_SUSPENDED, None, 0, false);
+                ctx.title().step = 0x2B;
+                movie::play(ctx, s, MOVIE_CONTINUE);
             } else if pos == POS_CONFIG {
                 ctx.fade().fade_in(0, 0, 0, CONFIG_FADE_IN);
                 ctx.play_menu_music(CONFIG_MUSIC);

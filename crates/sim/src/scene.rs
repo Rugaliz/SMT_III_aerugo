@@ -912,6 +912,15 @@ impl SceneState {
         }
     }
 
+    /// Put the player somewhere, turned half around as from a point.
+    pub fn place_player(&mut self, pos: [f32; 3], rot: [f32; 4]) {
+        let player = self.player;
+        if let Some(u) = player.and_then(|id| self.unit_mut(id)) {
+            (u.place.pos, u.place.rot) = (pos, quat_mul(quat_y(std::f32::consts::PI), rot));
+            u.place.scale = [1.0; 3];
+        }
+    }
+
     /// Put a unit at a point.
     pub fn place_unit(&mut self, unit: i32, point: i32) {
         let Some(&Object::Point(p)) = self.object(point) else {
@@ -1506,8 +1515,10 @@ pub fn add_player<C: SceneHost + ?Sized>(
     let (scene, view) = ctx.scene_view();
     let id = place_model(scene, view, bundle.into(), dir.into(), prefab.into());
     scene.player = Some(id);
-    let at = scene.search(point);
-    scene.place_unit(id, at);
+    if !point.is_empty() {
+        let at = scene.search(point);
+        scene.place_unit(id, at);
+    }
     if let Some(u) = scene.unit_mut(id) {
         u.light = Some(light);
     }

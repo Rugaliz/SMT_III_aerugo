@@ -1,4 +1,4 @@
-//! Loading a saved game: the list of saves, and going on from one.
+//! Loading a saved game: the list of saves, and going on from one; and going on from a suspended game.
 
 use std::rc::Rc;
 
@@ -7,10 +7,11 @@ use crate::field;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::save::{ENDINGS, Header, SLOTS, SaveFile};
 use crate::sequence::{self, CallData, SequenceHooks};
-use crate::title::{self, TitleHost, color_tag};
+use crate::title::{self, NoticeFile, NoticeOp, TitleHost, color_tag};
 
 /// The sequence, and the title's.
 pub const SEQUENCE: i32 = 3;
+pub const SEQUENCE_SUSPENDED: i32 = 5;
 /// The title comes back with its menu.
 const TITLE_MENU: i32 = 2;
 
@@ -46,6 +47,22 @@ const TABLES: [(&str, &str); 4] = [
     ("common", "SUSPENDNAME"),
     ("common_STEAM", "SAVE_STEAM"),
 ];
+/// A suspended game's field names, and what is between them and its place.
+const MIDDLE_MARK: &str = "SAVE_MIDDLEMARK";
+/// The place named like the terminal.
+const AT_TERMINAL: (i32, i32) = (0x2D, 0xB);
+/// Fields of the added labyrinth.
+const LABYRINTH_FIELDS: [i32; 2] = [0x3C, 0x3D];
+/// The message and the selection of going on from the suspended game, and its fade.
+const ASK_MESSAGE: i32 = 4;
+const ASK_SELECTION: i32 = 5;
+const ASK_FADE: u16 = 15;
+/// Messages about what a save needs that is not installed.
+const NO_EASIEST: i32 = 0;
+const NO_CHRONICLE: i32 = 1;
+const NO_MANIAX: i32 = 6;
+const NO_LABYRINTH: i32 = 7;
+const NOT_KOREAN: i32 = 8;
 const DIFFICULTIES: [&str; 4] =
     ["DDS3CONFIGHELP_L0016", "DDS3CONFIGHELP_L0017", "DDS3CONFIGHELP_L0018", "DDS3CONFIGHELP_L0019"];
 /// Longest time shown, in ticks; ticks of an hour and a minute.
@@ -80,11 +97,12 @@ pub struct Row {
 
 /// The screen.
 pub trait LoadView {
-    fn load(&mut self);
+    /// `suspended`: the screen of the suspended game.
+    fn load(&mut self, suspended: bool);
     fn unload(&mut self);
     fn set_title(&mut self, text: &str);
     /// Show the list with its rows' first animations.
-    fn show_list(&mut self, animations: &[i32; SLOTS]);
+    fn show_list(&mut self, animations: &[i32]);
     /// Show row `top` first.
     fn scroll_to(&mut self, top: i32);
     /// The row's animation has come to its end.
@@ -109,6 +127,8 @@ pub trait LoadHost: EventHost + TitleHost {
     fn saves(&self) -> Option<Rc<SaveFile>>;
     /// Downloadable content `n` is installed.
     fn downloaded(&self, n: i32) -> bool;
+    /// The text with a field's name.
+    fn field_name(&self, field: i32) -> Option<String>;
     fn language(&self) -> usize;
     /// The difficulty of the game just loaded.
     fn loaded_difficulty(&mut self, difficulty: i32);
@@ -122,6 +142,10 @@ enum Step {
     Headers,
     Select,
     Question,
+    /// Asked about the suspended game.
+    Ask,
+    /// Going on from it.
+    GoOn,
     Open,
     Read,
     Close,
@@ -148,10 +172,15 @@ enum Select {
     Cancelled,
     Language,
     LanguageShown,
+    /// Content is missing; the message.
+    Missing(i32),
+    MissingShown,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct LoadGame {
+    /// The suspended game's screen.
+    suspended: bool,
     step: Step,
     info: Info,
     select: Select,
@@ -175,8 +204,26 @@ pub fn hooks<C: LoadHost>() -> SequenceHooks<C> {
     SequenceHooks { start: Some(start::<C>), end: Some(end::<C>), check: Some(check::<C>) }
 }
 
+/// The hooks of the sequence going on from the suspended game.
+pub fn suspended_hooks<C: LoadHost>() -> SequenceHooks<C> {
+    SequenceHooks { start: Some(start_suspended::<C>), end: Some(end::<C>), check: Some(check::<C>) }
+}
+
 fn start<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>, _back: bool, _data: Option<CallData>) -> i32 {
-    *ctx.load_game() = LoadGame::default();
+    begin(ctx, s, false)
+}
+
+fn start_suspended<C: LoadHost>(
+    ctx: &mut C,
+    s: &mut Scheduler<C>,
+    _back: bool,
+    _data: Option<CallData>,
+) -> i32 {
+    begin(ctx, s, true)
+}
+
+fn begin<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>, suspended: bool) -> i32 {
+    *ctx.load_game() = LoadGame { suspended, ..LoadGame::default() };
     s.start(PROCESS, PRIORITY, 0, 0, Some(ProcessFn(run::<C>)), None, None);
     ctx.fade().fade_in(0, 0, 0, FADE_IN);
     1
@@ -198,6 +245,12 @@ fn end<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
         return 0;
     }
     ctx.global().set_flag(FLAG_LOADED);
+    if ctx.load_game().suspended {
+        if let Some(saves) = ctx.saves() {
+            field::call_place(ctx, s, &saves.suspended_at);
+        }
+        return 0;
+    }
     let slot = ctx.load_game().chosen.and_then(|c| ctx.saves()?.slot(c as usize).map(|s| s.terminal()));
     if let Some((small, terminal)) = slot {
         field::call_terminal(ctx, s, small, terminal);
@@ -209,6 +262,10 @@ fn end<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
 const FLAG_LOADED: i32 = 0xC0F;
 
 impl LoadGame {
+    fn rows(&self) -> i32 {
+        if self.suspended { 1 } else { SLOTS as i32 }
+    }
+
     fn header(&self, row: i32) -> Option<&Header> {
         self.headers.get(usize::try_from(row).ok()?)?.as_ref().filter(|h| h.play_time > 0)
     }
@@ -271,9 +328,15 @@ fn run<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<
         Step::Headers => read_header(ctx),
         Step::Select => choose(ctx, s),
         Step::Question => answer(ctx),
+        Step::Ask => answer_suspended(ctx),
+        Step::GoOn => ctx.load_game().step = Step::Open,
         Step::Open => {
-            let chosen = ctx.load_game().chosen.unwrap_or(0) as usize;
-            if let Some(slot) = ctx.saves().and_then(|f| f.slot(chosen).cloned()) {
+            let l = ctx.load_game();
+            let (chosen, suspended) = (l.chosen.unwrap_or(0) as usize, l.suspended);
+            let slot = ctx
+                .saves()
+                .and_then(|f| if suspended { f.suspended().cloned() } else { f.slot(chosen).cloned() });
+            if let Some(slot) = slot {
                 slot.restore(ctx.global());
                 ctx.loaded_difficulty(slot.header.difficulty);
             }
@@ -285,7 +348,8 @@ fn run<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<
             (l.info, l.step) = (Info::Loaded, Step::AnyKey);
         }
         Step::AnyKey => {
-            if ctx.pad_trigger(PAD_OK) || ctx.pad_trigger(PAD_CANCEL) {
+            // (The original empties the suspended game's place in the file; the port does not write it.)
+            if ctx.load_game().suspended || ctx.pad_trigger(PAD_OK) || ctx.pad_trigger(PAD_CANCEL) {
                 let l = ctx.load_game();
                 (l.info, l.drawn, l.loaded) = (Info::Nothing, false, true);
                 s.request_end(id);
@@ -303,6 +367,7 @@ fn run<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<
 
 /// The screen goes away.
 fn leave<C: LoadHost>(ctx: &mut C) {
+    ctx.notice(NoticeOp::End);
     ctx.load_view().unload();
     for (_, name) in TABLES {
         ctx.remove_messages(name);
@@ -316,7 +381,9 @@ fn first<C: LoadHost>(ctx: &mut C) {
     for (key, name) in TABLES {
         ctx.load_messages(key, name);
     }
-    ctx.load_view().load();
+    let suspended = ctx.load_game().suspended;
+    ctx.notice(NoticeOp::Open(if suspended { NoticeFile::Continue } else { NoticeFile::Load }));
+    ctx.load_view().load(suspended);
     let l = ctx.load_game();
     (l.info, l.step) = (Info::Checking, Step::Check);
 }
@@ -325,26 +392,31 @@ fn first<C: LoadHost>(ctx: &mut C) {
 fn read_header<C: LoadHost>(ctx: &mut C) {
     let file = ctx.saves();
     let l = ctx.load_game();
-    let i = l.headers.len();
-    l.headers.push(file.and_then(|f| f.slot(i).map(|s| s.header.clone())));
-    if l.headers.len() == SLOTS {
+    let (i, suspended) = (l.headers.len(), l.suspended);
+    let slot = |f: &SaveFile| if suspended { f.suspended().cloned() } else { f.slot(i).cloned() };
+    l.headers.push(file.and_then(|f| slot(&f)).map(|s| s.header));
+    if l.headers.len() as i32 == l.rows() {
         open_list(ctx);
     }
 }
 
 /// Choose from the list.
 fn open_list<C: LoadHost>(ctx: &mut C) {
-    let title = color_tag(&ctx.localize("MC_MSGSELECTLOADFILE"), 0);
-    ctx.load_view().set_title(&title);
+    if !ctx.load_game().suspended {
+        let title = color_tag(&ctx.localize("MC_MSGSELECTLOADFILE"), 0);
+        ctx.load_view().set_title(&title);
+    }
     let l = ctx.load_game();
     (l.info, l.select, l.drawn, l.step) = (Info::Nothing, Select::Choosing, false, Step::Select);
-    if l.chosen.is_none() {
+    if l.suspended {
+        l.chosen = Some(0);
+    } else if l.chosen.is_none() {
         l.chosen = Some(l.newest());
         l.follow();
     }
     if !l.list_shown {
         l.list_shown = true;
-        let mut animations = [0; SLOTS];
+        let mut animations = vec![0; l.rows() as usize];
         for (i, a) in animations.iter_mut().enumerate() {
             let place = i as i32 - l.top;
             *a = match l.header(i as i32) {
@@ -363,7 +435,9 @@ fn choose<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>) {
     let l = ctx.load_game();
     l.wait = (l.wait - 1).max(0);
     if l.select == Select::Choosing && l.wait == 0 && l.drawn {
-        move_cursor(ctx);
+        if !ctx.load_game().suspended {
+            move_cursor(ctx);
+        }
         if ctx.pad_trigger(PAD_OK) {
             let select = chosen(ctx);
             ctx.load_game().select = select;
@@ -376,6 +450,12 @@ fn choose<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>) {
         Select::Choosing => {}
         Select::Chosen => {
             ctx.load_game().info = Info::Nothing;
+            if ctx.load_game().suspended {
+                ctx.play_se(SE_OK);
+                ctx.notice(NoticeOp::Ask(ASK_MESSAGE, ASK_SELECTION, SE_LOAD));
+                ctx.load_game().step = Step::Ask;
+                return;
+            }
             if ctx.load_game().chosen_header().is_none() {
                 ctx.play_se(SE_NO);
                 return open_list(ctx);
@@ -395,6 +475,16 @@ fn choose<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>) {
                 (l.info, l.select) = (Info::Nothing, Select::Chosen);
                 ctx.load_view().set_lines(&[]);
                 ctx.load_view().set_window_shown(false);
+            }
+        }
+        Select::Missing(message) => {
+            ctx.notice(NoticeOp::Start(message));
+            ctx.load_game().select = Select::MissingShown;
+        }
+        Select::MissingShown => {
+            if ctx.notice(NoticeOp::Update).is_some() {
+                ctx.notice(NoticeOp::Close);
+                ctx.load_game().select = Select::Choosing;
             }
         }
         Select::Language => {
@@ -427,9 +517,8 @@ fn move_cursor<C: LoadHost>(ctx: &mut C) {
 
 /// What choosing the row leads to.
 fn chosen<C: LoadHost>(ctx: &mut C) -> Select {
-    if let Some(n) = missing_content(ctx) {
-        log::warn!("the save needs downloadable content {n}; its message is not ported");
-        return Select::Choosing;
+    if let Some(message) = missing_content(ctx) {
+        return Select::Missing(message);
     }
     let language = ctx.language();
     let other = ctx.load_game().chosen_header().is_some_and(|h| {
@@ -440,19 +529,38 @@ fn chosen<C: LoadHost>(ctx: &mut C) -> Select {
     if other { Select::Language } else { Select::Chosen }
 }
 
-/// The downloadable content the chosen save needs.
+/// The message about downloadable content the chosen save needs.
 fn missing_content<C: LoadHost>(ctx: &mut C) -> Option<i32> {
     let h = ctx.load_game().chosen_header()?.clone();
+    let suspended = ctx.load_game().suspended;
     let korean = ctx.language() as i32 == title::LANGUAGE_ID_KOREAN;
+    let at = ctx.saves().map_or(0, |f| f.suspended_at.field);
     let labyrinth = match h.small_terminal {
+        _ if suspended => LABYRINTH_FIELDS.contains(&at),
         false => matches!(h.terminal, 0x20 | 0x21),
         true => matches!(h.terminal, 0x3E | 0x3F),
     };
-    let needs = [(h.difficulty == 0, 1), (h.story == 1, 2), (h.story == 2, 9), (labyrinth, 10)];
-    if h.story == 2 && korean {
-        return Some(9);
+    let missing = |n: i32| !ctx.downloaded(n);
+    let checks = [
+        (h.difficulty == 0 && missing(1), NO_EASIEST),
+        (h.story == 1 && missing(2), NO_CHRONICLE),
+        (h.story == 2 && korean, NOT_KOREAN),
+        (h.story == 2 && missing(9), NO_MANIAX),
+        (labyrinth && missing(10), NO_LABYRINTH),
+    ];
+    checks.into_iter().find(|c| c.0).map(|c| c.1)
+}
+
+/// Whether to go on from the suspended game.
+fn answer_suspended<C: LoadHost>(ctx: &mut C) {
+    let Some(answer) = ctx.notice(NoticeOp::Update) else { return };
+    ctx.notice(NoticeOp::Close);
+    if answer == 0 {
+        ctx.fade().fade_out(0, 0, 0, ASK_FADE);
+        ctx.load_game().step = Step::GoOn;
+    } else {
+        open_list(ctx);
     }
-    needs.into_iter().find(|&(needed, n)| needed && !ctx.downloaded(n)).map(|(_, n)| n)
 }
 
 fn answer<C: LoadHost>(ctx: &mut C) {
@@ -491,7 +599,7 @@ fn answered<C: LoadHost>(ctx: &mut C, yes: bool) {
 fn draw<C: LoadHost>(ctx: &mut C) {
     let l = ctx.load_game();
     if !l.drawn && l.list_shown {
-        let last = (l.top + ROWS - 1) as usize;
+        let last = (l.top + ROWS).min(l.rows()) as usize - 1;
         if ctx.load_view().row_ready(last) {
             ctx.load_game().drawn = true;
         }
@@ -514,7 +622,8 @@ fn draw_rows<C: LoadHost>(ctx: &mut C) {
         ctx.load_view().set_row_cursor(marked as usize, false);
         ctx.load_view().scroll_to(top);
     }
-    for i in top..top + ROWS {
+    let rows = ctx.load_game().rows();
+    for i in top..(top + ROWS).min(rows) {
         let selected = i == chosen;
         let row = i as usize;
         let header = ctx.load_game().header(i).cloned();
@@ -535,7 +644,30 @@ fn draw_rows<C: LoadHost>(ctx: &mut C) {
     }
 }
 
-fn row_data<C: LoadHost>(ctx: &C, h: &Header, selected: bool) -> Row {
+/// Where the suspended game is, on its screen; not for the place named like the terminal.
+fn suspended_place<C: LoadHost>(ctx: &mut C) -> Option<String> {
+    if !ctx.load_game().suspended {
+        return None;
+    }
+    let saves = ctx.saves()?;
+    let at = &saves.suspended_at;
+    if (at.field, at.name) == AT_TERMINAL {
+        return None;
+    }
+    let field =
+        ctx.field_name(at.field).filter(|n| !n.is_empty()).map_or_else(String::new, |n| ctx.localize(&n));
+    let area = match at.name {
+        1.. => ctx.localize(&format!("AREA{:02}_L{:04}", at.field, at.name)),
+        _ => String::new(),
+    };
+    if area.is_empty() || area == field {
+        return Some(field);
+    }
+    Some(format!("{field}{}{area}", ctx.localize(MIDDLE_MARK)))
+}
+
+fn row_data<C: LoadHost>(ctx: &mut C, h: &Header, selected: bool) -> Row {
+    let at = suspended_place(ctx);
     let text = |id: &str| color_tag(&ctx.localize(id), usize::from(selected));
     let time = h.play_time.min(LONGEST);
     let laps = h.clears.max(-1) + 1;
@@ -547,7 +679,11 @@ fn row_data<C: LoadHost>(ctx: &C, h: &Header, selected: bool) -> Row {
         false => None,
     };
     Row {
-        place: if h.cleared { String::new() } else { text(&format!("{place}_L{:04}", h.terminal)) },
+        place: match at {
+            _ if h.cleared => String::new(),
+            Some(name) => color_tag(&name, usize::from(selected)),
+            None => text(&format!("{place}_L{:04}", h.terminal)),
+        },
         level: (!h.cleared).then(|| (h.level & 0xFF).min(HIGHEST_LEVEL)),
         hours: time / HOUR,
         minutes: time % HOUR / MINUTE,
@@ -563,8 +699,11 @@ fn row_data<C: LoadHost>(ctx: &C, h: &Header, selected: bool) -> Row {
 }
 
 fn draw_info<C: LoadHost>(ctx: &mut C) -> bool {
-    let (line, id) = match ctx.load_game().info {
+    let info = ctx.load_game().info;
+    let (line, id) = match info {
         Info::Nothing => return false,
+        // The suspended game's screen tells nothing else.
+        i if ctx.load_game().suspended && i != Info::Language => return false,
         Info::Checking => (0, "MC_MSGNOWCHECKING"),
         Info::Loaded => (0, "MC_MSGLOADDONE"),
         Info::Language => (1, "MC_MSGLANGUAGE"),

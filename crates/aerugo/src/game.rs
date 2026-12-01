@@ -21,7 +21,7 @@ use aerugo_sim::script_process::ScriptProcessHost;
 use aerugo_sim::sequence::{self, SequenceHooks, SequenceHost};
 use aerugo_sim::settings::{self, Settings};
 use aerugo_sim::sound::{self, SoundBackend, Sounds};
-use aerugo_sim::title::{self, NoticeOp, Title, TitleHost, TitleView};
+use aerugo_sim::title::{self, NoticeFile, NoticeOp, Title, TitleHost, TitleView};
 use aerugo_sim::walk::WalkInput;
 use aerugo_sim::{Fade, FadeHost, Kernel, KernelHost, ProcessHost, Rng};
 
@@ -49,6 +49,8 @@ const BOOT_SEED: u32 = 0x1234_5678;
 const DIFFICULTY_NUMBER: u32 = 9;
 /// Where terminals are.
 const TERMINALS_BUNDLE: &str = "f_bin";
+/// The names of fields.
+const FIELD_NAMES: &str = "dds3data/fld/f/bin/fldnamedata_ja.asset";
 const TERMINALS: &str = "dds3data/fld/f/bin/fldhitdata.asset";
 /// The sequence entered at boot.
 const BOOT_SEQUENCE: i32 = 2;
@@ -113,9 +115,9 @@ pub struct Game {
     pub exit_requested: bool,
     /// Texts that are not in the message tables, once asked for.
     fixed_texts: Option<Option<FixedTexts>>,
-    /// Downloadable contents whose message was shown, and the window of these messages.
+    /// Downloadable contents whose message was shown, and the menus' message window.
     pub contents_seen: Vec<i32>,
-    content_notice: Notice,
+    notice: Notice,
     /// The player wants to see the store.
     pub store_requested: bool,
     /// The saved games.
@@ -191,7 +193,7 @@ impl Game {
             exit_requested: false,
             fixed_texts: None,
             contents_seen: Vec::new(),
-            content_notice: Notice::default(),
+            notice: Notice::default(),
             store_requested: false,
             saves: None,
             screens,
@@ -594,6 +596,7 @@ impl SequenceHost for Game {
             credits::SEQUENCE => Some(credits::hooks()),
             config::SEQUENCE => Some(config::hooks()),
             load_game::SEQUENCE => Some(load_game::hooks()),
+            load_game::SEQUENCE_SUSPENDED => Some(load_game::suspended_hooks()),
             mode_select::SEQUENCE => Some(mode_select::hooks()),
             event::SEQUENCE => Some(event::hooks()),
             field::SEQUENCE => Some(field::hooks()),
@@ -659,8 +662,7 @@ impl TitleHost for Game {
         self.ui_shown
     }
     fn suspend_data_exists(&self) -> bool {
-        // Saved games are not read yet.
-        false
+        self.saves.as_ref().is_some_and(|s| s.suspended().is_some())
     }
     fn fixed_text(&mut self, n: usize) -> String {
         self.fixed(|t| t.get(n)).unwrap_or_default()
@@ -680,25 +682,31 @@ impl TitleHost for Game {
     fn store_content_seen(&mut self) {
         self.store_kept();
     }
-    fn content_notice(&mut self, op: NoticeOp) -> bool {
-        let mut notice = self.content_notice;
+    fn notice(&mut self, op: NoticeOp) -> Option<i32> {
+        let mut notice = self.notice;
         let done = match op {
-            NoticeOp::Open => {
-                let data = self.fixed(FixedTexts::content_messages).unwrap_or_default();
+            NoticeOp::Open(file) => {
+                let label = match file {
+                    NoticeFile::Content => "msg_dlc_difficulty",
+                    NoticeFile::Load => "msg_load_error1",
+                    NoticeFile::Continue => "msg_suspend_error1",
+                };
+                let data = self.fixed(|t| t.messages(label)).unwrap_or_default();
                 notice.open(data, &mut self.message_manager);
-                true
+                Some(0)
             }
-            NoticeOp::Start(n) => self.with_messages(|m, env| {
-                notice.start(n, m, env);
-                true
-            }),
-            NoticeOp::Update => self.with_messages(|m, env| notice.update(m, env)),
-            NoticeOp::End => self.with_messages(|m, env| {
-                notice.end(m, env);
-                true
+            op => self.with_messages(|m, env| {
+                match op {
+                    NoticeOp::Start(n) => notice.start(n, m, env),
+                    NoticeOp::Ask(n, selection, sound) => notice.ask(n, selection, sound, m, env),
+                    NoticeOp::Update => return notice.update(m, env),
+                    NoticeOp::Close => notice.close(m, env),
+                    _ => notice.end(m, env),
+                }
+                Some(0)
             }),
         };
-        self.content_notice = notice;
+        self.notice = notice;
         done
     }
     fn open_store(&mut self) {
@@ -786,6 +794,11 @@ impl LoadHost for Game {
     }
     fn language(&self) -> usize {
         self.language as usize
+    }
+    fn field_name(&self, field: i32) -> Option<String> {
+        let names = self.assets.borrow_mut().object(TERMINALS_BUNDLE, FIELD_NAMES);
+        let names = names.inspect_err(|e| log::error!("field names: {e:#}")).ok()?;
+        names["_fldFieldNameTbl"].get(usize::try_from(field).ok()?)?.as_str().map(str::to_string)
     }
     fn loaded_difficulty(&mut self, difficulty: i32) {
         self.settings.set_difficulty(difficulty);

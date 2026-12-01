@@ -8,6 +8,7 @@ use aerugo_ui::{NodeId, Sprite, load_sprites};
 use crate::title_view::TitleScreens;
 
 const PREFAB: &str = "saveUI";
+const PREFAB_SUSPENDED: &str = "continueUI";
 const PREFAB_BUNDLE: &str = "common";
 const PREFAB_DIR: &str = "dds3data/UI";
 
@@ -180,8 +181,9 @@ impl TitleScreens {
 }
 
 impl LoadView for TitleScreens {
-    fn load(&mut self) {
-        let Some(root) = self.instantiate(PREFAB_BUNDLE, PREFAB_DIR, PREFAB) else { return };
+    fn load(&mut self, suspended: bool) {
+        let name = if suspended { PREFAB_SUSPENDED } else { PREFAB };
+        let Some(root) = self.instantiate(PREFAB_BUNDLE, PREFAB_DIR, name) else { return };
         let mut sprites = Vec::new();
         if let Some((bundle, path)) = language_texture(DIGITS_TEXTURE, self.language()) {
             let mut a = self.assets.borrow_mut();
@@ -205,7 +207,7 @@ impl LoadView for TitleScreens {
         }
     }
 
-    fn show_list(&mut self, animations: &[i32; SLOTS]) {
+    fn show_list(&mut self, animations: &[i32]) {
         if let Some(n) = self.load_node(LIST) {
             self.ui.set_active(n, true);
         }

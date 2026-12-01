@@ -15,10 +15,8 @@ const ENTRY_BYTES: usize = 8;
 /// How many there are; in another version of the game the numbers are others.
 const COUNT: usize = 35171;
 
-/// The content messages: their size, the first one's label and where it is, and a message file's mark.
-const CONTENT_BYTES: usize = 0x518;
-const CONTENT_LABEL: &[u8] = b"msg_dlc_difficulty\0";
-const CONTENT_LABEL_AT: usize = 0x90;
+/// A message file's mark, where it is, and how far at most the first label is from it.
+const MESSAGE_HEADER: usize = 0x100;
 const MESSAGE_MARK: &[u8] = b"MSG1";
 const MESSAGE_MARK_AT: usize = 8;
 
@@ -61,12 +59,15 @@ impl FixedTexts {
         Ok(t)
     }
 
-    /// The messages about new downloadable content: a message file among the data.
-    pub fn content_messages(&self) -> Result<Vec<u8>> {
-        let label = self.data.windows(CONTENT_LABEL.len()).position(|w| w == CONTENT_LABEL);
-        let start = label.and_then(|l| l.checked_sub(CONTENT_LABEL_AT)).context("no content messages")?;
-        let d = self.data.get(start..start + CONTENT_BYTES).context("content messages cut short")?;
-        ensure!(d[MESSAGE_MARK_AT..].starts_with(MESSAGE_MARK), "content messages of another version");
+    /// The message file among the data whose first message is labelled `label`.
+    pub fn messages(&self, label: &str) -> Result<Vec<u8>> {
+        let want = format!("{label}\0");
+        let found = self.data.windows(want.len()).position(|w| w == want.as_bytes());
+        let label = found.with_context(|| format!("no messages {want:?}"))?;
+        let from = label.saturating_sub(MESSAGE_HEADER);
+        let mark = self.data[from..label].windows(MESSAGE_MARK.len()).rposition(|w| w == MESSAGE_MARK);
+        let start = mark.and_then(|m| (from + m).checked_sub(MESSAGE_MARK_AT)).context("no message file")?;
+        let d = self.data.get(start..start + self.at(start + 4)?).context("message file cut short")?;
         Ok(d.to_vec())
     }
 

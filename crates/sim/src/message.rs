@@ -427,6 +427,8 @@ impl Instance {
 /// The message system.
 #[derive(Debug)]
 pub struct MessageManager {
+    /// Sound of choosing the first answer.
+    yes_sound: Option<u32>,
     slots: Vec<Option<Instance>>,
     pub windows: [TalkWindow; WINDOW_COUNT],
     /// The choice windows (windows 2 and 5).
@@ -450,6 +452,7 @@ pub struct MessageManager {
 impl Default for MessageManager {
     fn default() -> Self {
         Self {
+            yes_sound: None,
             slots: vec![None; SLOT_COUNT],
             windows: [TalkWindow::default(); WINDOW_COUNT],
             choices: [ChoiceWindow::default(); 2],
@@ -1392,7 +1395,8 @@ impl MessageManager {
         }
         if input.ok {
             // Mouse decisions are not ported: a pad or keyboard decision is always valid.
-            env.sounds.push(SE_DECIDE);
+            let yes = self.yes_sound.filter(|_| self.inst(handle).is_some_and(|i| i.select.select == 0));
+            env.sounds.push(yes.unwrap_or(SE_DECIDE));
             return true;
         }
         let cancel = self.inst(handle).and_then(|i| Some((i.select.cancel?, i.select.mask, i.select.select)));
@@ -1489,10 +1493,15 @@ enum NoticeStep {
     Shown,
     Read,
     Closing,
+    /// A selection is shown after the message, and an answer chosen.
+    Asking(i32),
+    Answering(i32),
 }
 
 /// The window's type.
 const NOTICE_WINDOW: i32 = 2;
+/// The answer cancelling picks.
+const ANSWER_NO: i32 = 1;
 
 impl Notice {
     /// Take a window for the messages of `data`, unless there is one.
@@ -1512,9 +1521,28 @@ impl Notice {
         self.step = NoticeStep::Shown;
     }
 
-    /// One tick. True once the message is gone.
-    pub fn update(&mut self, m: &mut MessageManager, env: &mut MessageEnv) -> bool {
-        let Some(h) = self.handle else { return true };
+    /// Show a message that stays, then have an answer of selection `selection` chosen; the first answer has its
+    /// own sound.
+    pub fn ask(
+        &mut self,
+        n: i32,
+        selection: i32,
+        yes_sound: u32,
+        m: &mut MessageManager,
+        env: &mut MessageEnv,
+    ) {
+        let Some(h) = self.handle else { return };
+        if let Some(i) = m.inst(h) {
+            i.stat |= END_MESSAGE | KEEP_CURSOR;
+        }
+        m.yes_sound = Some(yes_sound);
+        self.start(n, m, env);
+        self.step = NoticeStep::Asking(selection);
+    }
+
+    /// One tick. The answer, or 0 once a message is gone.
+    pub fn update(&mut self, m: &mut MessageManager, env: &mut MessageEnv) -> Option<i32> {
+        let Some(h) = self.handle else { return Some(0) };
         match self.step {
             NoticeStep::Idle => {}
             NoticeStep::Shown => {
@@ -1523,14 +1551,29 @@ impl Notice {
                 }
             }
             NoticeStep::Read => self.step = NoticeStep::Closing,
-            NoticeStep::Closing => {
-                self.close(m, env);
+            NoticeStep::Closing => self.close(m, env),
+            NoticeStep::Asking(selection) => {
+                if m.phase(h).is_none_or(|p| p < 0) {
+                    m.set_select_key(h, PAD_CANCEL as i32, ANSWER_NO);
+                    if let Some(i) = m.inst(h) {
+                        (i.select.phase, i.select.select) = (0, 0);
+                    }
+                    self.step = NoticeStep::Answering(selection);
+                }
+            }
+            NoticeStep::Answering(selection) => {
+                if let Some(answer) = m.select_command(h, selection, env) {
+                    m.yes_sound = None;
+                    self.step = NoticeStep::Idle;
+                    return Some(answer);
+                }
             }
         }
-        self.step == NoticeStep::Idle
+        (self.step == NoticeStep::Idle).then_some(0)
     }
 
-    fn close(&mut self, m: &mut MessageManager, env: &mut MessageEnv) {
+    /// The message goes; the window is kept.
+    pub fn close(&mut self, m: &mut MessageManager, env: &mut MessageEnv) {
         let Some(h) = self.handle else { return };
         m.close(h, env.view);
         m.release_message(h, false, env.view);

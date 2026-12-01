@@ -401,8 +401,8 @@ impl TitleHost for Ctx {
     }
     fn set_content_seen(&mut self, _: i32) {}
     fn store_content_seen(&mut self) {}
-    fn content_notice(&mut self, _: crate::title::NoticeOp) -> bool {
-        true
+    fn notice(&mut self, _: crate::title::NoticeOp) -> Option<i32> {
+        Some(0)
     }
     fn open_store(&mut self) {}
     fn play_menu_music(&mut self, _: &str) {}

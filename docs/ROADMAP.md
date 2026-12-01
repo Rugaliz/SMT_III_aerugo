@@ -36,7 +36,8 @@
 - [x] Exit, license information, localization credits
 - [x] Settings: six tabs, key bindings, kept between runs
 - [x] Downloadable contents: the store, messages about new contents
-- [ ] Other menu entries' actions (continue), pointer input, button guide
+- [x] Continue: the suspended game
+- [ ] Pointer input, button guide
 - [x] Sliced (nine-slice) images
 - [x] Per-language textures on interface images
 - [ ] Per-controller textures and button icons

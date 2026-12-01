@@ -93,10 +93,44 @@ pub struct Slot {
     data: Vec<u8>,
 }
 
+/// Where a game was suspended.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Place {
+    pub field: i32,
+    pub area: i32,
+    /// Music number.
+    pub music: i32,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub camera: u8,
+    pub camera_mode: u8,
+    /// Name of the place in the field.
+    pub name: i32,
+}
+
+impl Place {
+    fn read(d: &[u8]) -> Self {
+        let f = |at: usize| f32::from_bits(u32_at(d, at));
+        Self {
+            field: i32_at(d, 0),
+            area: i32_at(d, 4),
+            music: i32_at(d, 12),
+            pos: [f(20), f(24), f(28)],
+            rot: [f(36), f(40), f(44), f(48)],
+            camera: d[52],
+            camera_mode: d[61],
+            name: i32_at(d, 53),
+        }
+    }
+}
+
 /// A save file. `Debug` shows the slots' headers.
 #[derive(Clone)]
 pub struct SaveFile {
     slots: Vec<Slot>,
+    /// The suspended game, and where the player was.
+    suspended: Slot,
+    pub suspended_at: Place,
     /// Downloadable contents whose message was shown.
     pub contents: Vec<i32>,
 }
@@ -154,12 +188,13 @@ impl SaveFile {
             data.push(rest.get(..n).context("save file too short")?.to_vec());
             start += n;
         }
-        data.truncate(SLOTS);
+        let addition = d.get(start..start + ADDITION_BYTES).context("save file too short")?;
+        let suspended_at = Place::read(addition);
         start += ADDITION_BYTES;
         let seen = |i: usize| d.get(start + i).is_some_and(|&b| b != 0);
         let contents = CONTENT_FLAGS.into_iter().filter(|c| seen(c.1)).map(|c| c.0).collect();
         start += SYSTEM_BYTES;
-        let slots = data
+        let mut slots: Vec<Slot> = data
             .into_iter()
             .enumerate()
             .map(|(i, data)| {
@@ -167,11 +202,17 @@ impl SaveFile {
                 Slot { header: Header::read(&data, extra), data }
             })
             .collect();
-        Ok(Self { slots, contents })
+        let suspended = slots.pop().context("save file too short")?;
+        Ok(Self { slots, suspended, suspended_at, contents })
     }
 
     pub fn slot(&self, i: usize) -> Option<&Slot> {
         self.slots.get(i)
+    }
+
+    /// The suspended game, if there is one.
+    pub fn suspended(&self) -> Option<&Slot> {
+        Some(&self.suspended).filter(|s| s.header.play_time > 0)
     }
 }
 
@@ -289,5 +330,23 @@ mod tests {
         assert!(SaveFile::parse(&d).is_err());
         assert!(SaveFile::parse(&sample_bytes()[..1000]).is_err());
         assert!(SaveFile::open(&sample_bytes()[..1024]).is_err());
+    }
+
+    #[test]
+    fn suspended_game() {
+        let mut d = sample_bytes();
+        assert!(SaveFile::parse(&d).unwrap().suspended().is_none());
+        let s = 4 + SLOTS * SLOT_BYTES;
+        d[s + at::PLAY_TIME] = 9;
+        let a = s + SLOT_BYTES;
+        d[a] = 11;
+        d[a + 4] = 1;
+        d[a + 24..a + 28].copy_from_slice(&2.5f32.to_le_bytes());
+        d[a + 53] = 7;
+        d[a + 61] = 3;
+        let f = SaveFile::parse(&d).unwrap();
+        assert_eq!(f.suspended().unwrap().header.play_time, 9);
+        let p = &f.suspended_at;
+        assert_eq!((p.field, p.area, p.pos[1], p.name, p.camera_mode), (11, 1, 2.5, 7, 3));
     }
 }

@@ -11,6 +11,7 @@ use crate::ground::{self, Area, Touch};
 use crate::input::Check;
 use crate::overview::Overview;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
+use crate::save::Place;
 use crate::scene::{self, FieldModel, OwnLight};
 use crate::scene_files::FieldObjects;
 use crate::script::Script;
@@ -86,13 +87,15 @@ const PROMPT_PROCESS: &str = "Prompt";
 const PROMPT_PRIORITY: u32 = 0x2B0B;
 
 /// Where to enter a field.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
     pub field: i32,
     pub area: i32,
     pub point: String,
     pub camera_mode: u8,
     pub camera: String,
+    /// Where the player stands, if not at the point.
+    pub place: Option<([f32; 3], [f32; 4])>,
 }
 
 /// The field.
@@ -356,6 +359,7 @@ fn go_through<C: ScriptProcessHost>(
         point: door.point.clone(),
         camera_mode: door.camera_mode,
         camera: door.camera.clone(),
+        place: None,
     };
     call(s, entry);
 }
@@ -382,6 +386,25 @@ pub fn call_terminal<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, small: boo
     };
     ctx.field().area = 1;
     go_through(ctx, s, number, &door, field);
+}
+
+/// Go on where a game was suspended.
+pub fn call_place<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, at: &Place) {
+    let loaded = ctx.field().loaded;
+    *ctx.field() = FieldState { loaded, ..FieldState::default() };
+    if at.music != 0 {
+        ctx.field().music = at.music;
+    }
+    ctx.load_event_bundle(&key(at.field));
+    let entry = Entry {
+        field: at.field,
+        area: at.area,
+        point: String::new(),
+        camera_mode: at.camera_mode,
+        camera: format!("01cam_{:02}", at.camera),
+        place: Some((at.pos, at.rot)),
+    };
+    call(s, entry);
 }
 
 /// Start the event a door leads to; the field goes on after it.
@@ -1190,6 +1213,9 @@ fn enter<C: EventHost>(ctx: &mut C) {
     let point = ctx.field().entry.point.clone();
     let dir = if overview { MARK_DIR.to_string() } else { format!("charactor/f/{prefab}") };
     scene::add_player(ctx, PLAYER_BUNDLE, &dir, prefab, &point, light);
+    if let Some((pos, rot)) = ctx.field().entry.place {
+        ctx.scene().place_player(pos, rot);
+    }
     ctx.scene().overview = overview;
     set_sky(ctx, sky, 0);
     let doors = load_doors(ctx, field);
@@ -1209,6 +1235,7 @@ fn enter<C: EventHost>(ctx: &mut C) {
     log::debug!("{} collision faces", collision.face_count());
     let scene = ctx.scene();
     let Some((pos, heading)) = scene.player_unit().map(|u| (u.place.pos, u.heading())) else { return };
+    log::debug!("player at {pos:?}, heading {heading}");
     if overview {
         let o = Overview::new(collision, pos, std::mem::take(&mut ctx.field().arriving));
         let scene = ctx.scene();
