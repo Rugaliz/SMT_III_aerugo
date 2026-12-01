@@ -561,6 +561,11 @@ impl Sounds {
         }
     }
 
+    /// Voices are English.
+    pub fn english(&self) -> bool {
+        self.english
+    }
+
     pub fn voices_on(&self) -> bool {
         self.voices_on
     }

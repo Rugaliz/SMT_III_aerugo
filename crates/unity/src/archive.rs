@@ -24,6 +24,8 @@ pub struct Archive {
     pub bundle: Bundle,
     /// AssetBundle `m_Container` entries: asset path → object.
     pub container: Vec<(String, ObjRef)>,
+    /// Names of the bundles its objects refer to.
+    pub dependencies: Vec<String>,
     /// For loose files: type trees they are saved without, and their folder.
     loose: Option<(TypeTreeRegistry, PathBuf)>,
 }
@@ -94,7 +96,7 @@ impl Archive {
     pub fn open(path: &Path) -> Result<Self> {
         let raw = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
         let bundle = Bundle::parse(&raw)?;
-        let mut container = Vec::new();
+        let (mut container, mut dependencies) = (Vec::new(), Vec::new());
         for (node, n) in bundle.nodes.iter().enumerate() {
             if n.flags & SERIALIZED == 0 {
                 continue;
@@ -107,6 +109,8 @@ impl Archive {
                 let tree = sf.tree(o).context("AssetBundle without type tree")?;
                 let v = ValueReader::new(tree, sf.object_bytes(o)?, sf.big_endian, ReadOpts::default())
                     .read_root()?;
+                let names = v["m_Dependencies"].as_array().into_iter().flatten();
+                dependencies.extend(names.filter_map(|d| d.as_str().map(str::to_string)));
                 for c in v["m_Container"].as_array().into_iter().flatten() {
                     if let (Some(p), Some(id)) =
                         (c["first"].as_str(), c["second"]["asset"]["m_PathID"].as_i64())
@@ -116,7 +120,7 @@ impl Archive {
                 }
             }
         }
-        Ok(Self { bundle, container, loose: None })
+        Ok(Self { bundle, container, dependencies, loose: None })
     }
 
     /// Open the serialized files `names` of folder `dir` together, reading what they are saved without (type
@@ -139,7 +143,12 @@ impl Archive {
             data.extend_from_slice(&d);
         }
         let bundle = Bundle { format: 0, unity_version: String::new(), flags: 0, nodes, data };
-        Ok(Self { bundle, container: Vec::new(), loose: Some((reg, dir.to_path_buf())) })
+        Ok(Self {
+            bundle,
+            container: Vec::new(),
+            dependencies: Vec::new(),
+            loose: Some((reg, dir.to_path_buf())),
+        })
     }
 
     pub fn serialized(&self, node: usize) -> Result<SerializedFile<'_>> {

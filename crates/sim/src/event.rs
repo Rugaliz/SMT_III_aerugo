@@ -206,7 +206,6 @@ fn special_load_step<C: EventHost>(ctx: &mut C) -> bool {
                 return false;
             }
             ctx.load_event_text(&key, &format!("E{event:03}"));
-            log::info!("event {event}: event voices are not ported yet");
             let e = ctx.event();
             e.special_index += 1;
             if e.special_index >= e.special.len() {

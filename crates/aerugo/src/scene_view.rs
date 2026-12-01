@@ -6,14 +6,14 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use aerugo_gfx::{
-    Bloom, DepthOfField, Gfx, Sampling, SceneFrame, SceneVertex, ScreenBlur, SkyFilter, SurfaceDraw,
+    Bloom, Caster, DepthOfField, Gfx, Sampling, SceneFrame, SceneVertex, ScreenBlur, SkyFilter, SurfaceDraw,
     SurfaceParams, SurfaceState, TextureId,
 };
 use aerugo_scene::generated::{DISTORTION_SIZE, TOON_SIZE, distortion_texture, toon_texture};
 use aerugo_scene::math::{Mat4, quat_euler, quat_mul, quat_y};
 use aerugo_scene::model::TextureRef;
 use aerugo_scene::{Material, Model, ModelInstance};
-use aerugo_sim::scene::{self, FieldModel, SceneState, SceneView, Unit};
+use aerugo_sim::scene::{self, FieldModel, SceneState, SceneView, Shadow, Unit};
 use aerugo_unity::{ObjRef, Texture2D, TextureFormat};
 use anyhow::{Context, Result};
 
@@ -57,6 +57,11 @@ const SKY_ROWS_PER_SCREEN: f32 = 1080.0 / 155.0;
 /// The filter's colors are brightened when drawn, and again when shown.
 const SKY_BRIGHTEN: f32 = 1.1;
 const SKY_COLOR_SCALE: f32 = (0.501_960_8 + 0.5) * 1.5;
+/// Where shadows begin, and how far over the ground they reach before they fade.
+const SHADOW_NEAR: f32 = 0.2;
+const GROUND: f32 = 0.5;
+/// The part of a unit's name of its skin.
+const SKIN: &str = "_skin";
 /// Sky filter blend mode: added to the screen.
 const SKY_ADD: i32 = 1;
 
@@ -96,6 +101,7 @@ struct Builder<'a> {
     /// For surfaces drawn flat over the others (the overview's).
     over: Option<Mat4>,
     camera: [f32; 3],
+    shadow: Option<(Shadow, Mat4)>,
     scene: &'a SceneState,
 }
 
@@ -129,7 +135,12 @@ impl SceneScreen {
     fn load(&self, bundle: &str, dir: &str, prefab: &str) -> Result<ModelInstance> {
         let path = format!("Assets/AssetBundle/AssetData/{dir}/{prefab}.prefab");
         let mut assets = self.assets.borrow_mut();
-        let model = Model::load(assets.bundle(bundle)?, &path)?;
+        let ar = assets.shared_bundle(bundle)?;
+        let mut others = |file: &str| {
+            let (bundle, node) = assets.bundle_of(file)?;
+            Some((assets.shared_bundle(&bundle).ok()?, node))
+        };
+        let model = Model::load(&ar, &path, &mut others)?;
         Ok(ModelInstance::new(Rc::new(model)))
     }
 
@@ -179,10 +190,8 @@ impl SceneScreen {
 
     fn read_texture(&self, r: &TextureRef) -> Result<Texture2D> {
         let mut assets = self.assets.borrow_mut();
-        let (bundle, node) = assets
-            .opened_file(&r.file)
-            .map(|(b, n)| (b.to_string(), n))
-            .with_context(|| format!("file {} is not open", r.file))?;
+        let (bundle, node) =
+            assets.bundle_of(&r.file).with_context(|| format!("file {} is not open", r.file))?;
         assets.bundle(&bundle)?.texture2d(ObjRef { node, path_id: r.path_id })
     }
 
@@ -272,11 +281,15 @@ impl SceneScreen {
             }
             m
         });
-        let mut b =
-            Builder { frame, order: Vec::new(), view, view_proj: proj.mul(&view), over, camera: pos, scene };
+        let shadow = scene.shadow(alpha).filter(|_| gfx.draws_shadows());
+        let shadow = shadow.map(|s| (s, shadow_view_proj(&s)));
+        frame.shadow_view_proj = shadow.map(|s| s.1.c);
+        let view_proj = proj.mul(&view);
+        let mut b = Builder { frame, order: Vec::new(), view, view_proj, over, camera: pos, shadow, scene };
         let (light, dir, ambient) = (scene.light_color.now, scene.light_dir.now, scene.ambient.now);
         if let Some(mut f) = self.field.take() {
-            let l = Lighting { color: light, dir, ambient, ramp: 0.0, start: 0.0, field: true };
+            let color = light.map(|v| v * scene::field_light(scene.event).0);
+            let l = Lighting { color, dir, ambient, ramp: 0.0, start: 0.0, field: true };
             self.add_model(gfx, &mut b, &mut f, l, None, None);
             self.field = Some(f);
         }
@@ -298,12 +311,13 @@ impl SceneScreen {
                     light: 1.0,
                     ambient: 1.0,
                 });
+                let o = scene.unit_lighting(u, centre(&m.instance, u.place.pos));
                 let mut l = Lighting {
-                    color: light.map(|v| v * t.light),
-                    dir,
-                    ambient: ambient.map(|v| v * t.ambient),
-                    ramp: t.ramp,
-                    start: t.start,
+                    color: o.color.map(|v| v * t.light),
+                    dir: o.dir,
+                    ambient: o.ambient.map(|v| v * t.ambient),
+                    ramp: t.ramp + o.ramp,
+                    start: t.start + o.start,
                     field: false,
                 };
                 if let Some(o) = u.light {
@@ -344,7 +358,8 @@ impl SceneScreen {
             log::warn!("sky filter blend mode {mode} is not ported");
             return None;
         }
-        let colors = self.sky_colors(index)?;
+        let part = scene::sky_colors(scene.event);
+        let colors = self.sky_colors(index)?.map(|c| c.map(|v| (i32::from(v) * part / 100) as u8));
         // The offset dims both the filter's picture and how strongly it is shown.
         let k = (1.0 + 2.0 * offset as f32 / 255.0).clamp(0.0, 1.0);
         Some(SkyFilter {
@@ -416,6 +431,7 @@ impl SceneScreen {
                 dst: float("_DstBlend", 0.0) as i32,
                 op: float("_BlendOp", 0.0) as i32,
                 depth_write: float("_ZWrite", 1.0) != 0.0,
+                shadowed: light.field && b.shadow.is_some(),
             };
             let mut queue = material.queue;
             let mut params = params(material, light, b);
@@ -452,6 +468,8 @@ impl SceneScreen {
                 params,
                 state,
                 textures: [main, self.toon, ramp],
+                caster: (!light.field)
+                    .then_some(Caster { see_through: material.see_through, front_only: material.cut_out }),
             });
         }
     }
@@ -483,6 +501,13 @@ fn vec4(v: [f32; 3], w: f32) -> [f32; 4] {
     [v[0], v[1], v[2], w]
 }
 
+/// Where placed lights see a unit, in the scene's units: its skin, or where it stands.
+fn centre(m: &ModelInstance, pos: [f32; 3]) -> [f32; 3] {
+    let Some(skin) = m.model.nodes.iter().position(|n| n.name.contains(SKIN)) else { return pos };
+    let [x, y, z] = m.world()[skin].point([0.0; 3]);
+    [x * UNIT, -y * UNIT, z * UNIT]
+}
+
 /// A material's shader parameters in this light.
 fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
     let f = |n: &str, d: f32| m.float(n).unwrap_or(d);
@@ -494,6 +519,9 @@ fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
     let mut fog_color = scene.fog_color.now.map(|v| v * 255.0 / BYTE_ONE);
     if light.field && fog_color == [0.0; 3] {
         fog_color = [0.01; 3];
+    }
+    if light.field {
+        fog_color = fog_color.map(|v| v * scene::field_light(scene.event).1);
     }
     let [_, fog_min, fog_near, _] = scene.fog.now;
     let fog = [0.0, fog_near.max(FOG_NEAR_LIMIT) / 10.0, (256.0 - fog_min) / BYTE_ONE, f("_Use_FogOff", 0.0)];
@@ -545,7 +573,21 @@ fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
             f("_Ramp1BlendPower", 100.0),
         ],
         all: [f("_all_r", 1.0), f("_all_g", 1.0), f("_all_b", 1.0), 1.0],
+        shadow_view_proj: b.shadow.map_or([[0.0; 4]; 4], |s| s.1.c),
+        shadow: b.shadow.map_or([0.0; 4], |(s, _)| {
+            [s.strength, s.fades, f32::from(u8::from(s.in_front)), s.ground / -UNIT + GROUND]
+        }),
+        shadow_clip: b.shadow.map_or([0.0; 4], |(s, _)| {
+            let (sin, cos) = s.turn[1].to_radians().sin_cos();
+            [s.caster[0] / UNIT, s.caster[1] / UNIT, sin, cos]
+        }),
     }
+}
+
+/// Where a shadow is cast from.
+fn shadow_view_proj(s: &Shadow) -> Mat4 {
+    let turn = quat_mul(quat_y(s.turn[1]), quat_euler([s.turn[0], 0.0, 0.0], 0));
+    Mat4::orthographic(s.size, 1.0, SHADOW_NEAR, s.far).mul(&Mat4::view(s.pos, turn))
 }
 
 /// The screen effects as the renderer takes them.
@@ -647,6 +689,32 @@ impl SceneView for SceneScreen {
         for (_, a) in &mut u.instance.animators {
             a.change(0, &format!("{motion:02}"), blend);
         }
+    }
+
+    fn motion_frame(&self, id: i32, motion: i32) -> Option<i32> {
+        let name = format!("{motion:02}");
+        let mut states = self.units.get(&id)?.instance.animators.iter();
+        let (time, length, loops) = states.find_map(|(_, a)| a.settled_in(0, &name))?;
+        let frames = (length * aerugo_sim::GAME_TICK_HZ as f32) as i32;
+        if frames == 0 {
+            return None;
+        }
+        Some(if loops || time < 1.0 { (time * frames as f32) as i32 % frames } else { frames - 1 })
+    }
+
+    fn play_group(&mut self, id: i32, group: usize, motion: Option<i32>, blend: f32) {
+        let Some(u) = self.units.get_mut(&id) else { return };
+        let name = motion.map_or("default".to_string(), |m| format!("{group:02}_{m:02}"));
+        for (_, a) in &mut u.instance.animators {
+            if a.has_state(group, &name) {
+                a.cross_fade(group, &name, blend);
+            }
+        }
+    }
+
+    fn group_ended(&self, id: i32, group: usize) -> bool {
+        let Some(u) = self.units.get(&id) else { return false };
+        u.instance.animators.iter().any(|(_, a)| a.normalized_time(group).is_some_and(|t| t >= 1.0))
     }
 
     fn motion_ended(&self, id: i32) -> bool {

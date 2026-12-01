@@ -26,8 +26,12 @@ fn name_at(d: &[u8], o: usize) -> Result<String> {
 }
 
 /// Kinds of event pack items.
+pub const PACK_FIELD_MODEL: u32 = 2;
 pub const PACK_FIELD_OBJECTS: u32 = 3;
 pub const PACK_UNIT: u32 = 5;
+pub const PACK_MOTION_SOUNDS: u32 = 6;
+/// Bytes of a motion's sound.
+const MOTION_SOUND_BYTES: usize = 16;
 
 /// One item of an event pack.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,8 +39,12 @@ pub struct PackItem {
     pub kind: u32,
     pub id: u32,
     pub name: String,
+    /// The item it belongs to, and its own number there.
+    pub link: u32,
+    pub number: u32,
     offset: usize,
     size: usize,
+    count: usize,
 }
 
 /// An event pack: a table of items (fields, units, texts) and their data.
@@ -55,26 +63,41 @@ impl EventPack {
         for i in 0..n {
             let o = 0x20 + 0x20 * i;
             let f = |k: usize| u32_at(&data, o + 4 * k);
-            let (kind, size, offset, id, name) = (f(0)?, f(1)?, f(3)?, f(4)?, f(6)?);
+            let (kind, size, count, offset) = (f(0)?, f(1)?, f(2)?, f(3)?);
+            let (id, link, name, number) = (f(4)?, f(5)?, f(6)?, f(7)?);
             // The first kind is the name table.
             if kind == 0 {
                 names = offset as usize;
             }
-            raw.push((kind, size as usize, offset as usize, id, name));
+            raw.push((kind, [size, count, offset].map(|v| v as usize), id, link, name, number));
         }
         let mut items = Vec::new();
-        for (kind, size, offset, id, name) in raw {
+        for (kind, [size, count, offset], id, link, name, number) in raw {
             let name = match name {
                 u32::MAX => String::new(),
                 n => name_at(&data, names + 0x20 * n as usize)?,
             };
-            items.push(PackItem { kind, id, name, offset, size });
+            items.push(PackItem { kind, id, name, link, number, offset, size, count });
         }
         Ok(Self { data, items })
     }
 
     pub fn item(&self, kind: u32, id: u32) -> Option<&PackItem> {
         self.items.iter().find(|i| i.kind == kind && i.id == id)
+    }
+
+    /// The sounds of unit `id`'s motions: motion, frame and sound.
+    pub fn motion_sounds(&self, id: u32) -> Vec<(i32, i32, i32)> {
+        let items = self.items.iter().filter(|i| i.kind == PACK_MOTION_SOUNDS && i.link == id);
+        let sound = |i: &PackItem, n: usize| {
+            let o = i.offset + n * MOTION_SOUND_BYTES;
+            Some((
+                i.number as i32,
+                u32_at(&self.data, o).ok()? as i32,
+                u32_at(&self.data, o + 4).ok()? as i32,
+            ))
+        };
+        items.flat_map(|i| (0..i.count).filter_map(move |n| sound(i, n))).collect()
     }
 
     pub fn bytes(&self, item: &PackItem) -> Option<&[u8]> {
@@ -93,8 +116,8 @@ pub struct ListEntry {
 }
 
 /// Kinds of list entries.
-pub const LIST_UNIT: u32 = 4;
 pub const LIST_FIELD: u32 = 10;
+pub const LIST_LIPS: u32 = 13;
 
 /// The asset list (UTF-16 lines of comma-separated fields).
 pub fn parse_list(data: &[u8]) -> Vec<ListEntry> {
@@ -235,6 +258,7 @@ const TABLE_CAMERAS: u32 = 4;
 const TABLE_EVENTS: u32 = 6;
 const TABLE_PATHS: u32 = 9;
 const TABLE_POINTS: u32 = 10;
+const TABLE_LIGHTS: u32 = 12;
 const RECORD: usize = 0x24;
 /// Kinds of points: one with an area.
 const POINT_AREA: u32 = 1;
@@ -244,6 +268,48 @@ const FACE_CORNERS: usize = 0x0C;
 const TRACK_POS: u32 = 0;
 const TRACK_ROT: u32 = 2;
 const TRACK_FOVY: u32 = 4;
+
+/// A placed light: the distances up to which it shines fully and at all, how soft it makes shading, its color and
+/// the ambient color.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldLight {
+    pub place: Placement,
+    pub inside: f32,
+    pub outside: f32,
+    pub soften: f32,
+    pub bias: f32,
+    pub color: [f32; 3],
+    pub ambient: [f32; 3],
+}
+
+/// The lights of a field's model file.
+pub fn parse_lights(d: &[u8]) -> Result<Vec<FieldLight>> {
+    ensure!(d.get(4..8) == Some(b"FLD1"), "not a field model file");
+    let (tables, at) = (u32_at(d, 0x14)? as usize, u32_at(d, 0x18)? as usize);
+    let mut out = Vec::new();
+    for t in 0..tables {
+        let o = at + 12 * t;
+        let (kind, count, start) = (u32_at(d, o)?, u32_at(d, o + 4)? as usize, u32_at(d, o + 8)? as usize);
+        if kind != TABLE_LIGHTS {
+            continue;
+        }
+        for i in 0..count {
+            let r = start + RECORD * i;
+            let data = u32_at(d, r + 0x20)? as usize;
+            let f = |i: usize| f32_at(d, data + 4 * i);
+            out.push(FieldLight {
+                place: FieldObjects::placement(d, r)?,
+                inside: f(3)?,
+                outside: f(4)?,
+                soften: f(5)?,
+                bias: f(6)?,
+                color: [f(7)?, f(8)?, f(9)?],
+                ambient: [f(10)?, f(11)?, f(12)?],
+            });
+        }
+    }
+    Ok(out)
+}
 
 impl FieldObjects {
     pub fn parse(d: &[u8]) -> Result<Self> {
@@ -381,6 +447,29 @@ impl FieldObjects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lights_of_field_models() {
+        let mut d = vec![0u8; 0x140];
+        let mut put = |o: usize, v: &[u32]| {
+            for (i, x) in v.iter().enumerate() {
+                d[o + 4 * i..o + 4 * i + 4].copy_from_slice(&x.to_le_bytes());
+            }
+        };
+        put(4, &[u32::from_le_bytes(*b"FLD1")]);
+        put(0x14, &[1, 0x40]);
+        put(0x40, &[TABLE_LIGHTS, 1, 0x60]);
+        put(0x68, &[0xA0]);
+        put(0x70, &[0xB0]);
+        put(0x80, &[0xE0]);
+        put(0xA0, &[u32::from_le_bytes(*b"lig1")]);
+        put(0xB0, &[1.0f32, 2.0, 3.0].map(f32::to_bits));
+        put(0xEC, &[10.0f32, 20.0, 11.0, 0.0, 0.9, 0.8, 0.7, 0.3, 0.2, 0.1].map(f32::to_bits));
+        let l = &parse_lights(&d).unwrap()[0];
+        assert_eq!((l.place.name.as_str(), l.place.pos), ("lig1", [1.0, 2.0, 3.0]));
+        assert_eq!((l.inside, l.outside, l.soften, l.bias), (10.0, 20.0, 11.0, 0.0));
+        assert_eq!((l.color, l.ambient), ([0.9, 0.8, 0.7], [0.3, 0.2, 0.1]));
+    }
 
     #[test]
     fn tracks_are_linear_and_hold_at_their_ends() {

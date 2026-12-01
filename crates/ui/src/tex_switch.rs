@@ -25,6 +25,12 @@ const DEFAULT_SUFFIX: &str = "_ja.";
 /// Minimum width given to a laid-out image after its sprite is replaced.
 const SWITCHED_MIN_WIDTH: f32 = 48.0;
 
+/// A node's local position on each axis by language, where it depends on it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LanguagePosition {
+    pub axes: [Option<[f32; 8]>; 2],
+}
+
 /// The bundle and container path of `tex_path`'s version for language `lang` (without controller variants).
 pub fn language_texture(tex_path: &str, lang: usize) -> Option<(String, String)> {
     if tex_path.is_empty() {
@@ -39,7 +45,7 @@ pub fn language_texture(tex_path: &str, lang: usize) -> Option<(String, String)>
 }
 
 impl UiTree {
-    /// Apply the texture switches of the objects below `root` for language `lang`; `load` gives the sprites of
+    /// Apply the texture switches and positions of the objects below `root` for language `lang`; `load` gives the sprites of
     /// a texture (bundle, container path).
     pub fn switch_textures(
         &mut self,
@@ -50,6 +56,15 @@ impl UiTree {
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
             stack.extend(self.node(id).children.iter().copied());
+            if let Some(l) = self.node(id).language_position.clone() {
+                let mut p = self.local_position(id);
+                for (p, axis) in p.iter_mut().zip(&l.axes) {
+                    if let Some(&v) = axis.as_ref().and_then(|a| a.get(lang)) {
+                        *p = v;
+                    }
+                }
+                self.set_local_position(id, p);
+            }
             let Some(sw) = self.node(id).tex_switch.clone() else { continue };
             if sw.button_icon || sw.per_controller {
                 log::debug!("{}: controller-specific textures are not supported yet", self.node(id).name);

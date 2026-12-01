@@ -83,7 +83,14 @@ impl Names {
 
     /// Store the player's nickname.
     pub fn set_nickname(&mut self, nick: &[u16]) {
-        self.people[0].nick = nick.to_vec();
+        self.set_nickname_of(0, nick);
+    }
+
+    /// Store person `who`'s nickname.
+    pub fn set_nickname_of(&mut self, who: usize, nick: &[u16]) {
+        if let Some(p) = self.people.get_mut(who) {
+            p.nick = nick.to_vec();
+        }
     }
 
     /// The text of person `who`'s name in the game's `language`.

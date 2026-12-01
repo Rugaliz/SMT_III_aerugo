@@ -9,7 +9,9 @@ const DOORS: usize = 256;
 const DOOR_BYTES: usize = 100;
 const NAME_BYTES: usize = 12;
 
-/// How a door is used: by returning from an event or battle.
+/// How a door is used: by arriving at a terminal.
+pub const DOOR_TERMINAL: u8 = 7;
+/// By returning from an event or battle.
 pub const DOOR_AFTER_EVENT: u8 = 8;
 /// Doors walked through, and those that are something else.
 pub const DOOR: u8 = 1;
@@ -32,7 +34,8 @@ pub struct Door {
     /// The area it is in and the name of its point.
     pub from: i16,
     pub name: String,
-    /// The event it continues from; for other doors, how their two leaves move.
+    /// The event it continues from; at terminals their kind and number; for other doors, how their two leaves
+    /// move.
     pub event: i16,
     pub leaves: i16,
     /// The sound of its opening.

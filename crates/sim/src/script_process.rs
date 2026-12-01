@@ -107,6 +107,16 @@ mod cmd {
     pub const DISTORTION_AREA: u16 = 241;
     pub const DISTORTION_ON: u16 = 242;
     pub const UNIT_SHADOW_OFF: u16 = 292;
+    pub const UNIT_POSITION: u16 = 121;
+    pub const UNIT_ROTATION: u16 = 122;
+    pub const GROUP_MOTION: u16 = 149;
+    pub const UNIT_LIGHT: u16 = 174;
+    pub const PAUSE_PATH: u16 = 183;
+    pub const RESUME_PATH: u16 = 184;
+    pub const LINK_LIGHT: u16 = 196;
+    pub const UNIT_SHADOW: u16 = 221;
+    pub const LIPS: u16 = 351;
+    pub const SET_LIPS: u16 = 357;
     pub const SKY_BLUR_ON: u16 = 293;
     pub const FILTER: u16 = 301;
     pub const FILTER_COLOR: u16 = 302;
@@ -247,7 +257,10 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
             *v = work.int_arg(self, n);
         }
         match index {
-            cmd::LOAD_PACK => scene::load_pack(self.ctx, i[0]),
+            cmd::LOAD_PACK => {
+                let english = self.ctx.sounds().0.english();
+                scene::load_pack(self.ctx, i[0], english);
+            }
             cmd::SHOW_FIELD => scene::load_field(self.ctx, i[0], i[1]),
             cmd::REMOVE_FIELD => scene::clear_field(self.ctx),
             cmd::ADD_UNIT => {
@@ -269,6 +282,34 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
             cmd::HIDE_UNIT => self.ctx.scene().show_unit(i[0], false),
             cmd::WAIT_MOTION => self.ctx.scene().set_wait_motion(i[0], i[1]),
             cmd::MOTION => self.ctx.scene().start_motion(i[0], i[1], i[2], i[3], i[4]),
+            cmd::UNIT_POSITION => {
+                let v = self.floats(work, 1);
+                self.ctx.scene().set_unit_pos(i[0], v);
+            }
+            cmd::UNIT_ROTATION => {
+                let v = self.floats(work, 1);
+                self.ctx.scene().set_unit_rot(i[0], v);
+            }
+            cmd::GROUP_MOTION => {
+                let mode = work.int_arg(self, 5);
+                self.ctx.scene().start_group(i[0], i[1], i[2], i[3] + i[4], mode);
+            }
+            cmd::UNIT_LIGHT => self.ctx.scene().light_unit(i[0]),
+            cmd::UNIT_SHADOW => self.ctx.scene().shade_unit(i[0]),
+            cmd::PAUSE_PATH => self.ctx.scene().pause_path(i[0], true),
+            cmd::RESUME_PATH => self.ctx.scene().pause_path(i[0], false),
+            cmd::LIPS => self.ctx.scene().set_lips(i[0], i[1], i[2], true),
+            cmd::SET_LIPS => self.ctx.scene().set_lips(i[0], i[1], i[2], false),
+            cmd::LINK_LIGHT => {
+                if i[1] != 0 {
+                    log::warn!("gradual changes of light are not ported");
+                }
+                self.ctx.scene().link_light(i[0], i[2]);
+            }
+            cmd::SOFTEN => {
+                let [soften, bias] = self.floats(work, 1);
+                self.ctx.scene().set_soften(i[0], soften, bias);
+            }
             cmd::FADE_UNIT => {
                 let alpha = work.float_arg(self, 2);
                 self.ctx.scene().fade_unit(i[0], i[1], alpha);
@@ -328,7 +369,7 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
             cmd::FILTER_OFF => self.ctx.scene().effects.filter_off(i[0]),
             // Toon softness is the units' own in the events ported so far; unit shadows and the sky's blur are
             // not ported.
-            cmd::SOFTEN | cmd::UNIT_SHADOW_OFF | cmd::SKY_BLUR_ON => {}
+            cmd::UNIT_SHADOW_OFF | cmd::SKY_BLUR_ON => {}
             _ => return false,
         }
         true

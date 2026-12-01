@@ -56,6 +56,18 @@ Rendering is not capped: present mode MAILBOX, then IMMEDIATE, or FIFO with `--v
 
 ## Display
 
+The 3D scene is drawn with several samples per pixel (`--msaa`, 4 by default; the original offers 2)
+and resolved before the screen effects. Cut-out images (hair, fences) turn their alpha into sample coverage, so
+their edges are smoothed as well.
+Textures are filtered anisotropically (`--anisotropy`, 16 by default), with blended mip levels; the original filters
+almost all of them bilinearly, from the nearest mip level.
+
+## Shadows
+
+As in the original, one light from above draws all characters into a 512x512 image, without depth; the field's
+surfaces are darkened by it. A geometry shader decides by whole triangles where the shadow may fall: in front of
+the caster, on surfaces that face the light, and fading away from the ground's height.
+
 The swapchain follows the window size at any aspect ratio. Screens built from the game's own layouts keep
 their design area and extend to the sides on wider displays.
 

@@ -1,7 +1,8 @@
 //! The game's asset bundles, opened on first use.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use aerugo_ui::Prefab;
 use aerugo_unity::{Archive, ReadOpts};
@@ -15,7 +16,7 @@ const SCENE_FILES: [&str; 3] = [SCENE, "sharedassets1.assets", "globalgamemanage
 pub struct Assets {
     game: PathBuf,
     dir: PathBuf,
-    bundles: HashMap<String, Archive>,
+    bundles: HashMap<String, Rc<Archive>>,
 }
 
 impl Assets {
@@ -36,16 +37,34 @@ impl Assets {
     pub fn bundle(&mut self, name: &str) -> Result<&Archive> {
         if !self.bundles.contains_key(name) {
             let ar = Archive::open(&self.dir.join(name)).with_context(|| format!("bundle {name}"))?;
-            self.bundles.insert(name.to_string(), ar);
+            self.bundles.insert(name.to_string(), Rc::new(ar));
         }
         Ok(&self.bundles[name])
     }
 
-    /// The opened bundle holding serialized file `file`, and the file's index in it.
-    pub fn opened_file(&self, file: &str) -> Option<(&str, usize)> {
-        self.bundles.iter().find_map(|(name, ar)| {
-            ar.bundle.nodes.iter().position(|n| n.path == file).map(|node| (name.as_str(), node))
-        })
+    /// Bundle `name`, to keep.
+    pub fn shared_bundle(&mut self, name: &str) -> Result<Rc<Archive>> {
+        self.bundle(name)?;
+        Ok(self.bundles[name].clone())
+    }
+
+    /// The bundle holding serialized file `file`, and the file's index in it: one that is open, or one that those
+    /// refer to.
+    pub fn bundle_of(&mut self, file: &str) -> Option<(String, usize)> {
+        let node = |ar: &Archive| ar.bundle.nodes.iter().position(|n| n.path == file);
+        if let Some(found) = self.bundles.iter().find_map(|(name, ar)| Some((name.clone(), node(ar)?))) {
+            return Some(found);
+        }
+        let names: BTreeSet<String> = self.bundles.values().flat_map(|ar| ar.dependencies.clone()).collect();
+        for name in names {
+            if self.bundles.contains_key(&name) {
+                continue;
+            }
+            if let Some(n) = self.bundle(&name).inspect_err(|e| log::warn!("{e:#}")).ok().and_then(node) {
+                return Some((name, n));
+            }
+        }
+        None
     }
 
     /// The bytes of file `path` (as stored, e.g. `dds3data/event/e601/e601.bf.bytes`) in bundle `bundle`.
@@ -78,12 +97,27 @@ impl Assets {
         ar.container.iter().find(|(p, _)| p.to_lowercase() == want).map(|(_, r)| *r)
     }
 
+    /// The object stored as file `path` (with its extension) in bundle `bundle`.
+    pub fn object(&mut self, bundle: &str, path: &str) -> Result<serde_json::Value> {
+        let want = format!("assets/assetbundle/assetdata/{path}").to_lowercase();
+        let ar = self.bundle(bundle)?;
+        let found = ar.container.iter().find(|(p, _)| p.to_lowercase() == want);
+        let (_, r) = found.with_context(|| format!("no file {path} in bundle {bundle}"))?;
+        let opts = ReadOpts { max_array: usize::MAX, max_bytes: 0, max_string: usize::MAX };
+        Ok(ar.read(*r, opts)?.1)
+    }
+
+    /// Downloadable content `n` is installed. (The original also asks the store for it.)
+    pub fn downloaded(&self, n: i32) -> bool {
+        self.game.join(format!("dlc/{n}")).is_dir()
+    }
+
     /// The object at `path` of the game's scene (its parents' names first, from the canvas on).
     pub fn scene_prefab(&mut self, path: &[&str]) -> Result<Prefab> {
         if !self.bundles.contains_key(SCENE) {
             let dir = self.game.join("smt3hd_Data");
             let ar = Archive::loose(&dir, &SCENE_FILES, self.bundle("common")?).context("scene")?;
-            self.bundles.insert(SCENE.to_string(), ar);
+            self.bundles.insert(SCENE.to_string(), Rc::new(ar));
         }
         Prefab::load_scene_object(&self.bundles[SCENE], SCENE, 0, path)
     }

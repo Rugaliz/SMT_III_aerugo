@@ -4,16 +4,18 @@ use aerugo_sim::event::{self, EventHost, EventState};
 use aerugo_sim::field::{self, FieldHost, FieldState, FieldView};
 use aerugo_sim::global::{GlobalHost, GlobalWork};
 use aerugo_sim::input::{self, Check, Keyboard, PadState};
+use aerugo_sim::load_game::{self, LoadGame, LoadHost, LoadView};
 use aerugo_sim::message::{self, MessageEnv, MessageHost, MessageInput, MessageManager, MessageVoices};
 use aerugo_sim::message_text::{self, TextContext};
 use aerugo_sim::mode_select::{self, GameStateOp, ModeSelect, ModeSelectHost, ModeSelectView};
 use aerugo_sim::movie::{MovieBackend, MovieHost, MovieManager};
 use aerugo_sim::name_entry::{NameEntry, NameEntryHost, NameEntryView};
 use aerugo_sim::names::{NameKind, Names};
+use aerugo_sim::save::SaveFile;
 use aerugo_sim::scene::{SceneHost, SceneState, SceneView};
 use aerugo_sim::script_process::ScriptProcessHost;
 use aerugo_sim::sequence::{self, SequenceHooks, SequenceHost};
-use aerugo_sim::sound::{SoundBackend, Sounds};
+use aerugo_sim::sound::{self, SoundBackend, Sounds};
 use aerugo_sim::title::{self, Title, TitleHost, TitleView};
 use aerugo_sim::walk::WalkInput;
 use aerugo_sim::{Fade, FadeHost, Kernel, KernelHost, ProcessHost, Rng};
@@ -35,6 +37,9 @@ use crate::title_view::TitleScreens;
 
 /// Seed of the game's random generator at boot.
 const BOOT_SEED: u32 = 0x1234_5678;
+/// Where terminals are.
+const TERMINALS_BUNDLE: &str = "f_bin";
+const TERMINALS: &str = "dds3data/fld/f/bin/fldhitdata.asset";
 /// The sequence entered at boot.
 const BOOT_SEQUENCE: i32 = 2;
 
@@ -86,6 +91,9 @@ pub struct Game {
     pub fade: Fade,
     pub title: Title,
     pub mode_select: ModeSelect,
+    pub load_game: LoadGame,
+    /// The saved games.
+    pub saves: Option<Rc<SaveFile>>,
     pub screens: TitleScreens,
     pub movie: MovieManager,
     pub movies: MoviePlayer,
@@ -148,6 +156,8 @@ impl Game {
             fade: Fade::new(),
             title: Title::default(),
             mode_select: ModeSelect::default(),
+            load_game: LoadGame::default(),
+            saves: None,
             screens,
             movie: MovieManager::new(),
             movies,
@@ -185,6 +195,16 @@ impl Game {
         input::pad_check(pad, &self.keyboard, &self.keys, button, 0, check)
     }
 
+    /// Load the slot to start from instead of the title, for development: `AERUGO_SLOT=<number from 1>`. Its
+    /// terminal.
+    fn start_slot(&mut self) -> Option<(bool, i32)> {
+        let n: usize = std::env::var("AERUGO_SLOT").ok()?.parse().ok()?;
+        let saves = self.saves.clone()?;
+        let slot = saves.slot(n.checked_sub(1)?)?;
+        slot.restore(&mut self.global);
+        Some(slot.terminal())
+    }
+
     /// Start the system processes, seed the random generator and enter the first sequence.
     pub fn boot(&mut self, kernel: &mut Kernel<Game>) {
         let s = &mut kernel.scheduler;
@@ -195,9 +215,10 @@ impl Game {
         message::start_processes(s);
         self.rng.seed(BOOT_SEED);
         sequence::init(s);
-        match start_place() {
-            Some(entry) => field::call(s, entry),
-            None => sequence::call(s, BOOT_SEQUENCE, None, 0, false),
+        match (start_place(), self.start_slot()) {
+            (Some(entry), _) => field::call(s, entry),
+            (_, Some((small, terminal))) => field::call_terminal(self, s, small, terminal),
+            _ => sequence::call(s, BOOT_SEQUENCE, None, 0, false),
         }
     }
 }
@@ -229,7 +250,17 @@ impl KernelHost for Game {
         let speaking = self.message_manager.is_speaking(self.sounds.voice_playing());
         self.sounds.update(&mut self.game_sound, speaking);
         self.game_sound.update();
+        let english = self.sounds.english();
+        for e in std::mem::take(&mut self.message_manager.lip_events) {
+            self.scene.lip_event(&e, english, &mut self.scene_screen);
+        }
+        self.scene.speech = self.message_manager.speech(self.sounds.voice_playing());
         self.scene.tick(&mut self.scene_screen);
+        for n in std::mem::take(&mut self.scene.sounds) {
+            if let Some(n) = sound::event_sound(self.scene.event, n) {
+                self.sounds.play_effect(&mut self.game_sound, n);
+            }
+        }
         self.scene_screen.tick(&self.scene);
     }
 }
@@ -240,6 +271,13 @@ impl FieldHost for Game {
     }
     fn field(&mut self) -> &mut FieldState {
         &mut self.field
+    }
+    fn terminal_field(&mut self, small: bool, terminal: i32) -> Option<i32> {
+        let data = self.assets.borrow_mut().object(TERMINALS_BUNDLE, TERMINALS);
+        let data = data.inspect_err(|e| log::error!("terminals: {e:#}")).ok()?;
+        let list = &data[if small { "_fldSaveSml" } else { "_fldSaveNml" }];
+        let field = list.get(usize::try_from(terminal).ok()?)?["_fld"].as_i64()?;
+        i32::try_from(field).ok()
     }
     fn walk_input(&self) -> WalkInput {
         use input::button;
@@ -482,6 +520,7 @@ impl SequenceHost for Game {
     fn sequence(&self, number: i32) -> Option<SequenceHooks<Self>> {
         match number {
             2 => Some(title::hooks()),
+            load_game::SEQUENCE => Some(load_game::hooks()),
             mode_select::SEQUENCE => Some(mode_select::hooks()),
             event::SEQUENCE => Some(event::hooks()),
             field::SEQUENCE => Some(field::hooks()),
@@ -531,11 +570,10 @@ impl TitleHost for Game {
         self.language.group()
     }
     fn dlc2_installed(&self) -> bool {
-        // Downloadable content detection is not implemented: none is installed.
-        false
+        self.assets.borrow().downloaded(2)
     }
     fn dlc9_installed(&self) -> bool {
-        false
+        self.assets.borrow().downloaded(9)
     }
     fn sound_fade_out(&mut self, id: u32) {
         self.sounds.fade_out_music(&mut self.game_sound, id as i32);
@@ -552,8 +590,26 @@ impl TitleHost for Game {
         false
     }
     fn dlc_message_pending(&mut self) -> bool {
-        // Downloadable content detection is not implemented: none is installed.
+        // What was installed before is not remembered yet: nothing is new.
         false
+    }
+}
+
+impl LoadHost for Game {
+    fn load_game(&mut self) -> &mut LoadGame {
+        &mut self.load_game
+    }
+    fn load_view(&mut self) -> &mut dyn LoadView {
+        &mut self.screens
+    }
+    fn saves(&self) -> Option<Rc<SaveFile>> {
+        self.saves.clone()
+    }
+    fn downloaded(&self, n: i32) -> bool {
+        self.assets.borrow().downloaded(n)
+    }
+    fn language(&self) -> usize {
+        self.language as usize
     }
 }
 
@@ -565,8 +621,7 @@ impl ModeSelectHost for Game {
         &mut self.screens
     }
     fn dlc1_installed(&self) -> bool {
-        // Downloadable content detection is not implemented: none is installed.
-        false
+        self.assets.borrow().downloaded(1)
     }
     fn load_bundle(&mut self, name: &str) {
         // The bundle serves the opening event, which is not ported: only remember the request.

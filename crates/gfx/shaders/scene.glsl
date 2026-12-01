@@ -22,4 +22,7 @@ layout(set = 0, binding = 0, std140) uniform Surface {
     vec4 ramp_color;    // w: layer on
     vec4 ramp_st;
     vec4 ramp;          // rotation in degrees, uv set, blend mode, power
+    mat4 shadow_view_proj;
+    vec4 shadow;        // strength, fading with height, only in front, ground height
+    vec4 shadow_clip;   // where the caster stands (x, z), the way the shadow falls (x, z)
 } s;

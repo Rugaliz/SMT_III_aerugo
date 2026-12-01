@@ -3,6 +3,7 @@
 //!
 //! All vertices are in world space and written anew each frame (port design: scenes are small).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use aerugo_unity::Texture2D;
@@ -50,6 +51,9 @@ pub struct SurfaceParams {
     pub ramp_color: [f32; 4],
     pub ramp_st: [f32; 4],
     pub ramp: [f32; 4],
+    pub shadow_view_proj: [[f32; 4]; 4],
+    pub shadow: [f32; 4],
+    pub shadow_clip: [f32; 4],
 }
 
 /// How a surface is rasterized and blended. Blend factors and the operation use the assets' numbers.
@@ -63,6 +67,17 @@ pub struct SurfaceState {
     pub dst: i32,
     pub op: i32,
     pub depth_write: bool,
+    /// Characters' shadows fall on it.
+    pub shadowed: bool,
+}
+
+/// How a surface casts a shadow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Caster {
+    /// As dense as its image's alpha.
+    pub see_through: bool,
+    /// Only its front casts one.
+    pub front_only: bool,
 }
 
 /// One surface.
@@ -75,6 +90,7 @@ pub struct SurfaceDraw {
     pub state: SurfaceState,
     /// Main texture and toon ramps (white where missing).
     pub textures: [Option<TextureId>; 3],
+    pub caster: Option<Caster>,
 }
 
 /// Depth of field.
@@ -150,6 +166,8 @@ pub struct SkyFilter {
 pub struct SceneFrame {
     pub vertices: Vec<SceneVertex>,
     pub draws: Vec<SurfaceDraw>,
+    /// Where shadows are cast from, if they are.
+    pub shadow_view_proj: Option<[[f32; 4]; 4]>,
     /// Near and far plane of the projection.
     pub depth_range: [f32; 2],
     pub depth_of_field: Option<DepthOfField>,
@@ -176,6 +194,10 @@ pub struct Sampling {
 
 const HDR: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
+const ONE: vk::SampleCountFlags = vk::SampleCountFlags::TYPE_1;
+/// The characters' shadows.
+const SHADOW: vk::Format = vk::Format::R8G8B8A8_UNORM;
+const SHADOW_SIZE: u32 = 512;
 const COC: vk::Format = vk::Format::R8_UNORM;
 const ACCUMULATED: vk::Format = vk::Format::R8G8B8A8_UNORM;
 /// The bloom pyramid has at most this many levels.
@@ -183,6 +205,7 @@ const MAX_BLOOM_LEVELS: usize = 16;
 /// Post-pass parameter block: `vec4[48]`.
 const POST_VEC4S: usize = 48;
 const PARAM_BYTES: u64 = 768;
+/// Descriptor sets of one pool.
 const MAX_SETS: u32 = 512;
 
 struct Target {
@@ -203,12 +226,64 @@ struct SceneFrameData {
     indices: Option<Buffer>,
     uniforms: Option<Buffer>,
     set: vk::DescriptorSet,
-    pool: vk::DescriptorPool,
+    pools: RefCell<SetPools>,
+}
+
+/// Pools of descriptor sets of one frame: more are made as they run out.
+#[derive(Default)]
+struct SetPools {
+    pools: Vec<vk::DescriptorPool>,
+    /// The one sets are taken from.
+    current: usize,
+}
+
+impl SetPools {
+    fn add(&mut self, d: &ash::Device) -> Result<()> {
+        let sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(MAX_SETS * 4)];
+        let info = vk::DescriptorPoolCreateInfo::default().max_sets(MAX_SETS).pool_sizes(&sizes);
+        // SAFETY: the device is valid; the pool is destroyed with the scene renderer.
+        self.pools.push(unsafe { d.create_descriptor_pool(&info, None)? });
+        Ok(())
+    }
+
+    fn take(&mut self, d: &ash::Device, layout: vk::DescriptorSetLayout) -> Result<vk::DescriptorSet> {
+        let layouts = [layout];
+        loop {
+            if self.current == self.pools.len() {
+                self.add(d)?;
+            }
+            let pool = self.pools[self.current];
+            let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts);
+            // SAFETY: the pool and the layout are valid and used by this thread only.
+            match unsafe { d.allocate_descriptor_sets(&info) } {
+                Ok(sets) => return Ok(sets[0]),
+                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY) => self.current += 1,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// All sets can be taken again.
+    ///
+    /// # Safety
+    /// The frame that used them has finished.
+    unsafe fn reset(&mut self, d: &ash::Device) -> Result<()> {
+        for &pool in &self.pools {
+            // SAFETY: as the caller promises.
+            unsafe { d.reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty())? };
+        }
+        self.current = 0;
+        Ok(())
+    }
 }
 
 struct Targets {
     color: [Target; 2],
     depth: Target,
+    /// The surfaces' color and depth with several samples per pixel, when anti-aliasing is on.
+    multisampled: Option<[Target; 2]>,
     coc: Target,
     half: [Target; 2],
     down: Vec<Target>,
@@ -232,6 +307,8 @@ pub(crate) struct SceneRenderer {
     frames: Vec<SceneFrameData>,
     ubo_stride: u64,
     targets: Option<Targets>,
+    shadow: Option<Target>,
+    shadow_pipelines: HashMap<(bool, bool), vk::Pipeline>,
     white: TextureId,
 }
 
@@ -297,12 +374,20 @@ impl Gfx {
                 .binding(0)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
                 .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
+                .stage_flags(
+                    vk::ShaderStageFlags::VERTEX
+                        | vk::ShaderStageFlags::FRAGMENT
+                        | if self.has_geometry_shaders {
+                            vk::ShaderStageFlags::GEOMETRY
+                        } else {
+                            vk::ShaderStageFlags::empty()
+                        },
+                )];
             let ubo_layout = d.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&ubo),
                 None,
             )?;
-            let tex = [0u32, 1, 2].map(|b| {
+            let tex = [0u32, 1, 2, 3].map(|b| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(b)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
@@ -333,14 +418,8 @@ impl Gfx {
             )?;
             let mut frames = Vec::new();
             for set in sets {
-                let sizes = [vk::DescriptorPoolSize::default()
-                    .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(MAX_SETS * 3)];
-                let pool = d.create_descriptor_pool(
-                    &vk::DescriptorPoolCreateInfo::default().max_sets(MAX_SETS).pool_sizes(&sizes),
-                    None,
-                )?;
-                frames.push(SceneFrameData { vertices: None, indices: None, uniforms: None, set, pool });
+                let pools = RefCell::default();
+                frames.push(SceneFrameData { vertices: None, indices: None, uniforms: None, set, pools });
             }
             let sampler = |filter: vk::Filter| {
                 d.create_sampler(
@@ -365,6 +444,11 @@ impl Gfx {
             }
             module!("scene.vert");
             module!("scene.frag");
+            if self.has_geometry_shaders {
+                module!("scene.geom");
+            }
+            module!("shadow.vert");
+            module!("shadow.frag");
             module!("post.vert");
             module!("copy.frag");
             module!("bloom_first.frag");
@@ -391,9 +475,14 @@ impl Gfx {
                 frames,
                 ubo_stride: PARAM_BYTES.div_ceil(align) * align,
                 targets: None,
+                shadow: None,
+                shadow_pipelines: HashMap::new(),
                 white,
             });
         }
+        let extent = vk::Extent2D { width: SHADOW_SIZE, height: SHADOW_SIZE };
+        let shadow = self.create_target(SHADOW, extent, "shadows")?;
+        self.scene.as_mut().context("scene renderer")?.shadow = Some(shadow);
         Ok(())
     }
 
@@ -408,13 +497,21 @@ impl Gfx {
                     _ => vk::SamplerAddressMode::REPEAT,
                 };
                 let filter = if sampling.point { vk::Filter::NEAREST } else { vk::Filter::LINEAR };
+                let aniso = !sampling.point && self.anisotropy > 1.0;
                 // SAFETY: the device is live; samplers are destroyed in `Drop`.
                 let s = unsafe {
                     self.device.create_sampler(
                         &vk::SamplerCreateInfo::default()
                             .mag_filter(filter)
                             .min_filter(filter)
-                            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                            // With anisotropic filtering, mip levels blend too.
+                            .mipmap_mode(if aniso {
+                                vk::SamplerMipmapMode::LINEAR
+                            } else {
+                                vk::SamplerMipmapMode::NEAREST
+                            })
+                            .anisotropy_enable(aniso)
+                            .max_anisotropy(self.anisotropy)
                             .address_mode_u(mode(sampling.wrap[0]))
                             .address_mode_v(mode(sampling.wrap[1]))
                             .address_mode_w(vk::SamplerAddressMode::REPEAT)
@@ -435,11 +532,27 @@ impl Gfx {
         extent: vk::Extent2D,
         name: &'static str,
     ) -> Result<Target> {
+        self.create_multisampled(format, extent, ONE, name)
+    }
+
+    fn create_multisampled(
+        &mut self,
+        format: vk::Format,
+        extent: vk::Extent2D,
+        samples: vk::SampleCountFlags,
+        name: &'static str,
+    ) -> Result<Target> {
         let depth = format == DEPTH;
-        let (usage, aspect) = if depth {
+        let (mut usage, aspect) = if depth {
             (vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT, vk::ImageAspectFlags::DEPTH)
         } else {
             (vk::ImageUsageFlags::COLOR_ATTACHMENT, vk::ImageAspectFlags::COLOR)
+        };
+        // Multisampled targets are only resolved, never read.
+        usage |= if samples == ONE {
+            vk::ImageUsageFlags::SAMPLED
+        } else {
+            vk::ImageUsageFlags::TRANSIENT_ATTACHMENT
         };
         let extent = vk::Extent2D { width: extent.width.max(1), height: extent.height.max(1) };
         let d = self.device.clone();
@@ -452,9 +565,9 @@ impl Gfx {
                     .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
                     .mip_levels(1)
                     .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .samples(samples)
                     .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(usage | vk::ImageUsageFlags::SAMPLED),
+                    .usage(usage),
                 None,
             )?;
             let alloc = self.allocator.allocate(&AllocationCreateDesc {
@@ -501,8 +614,10 @@ impl Gfx {
 
     fn destroy_targets(&mut self) {
         let Some(t) = self.scene.as_mut().and_then(|s| s.targets.take()) else { return };
-        let Targets { color, depth, coc, half, down, up, accumulated, .. } = t;
-        for x in color.into_iter().chain([depth, coc, accumulated]).chain(half).chain(down).chain(up) {
+        let Targets { color, depth, multisampled, coc, half, down, up, accumulated, .. } = t;
+        let multisampled = multisampled.into_iter().flatten();
+        let rest = [depth, coc, accumulated].into_iter().chain(multisampled);
+        for x in color.into_iter().chain(rest).chain(half).chain(down).chain(up) {
             self.destroy_target(x);
         }
     }
@@ -523,6 +638,15 @@ impl Gfx {
             self.create_target(HDR, extent, "scene color")?,
         ];
         let depth = self.create_target(DEPTH, extent, "scene depth")?;
+        let samples = self.samples;
+        let multisampled = if samples == ONE {
+            None
+        } else {
+            Some([
+                self.create_multisampled(HDR, extent, samples, "multisampled color")?,
+                self.create_multisampled(DEPTH, extent, samples, "multisampled depth")?,
+            ])
+        };
         let coc = self.create_target(COC, extent, "circles of confusion")?;
         let halves =
             [self.create_target(HDR, half, "half scene")?, self.create_target(HDR, half, "half scene")?];
@@ -536,8 +660,18 @@ impl Gfx {
             e = vk::Extent2D { width: (e.width / 2).max(1), height: (e.height / 2).max(1) };
         }
         let s = self.scene.as_mut().context("scene renderer")?;
-        s.targets =
-            Some(Targets { color, depth, coc, half: halves, down, up, accumulated, last: 0, filled: false });
+        s.targets = Some(Targets {
+            color,
+            depth,
+            multisampled,
+            coc,
+            half: halves,
+            down,
+            up,
+            accumulated,
+            last: 0,
+            filled: false,
+        });
         Ok(())
     }
 
@@ -547,7 +681,14 @@ impl Gfx {
             return Ok(p);
         }
         let d = &self.device;
-        let stages = [
+        // Surfaces that are not blended get the edges of their images anti-aliased too: their alpha is the part
+        // of the pixel's samples they cover.
+        let blended = state.src != 1 || state.dst != 0 || state.op != 0;
+        let coverage = self.samples != ONE && !blended;
+        let value = u32::from(coverage).to_ne_bytes();
+        let entries = [vk::SpecializationMapEntry::default().size(value.len())];
+        let constants = vk::SpecializationInfo::default().map_entries(&entries).data(&value);
+        let mut stages = vec![
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
                 .module(s.modules["scene.vert"])
@@ -555,8 +696,17 @@ impl Gfx {
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(s.modules["scene.frag"])
+                .specialization_info(&constants)
                 .name(c"main"),
         ];
+        if state.shadowed {
+            stages.push(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::GEOMETRY)
+                    .module(*s.modules.get("scene.geom").context("no geometry shaders")?)
+                    .name(c"main"),
+            );
+        }
         let bindings = [vk::VertexInputBindingDescription::default()
             .binding(0)
             .stride(size_of::<SceneVertex>() as u32)
@@ -593,13 +743,14 @@ impl Gfx {
             .front_face(front)
             .line_width(1.0);
         let ms = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            .rasterization_samples(self.samples)
+            .alpha_to_coverage_enable(coverage);
         let ds = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(true)
             .depth_write_enable(state.depth_write)
             .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
         let blend = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(state.src != 1 || state.dst != 0 || state.op != 0)
+            .blend_enable(blended)
             .src_color_blend_factor(blend_factor(state.src))
             .dst_color_blend_factor(blend_factor(state.dst))
             .color_blend_op(blend_op(state.op))
@@ -633,6 +784,79 @@ impl Gfx {
             d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e)?[0]
         };
         self.scene.as_mut().context("scene renderer")?.surface_pipelines.insert(state, p);
+        Ok(p)
+    }
+
+    fn shadow_pipeline(&mut self, mirrored: bool, front_only: bool) -> Result<vk::Pipeline> {
+        let s = self.scene.as_ref().context("scene renderer")?;
+        if let Some(&p) = s.shadow_pipelines.get(&(mirrored, front_only)) {
+            return Ok(p);
+        }
+        let stage = |stage, name| {
+            vk::PipelineShaderStageCreateInfo::default().stage(stage).module(s.modules[name]).name(c"main")
+        };
+        let stages = [
+            stage(vk::ShaderStageFlags::VERTEX, "shadow.vert"),
+            stage(vk::ShaderStageFlags::FRAGMENT, "shadow.frag"),
+        ];
+        let bindings = [vk::VertexInputBindingDescription::default()
+            .binding(0)
+            .stride(size_of::<SceneVertex>() as u32)
+            .input_rate(vk::VertexInputRate::VERTEX)];
+        let attr = |location: u32, format: vk::Format, offset: usize| {
+            vk::VertexInputAttributeDescription::default()
+                .location(location)
+                .binding(0)
+                .format(format)
+                .offset(offset as u32)
+        };
+        let attrs = [
+            attr(0, vk::Format::R32G32B32_SFLOAT, std::mem::offset_of!(SceneVertex, pos)),
+            attr(2, vk::Format::R32G32_SFLOAT, std::mem::offset_of!(SceneVertex, uv0)),
+        ];
+        let vin = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&bindings)
+            .vertex_attribute_descriptions(&attrs);
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let rs = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(if front_only { vk::CullModeFlags::BACK } else { vk::CullModeFlags::NONE })
+            .front_face(if mirrored { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE })
+            .line_width(1.0);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(ONE);
+        let (src, dst) = (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
+        let blend = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(src)
+            .dst_color_blend_factor(dst)
+            .src_alpha_blend_factor(src)
+            .dst_alpha_blend_factor(dst)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+        let formats = [SHADOW];
+        let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+        let info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vin)
+            .input_assembly_state(&ia)
+            .viewport_state(&vp)
+            .rasterization_state(&rs)
+            .multisample_state(&ms)
+            .color_blend_state(&cb)
+            .dynamic_state(&dynamic)
+            .layout(s.layout)
+            .push_next(&mut rendering);
+        let d = &self.device;
+        // SAFETY: every handle belongs to this device; pipelines are destroyed in `destroy_scene_renderer`.
+        let p = unsafe {
+            d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e)?[0]
+        };
+        let s = self.scene.as_mut().context("scene renderer")?;
+        s.shadow_pipelines.insert((mirrored, front_only), p);
         Ok(p)
     }
 
@@ -760,7 +984,6 @@ impl Gfx {
 
     fn texture_set(&self, sources: [Source; 3]) -> Result<vk::DescriptorSet> {
         let s = self.scene.as_ref().context("scene renderer")?;
-        let layouts = [s.tex_layout];
         let image = |src: Source| match src {
             Source::View(view) => vk::DescriptorImageInfo::default()
                 .sampler(s.sampler)
@@ -775,14 +998,12 @@ impl Gfx {
                     .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
             }
         };
-        let infos = sources.map(|s| [image(s)]);
+        let shadow = s.shadow.as_ref().map_or(Source::None, |t| Source::View(t.view));
+        let [a, b, c] = sources;
+        let infos = [a, b, c, shadow].map(|s| [image(s)]);
         // SAFETY: the set comes from this frame's pool, reset after its fence signalled.
         unsafe {
-            let set = self.device.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(s.frames[self.frame].pool)
-                    .set_layouts(&layouts),
-            )?[0];
+            let set = s.frames[self.frame].pools.borrow_mut().take(&self.device, s.tex_layout)?;
             let writes: Vec<_> = infos
                 .iter()
                 .enumerate()
@@ -807,8 +1028,8 @@ impl Gfx {
         let stride = self.scene.as_ref().context("scene renderer")?.ubo_stride;
         // SAFETY: the frame's fence has signalled: its descriptor sets are no longer in use.
         unsafe {
-            let pool = self.scene.as_ref().context("scene renderer")?.frames[frame].pool;
-            self.device.reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty())?;
+            let f = &self.scene.as_ref().context("scene renderer")?.frames[frame];
+            f.pools.borrow_mut().reset(&self.device)?;
         }
         let mut out = PreparedScene::default();
         // Surfaces (none when the previous image is shown again).
@@ -817,7 +1038,7 @@ impl Gfx {
         self.ensure_scene_buffer(0, size_of_val(scene.vertices.as_slice()).max(1) as u64)?;
         self.ensure_scene_buffer(1, (index_count * 4).max(1) as u64)?;
         let post_slots = 16 + 2 * MAX_BLOOM_LEVELS as u64;
-        self.ensure_scene_buffer(2, stride * (draws.len() as u64 + post_slots))?;
+        self.ensure_scene_buffer(2, stride * (draws.len() as u64 + post_slots + 2))?;
         self.write_scene_buffer(0, 0, bytemuck::cast_slice(&scene.vertices))?;
         let mut first = 0usize;
         for (i, d) in draws.iter().enumerate() {
@@ -834,9 +1055,26 @@ impl Gfx {
                 count: d.indices.len() as u32,
                 base_vertex: d.base_vertex as i32,
             });
+            if let (Some(c), Some(_)) = (d.caster, scene.shadow_view_proj) {
+                out.casters.push(PreparedSurface {
+                    pipeline: self.shadow_pipeline(d.state.mirrored, c.front_only)?,
+                    set,
+                    ubo: ((draws.len() + usize::from(c.see_through)) * stride as usize) as u32,
+                    first_index: first as u32,
+                    count: d.indices.len() as u32,
+                    base_vertex: d.base_vertex as i32,
+                });
+            }
             first += d.indices.len();
         }
-        let mut slot = draws.len() as u64;
+        if let Some(m) = scene.shadow_view_proj {
+            for (i, see_through) in [0.0f32, 1.0].into_iter().enumerate() {
+                let at = (draws.len() + i) * stride as usize;
+                self.write_scene_buffer(2, at, bytemuck::bytes_of(&m))?;
+                self.write_scene_buffer(2, at + size_of_val(&m), bytemuck::bytes_of(&[see_through; 4]))?;
+            }
+        }
+        let mut slot = draws.len() as u64 + 2;
         self.prepare_post(scene, &mut out, &mut slot, stride)?;
         Ok(out)
     }
@@ -1053,13 +1291,16 @@ impl Gfx {
         let Some(t) = &s.targets else { return };
         let d = &self.device;
         if !p.surfaces.is_empty() || !p.passes.is_empty() {
+            if let Some(shadow) = s.shadow.as_ref().filter(|_| !p.casters.is_empty()) {
+                self.record_shadow(cmd, shadow, &p.casters);
+            }
             self.target_barrier(cmd);
-            let color = [vk::RenderingAttachmentInfo::default()
+            let mut color = vk::RenderingAttachmentInfo::default()
                 .image_view(t.color[0].view)
                 .image_layout(vk::ImageLayout::GENERAL)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)];
-            let depth = vk::RenderingAttachmentInfo::default()
+                .store_op(vk::AttachmentStoreOp::STORE);
+            let mut depth = vk::RenderingAttachmentInfo::default()
                 .image_view(t.depth.view)
                 .image_layout(vk::ImageLayout::GENERAL)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
@@ -1067,6 +1308,20 @@ impl Gfx {
                 .clear_value(vk::ClearValue {
                     depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 },
                 });
+            if let Some([c, z]) = &t.multisampled {
+                let into =
+                    |a: vk::RenderingAttachmentInfo<'static>, from: &Target, mode: vk::ResolveModeFlags| {
+                        a.resolve_image_view(a.image_view)
+                            .resolve_image_layout(vk::ImageLayout::GENERAL)
+                            .resolve_mode(mode)
+                            .image_view(from.view)
+                            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    };
+                color = into(color, c, vk::ResolveModeFlags::AVERAGE);
+                // Depths are not averaged: an edge is at one depth or the other.
+                depth = into(depth, z, vk::ResolveModeFlags::SAMPLE_ZERO);
+            }
+            let color = [color];
             let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: t.color[0].extent };
             // SAFETY: recording into the frame's command buffer; every handle belongs to this device.
             unsafe {
@@ -1079,27 +1334,7 @@ impl Gfx {
                         .depth_attachment(&depth),
                 );
                 self.flipped_viewport(cmd, t.color[0].extent);
-                let f = &s.frames[self.frame];
-                if let (Some(v), Some(i)) = (&f.vertices, &f.indices) {
-                    d.cmd_bind_vertex_buffers(cmd, 0, &[v.buf], &[0]);
-                    d.cmd_bind_index_buffer(cmd, i.buf, 0, vk::IndexType::UINT32);
-                }
-                let mut bound = vk::Pipeline::null();
-                for x in &p.surfaces {
-                    if x.pipeline != bound {
-                        d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, x.pipeline);
-                        bound = x.pipeline;
-                    }
-                    d.cmd_bind_descriptor_sets(
-                        cmd,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        s.layout,
-                        0,
-                        &[f.set, x.set],
-                        &[x.ubo],
-                    );
-                    d.cmd_draw_indexed(cmd, x.count, 1, x.first_index, x.base_vertex, 0);
-                }
+                self.draw_surfaces(cmd, &p.surfaces);
                 d.cmd_end_rendering(cmd);
             }
             for pass in &p.passes {
@@ -1125,6 +1360,57 @@ impl Gfx {
             }
         }
         self.target_barrier(cmd);
+    }
+
+    /// Draw surfaces into the current rendering.
+    fn draw_surfaces(&self, cmd: vk::CommandBuffer, surfaces: &[PreparedSurface]) {
+        let Some(s) = &self.scene else { return };
+        let f = &s.frames[self.frame];
+        let (Some(v), Some(i)) = (&f.vertices, &f.indices) else { return };
+        let d = &self.device;
+        // SAFETY: recording inside a rendering whose formats the pipelines were made for.
+        unsafe {
+            d.cmd_bind_vertex_buffers(cmd, 0, &[v.buf], &[0]);
+            d.cmd_bind_index_buffer(cmd, i.buf, 0, vk::IndexType::UINT32);
+            let mut bound = vk::Pipeline::null();
+            for x in surfaces {
+                if x.pipeline != bound {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, x.pipeline);
+                    bound = x.pipeline;
+                }
+                let sets = [f.set, x.set];
+                d.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    s.layout,
+                    0,
+                    &sets,
+                    &[x.ubo],
+                );
+                d.cmd_draw_indexed(cmd, x.count, 1, x.first_index, x.base_vertex, 0);
+            }
+        }
+    }
+
+    /// Record the shadows' own pass.
+    fn record_shadow(&self, cmd: vk::CommandBuffer, shadow: &Target, casters: &[PreparedSurface]) {
+        self.target_barrier(cmd);
+        let color = [vk::RenderingAttachmentInfo::default()
+            .image_view(shadow.view)
+            .image_layout(vk::ImageLayout::GENERAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: shadow.extent };
+        // SAFETY: recording into the frame's command buffer; every handle belongs to this device.
+        unsafe {
+            self.device.cmd_begin_rendering(
+                cmd,
+                &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&color),
+            );
+            self.flipped_viewport(cmd, shadow.extent);
+            self.draw_surfaces(cmd, casters);
+            self.device.cmd_end_rendering(cmd);
+        }
     }
 
     /// Draw a full-screen pass into the current rendering.
@@ -1195,6 +1481,9 @@ impl Gfx {
 
     pub(crate) fn destroy_scene_renderer(&mut self) {
         self.destroy_targets();
+        if let Some(t) = self.scene.as_mut().and_then(|s| s.shadow.take()) {
+            self.destroy_target(t);
+        }
         let Some(mut s) = self.scene.take() else { return };
         // SAFETY: the device is idle (called from `Drop`).
         unsafe {
@@ -1207,9 +1496,12 @@ impl Gfx {
                         let _ = self.allocator.free(a);
                     }
                 }
-                d.destroy_descriptor_pool(f.pool, None);
+                for pool in std::mem::take(&mut f.pools.get_mut().pools) {
+                    d.destroy_descriptor_pool(pool, None);
+                }
             }
-            for p in s.surface_pipelines.values().chain(s.post_pipelines.values()) {
+            let pipelines = s.surface_pipelines.values().chain(s.post_pipelines.values());
+            for p in pipelines.chain(s.shadow_pipelines.values()) {
                 d.destroy_pipeline(*p, None);
             }
             for m in s.modules.values() {
@@ -1238,6 +1530,7 @@ struct TargetViews {
     filled: bool,
 }
 
+#[derive(Clone, Copy)]
 struct PreparedSurface {
     pipeline: vk::Pipeline,
     set: vk::DescriptorSet,
@@ -1259,6 +1552,7 @@ pub(crate) struct PostPass {
 #[derive(Default)]
 pub(crate) struct PreparedScene {
     surfaces: Vec<PreparedSurface>,
+    casters: Vec<PreparedSurface>,
     passes: Vec<PostPass>,
     pub(crate) present: Option<PostPass>,
 }

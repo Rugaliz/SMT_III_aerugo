@@ -171,6 +171,9 @@ pub struct Node {
     pub layout_element: Option<LayoutElement>,
     pub size_fitter: Option<SizeFitter>,
     pub tex_switch: Option<crate::tex_switch::TexSwitch>,
+    pub language_position: Option<crate::tex_switch::LanguagePosition>,
+    /// What is below the node shows only inside its rectangle.
+    pub mask: bool,
     /// The node is a canvas of its own with this sorting order: it and what is below it is drawn with the other
     /// canvases by order, not in the place of the tree.
     pub sorting_order: Option<i32>,
@@ -227,6 +230,8 @@ impl UiTree {
             layout_element: None,
             size_fitter: None,
             tex_switch: None,
+            language_position: None,
+            mask: false,
             sorting_order: Some(ROOT_SORTING_ORDER),
             alive: true,
         };
@@ -267,6 +272,8 @@ impl UiTree {
                 image,
                 text: n.text.clone(),
                 tex_switch: n.tex_switch.clone(),
+                language_position: n.language_position.clone(),
+                mask: n.mask,
                 animator: n.animator.clone().map(AnimatorState::new),
                 clips: n.clips.clone(),
                 canvas_group: n.canvas_group,
@@ -309,13 +316,41 @@ impl UiTree {
         id
     }
 
-    /// Draw a node before its siblings.
-    pub fn move_first(&mut self, id: NodeId) {
+    /// Copy a node and what is below it, after the last of its siblings. Its animators start over.
+    pub fn duplicate(&mut self, id: NodeId) -> NodeId {
+        let parent = self.node(id).parent;
+        let copy = self.duplicate_below(id, parent);
+        if let Some(p) = parent {
+            self.node_mut(p).children.push(copy);
+        }
+        copy
+    }
+
+    fn duplicate_below(&mut self, id: NodeId, parent: Option<NodeId>) -> NodeId {
+        let mut node = self.node(id).clone();
+        let children = std::mem::take(&mut node.children);
+        node.parent = parent;
+        node.animator = node.animator.map(|a| AnimatorState::new(a.def));
+        let copy = NodeId(self.nodes.len() as u32);
+        self.nodes.push(node);
+        let children = children.into_iter().map(|c| self.duplicate_below(c, Some(copy))).collect();
+        self.node_mut(copy).children = children;
+        copy
+    }
+
+    /// Place a node among its siblings (0: first).
+    pub fn set_sibling_index(&mut self, id: NodeId, index: usize) {
         if let Some(p) = self.node(id).parent {
             let children = &mut self.node_mut(p).children;
             children.retain(|&c| c != id);
-            children.insert(0, id);
+            let index = index.min(children.len());
+            children.insert(index, id);
         }
+    }
+
+    /// Draw a node before its siblings.
+    pub fn move_first(&mut self, id: NodeId) {
+        self.set_sibling_index(id, 0);
     }
 
     /// Remove a node and everything below it.
@@ -439,6 +474,11 @@ impl UiTree {
     }
 
     /// The animator's integer parameter `name`.
+    /// The animator's current state has been played to its end.
+    pub fn animator_finished(&self, id: NodeId) -> bool {
+        self.node(id).animator.as_ref().is_some_and(|a| a.normalized_time() >= 1.0)
+    }
+
     pub fn animator_int(&self, id: NodeId, name: &str) -> Option<i32> {
         self.node(id).animator.as_ref().and_then(|a| a.int(crc32(name.as_bytes())))
     }
@@ -470,10 +510,13 @@ impl UiTree {
 
     /// Give an image another sprite.
     pub fn set_sprite(&mut self, id: NodeId, sprite: Sprite) {
-        let i = self.sprites.len();
+        let known = self.sprites.iter().position(|s| *s == sprite);
+        let i = known.unwrap_or(self.sprites.len());
         if let Some(img) = &mut self.node_mut(id).image {
             img.sprite = Some(i);
-            self.sprites.push(sprite);
+            if known.is_none() {
+                self.sprites.push(sprite);
+            }
         }
     }
 

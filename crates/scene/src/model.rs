@@ -27,10 +27,19 @@ pub struct Material {
     pub name: String,
     pub queue: i32,
     pub keywords: Vec<String>,
+    /// Its shadow is as dense as its image's alpha, and it has a back side that casts none.
+    pub see_through: bool,
+    pub cut_out: bool,
     floats: HashMap<String, f32>,
     colors: HashMap<String, [f32; 4]>,
     /// Texture, scale and offset by property.
     pub textures: HashMap<String, (TextureRef, [f32; 4])>,
+}
+
+/// The kind of surface a material says it is, when it is not its shader's.
+fn render_type(v: &Value) -> Option<&str> {
+    let tags = v["stringTagMap"].as_array()?;
+    tags.iter().find(|t| t["first"] == "RenderType")?["second"].as_str()
 }
 
 impl Material {
@@ -93,16 +102,51 @@ pub struct Model {
 struct Loader<'a> {
     ar: &'a Archive,
     node: usize,
-    file: String,
-    externals: Vec<String>,
+    own: File,
+    /// Finds the file objects of other files are in.
+    others: &'a mut Others<'a>,
     model: Model,
-    /// Asset ids already loaded.
+    /// Asset ids already loaded; materials with their file's name.
     meshes: HashMap<i64, usize>,
-    materials: HashMap<i64, usize>,
+    materials: HashMap<(String, i64), usize>,
     /// Object index by transform id.
     transforms: HashMap<i64, usize>,
     /// Skinned renderers' bone transform ids, resolved at the end.
     bones: Vec<(usize, Vec<i64>)>,
+}
+
+/// The bundle a file is in and its index in it.
+pub type Others<'a> = dyn FnMut(&str) -> Option<(Rc<Archive>, usize)> + 'a;
+
+/// A file's name and those it refers to.
+struct File {
+    name: String,
+    externals: Vec<String>,
+}
+
+impl File {
+    fn of(ar: &Archive, node: usize) -> Result<Self> {
+        let sf = ar.serialized(node)?;
+        let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+        Ok(Self {
+            name: ar.bundle.nodes[node].path.clone(),
+            externals: sf.externals.iter().map(|e| name(&e.path)).collect(),
+        })
+    }
+
+    /// The file an object reference is into, and the object's number there.
+    fn refers_to(&self, v: &Value) -> Option<(&str, i64)> {
+        let id = v["m_PathID"].as_i64().filter(|&i| i != 0)?;
+        let file = match v["m_FileID"].as_i64()? {
+            0 => &self.name,
+            n => self.externals.get(n as usize - 1)?,
+        };
+        Some((file, id))
+    }
+
+    fn texture(&self, v: &Value) -> Option<TextureRef> {
+        self.refers_to(v).map(|(file, path_id)| TextureRef { file: file.to_string(), path_id })
+    }
 }
 
 const OPTS: ReadOpts = ReadOpts { max_array: usize::MAX, max_bytes: 0, max_string: usize::MAX };
@@ -132,8 +176,8 @@ fn list(v: &Value) -> &[Value] {
 }
 
 impl Model {
-    /// Load the prefab at asset path `path` of `ar`.
-    pub fn load(ar: &Archive, path: &str) -> Result<Model> {
+    /// Load the prefab at asset path `path` of `ar`; `others` finds other files.
+    pub fn load<'a>(ar: &'a Archive, path: &str, others: &'a mut Others<'a>) -> Result<Model> {
         let want = path.to_lowercase();
         let (_, root) = ar
             .container
@@ -141,14 +185,11 @@ impl Model {
             .find(|(p, _)| p.to_lowercase() == want)
             .with_context(|| format!("no prefab {path}"))?;
         let node = root.node;
-        let sf = ar.serialized(node)?;
-        let externals =
-            sf.externals.iter().map(|e| e.path.rsplit('/').next().unwrap_or(&e.path).to_string()).collect();
         let mut l = Loader {
             ar,
             node,
-            file: ar.bundle.nodes[node].path.clone(),
-            externals,
+            own: File::of(ar, node)?,
+            others,
             model: Model::default(),
             meshes: HashMap::new(),
             materials: HashMap::new(),
@@ -182,15 +223,6 @@ impl Loader<'_> {
     fn read(&self, id: i64) -> Result<(String, Value)> {
         let (c, v, _) = self.ar.read(ObjRef { node: self.node, path_id: id }, OPTS)?;
         Ok((c, v))
-    }
-
-    fn texture_ref(&self, v: &Value) -> Option<TextureRef> {
-        let path_id = v["m_PathID"].as_i64().filter(|&i| i != 0)?;
-        let file = match v["m_FileID"].as_i64()? {
-            0 => self.file.clone(),
-            n => self.externals.get(n as usize - 1)?.clone(),
-        };
-        Some(TextureRef { file, path_id })
     }
 
     fn game_object(&mut self, id: i64, parent: Option<usize>) -> Result<usize> {
@@ -233,7 +265,7 @@ impl Loader<'_> {
                 "Animation" => self.material_animation(at, v)?,
                 "MonoBehaviour" => {
                     self.model.nodes[at].flip_images =
-                        list(&v["Images"]).iter().filter_map(|t| self.texture_ref(t)).collect();
+                        list(&v["Images"]).iter().filter_map(|t| self.own.texture(t)).collect();
                 }
                 _ => {}
             }
@@ -266,14 +298,7 @@ impl Loader<'_> {
         };
         let mut materials = Vec::new();
         for m in list(&v["m_Materials"]) {
-            match local(m) {
-                Some(id) => materials.push(self.material(id)?),
-                None => {
-                    log::debug!("{}: a material in another file is not read", self.model.nodes[at].name);
-                    self.model.materials.push(Material::default());
-                    materials.push(self.model.materials.len() - 1);
-                }
-            }
+            materials.push(self.material(m)?);
         }
         if skinned {
             let ids = list(&v["m_Bones"]).iter().map(|b| local(b).unwrap_or(0)).collect();
@@ -285,41 +310,32 @@ impl Loader<'_> {
         Ok(())
     }
 
-    fn material(&mut self, id: i64) -> Result<usize> {
-        if let Some(&m) = self.materials.get(&id) {
+    /// The index of the material referred to.
+    fn material(&mut self, r: &Value) -> Result<usize> {
+        let key = self.own.refers_to(r).map(|(file, id)| (file.to_string(), id));
+        if let Some(&m) = key.as_ref().and_then(|k| self.materials.get(k)) {
             return Ok(m);
         }
-        let (class, v) = self.read(id)?;
-        ensure!(class == "Material", "object {id} is a {class}");
-        let sp = &v["m_SavedProperties"];
-        let queue = v["m_CustomRenderQueue"].as_i64().unwrap_or(-1) as i32;
-        let mut m = Material {
-            name: v["m_Name"].as_str().unwrap_or("").to_string(),
-            queue: if queue < 0 { GEOMETRY_QUEUE } else { queue },
-            keywords: v["m_ShaderKeywords"].as_str().unwrap_or("").split(' ').map(String::from).collect(),
-            ..Material::default()
+        let material = match &key {
+            None => Material::default(),
+            Some((_, id)) if local(r).is_some() => material(&self.read(*id)?, &self.own)?,
+            Some((file, id)) => match (self.others)(file) {
+                Some((ar, node)) => {
+                    let (class, v, _) = ar.read(ObjRef { node, path_id: *id }, OPTS)?;
+                    material(&(class, v), &File::of(&ar, node)?)?
+                }
+                None => {
+                    log::warn!("a material of file {file}, which is not found");
+                    Material::default()
+                }
+            },
         };
-        for f in list(&sp["m_Floats"]) {
-            if let Some(n) = f["first"].as_str() {
-                m.floats.insert(n.to_string(), f["second"].as_f64().unwrap_or(0.0) as f32);
-            }
+        self.model.materials.push(material);
+        let i = self.model.materials.len() - 1;
+        if let Some(k) = key {
+            self.materials.insert(k, i);
         }
-        for c in list(&sp["m_Colors"]) {
-            if let Some(n) = c["first"].as_str() {
-                m.colors.insert(n.to_string(), rgba(&c["second"])?);
-            }
-        }
-        for t in list(&sp["m_TexEnvs"]) {
-            let (Some(n), Some(r)) = (t["first"].as_str(), self.texture_ref(&t["second"]["m_Texture"]))
-            else {
-                continue;
-            };
-            let (s, o) = (&t["second"]["m_Scale"], &t["second"]["m_Offset"]);
-            m.textures.insert(n.to_string(), (r, [num(s, "x")?, num(s, "y")?, num(o, "x")?, num(o, "y")?]));
-        }
-        self.model.materials.push(m);
-        self.materials.insert(id, self.model.materials.len() - 1);
-        Ok(self.model.materials.len() - 1)
+        Ok(i)
     }
 
     fn animator(&mut self, at: usize, v: &Value) -> Result<()> {
@@ -355,6 +371,39 @@ impl Loader<'_> {
         }
         Ok(())
     }
+}
+
+/// A material stored in `file`.
+fn material((class, v): &(String, Value), file: &File) -> Result<Material> {
+    ensure!(class == "Material", "a material is a {class}");
+    let sp = &v["m_SavedProperties"];
+    let queue = v["m_CustomRenderQueue"].as_i64().unwrap_or(-1) as i32;
+    let mut m = Material {
+        name: v["m_Name"].as_str().unwrap_or("").to_string(),
+        queue: if queue < 0 { GEOMETRY_QUEUE } else { queue },
+        see_through: matches!(render_type(v), Some("Transparent" | "TransparentCutout")),
+        cut_out: render_type(v) == Some("TransparentCutout"),
+        keywords: v["m_ShaderKeywords"].as_str().unwrap_or("").split(' ').map(String::from).collect(),
+        ..Material::default()
+    };
+    for f in list(&sp["m_Floats"]) {
+        if let Some(n) = f["first"].as_str() {
+            m.floats.insert(n.to_string(), f["second"].as_f64().unwrap_or(0.0) as f32);
+        }
+    }
+    for c in list(&sp["m_Colors"]) {
+        if let Some(n) = c["first"].as_str() {
+            m.colors.insert(n.to_string(), rgba(&c["second"])?);
+        }
+    }
+    for t in list(&sp["m_TexEnvs"]) {
+        let (Some(n), Some(r)) = (t["first"].as_str(), file.texture(&t["second"]["m_Texture"])) else {
+            continue;
+        };
+        let (s, o) = (&t["second"]["m_Scale"], &t["second"]["m_Offset"]);
+        m.textures.insert(n.to_string(), (r, [num(s, "x")?, num(s, "y")?, num(o, "x")?, num(o, "y")?]));
+    }
+    Ok(m)
 }
 
 /// A drawn part of an instance.

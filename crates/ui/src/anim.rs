@@ -464,7 +464,7 @@ impl AnimatorState {
     }
 
     /// Normalized time of the current state (0 at its start, 1 after one length).
-    fn normalized_time(&self) -> f32 {
+    pub fn normalized_time(&self) -> f32 {
         match &self.def.states[self.state].clip {
             Some(c) if c.stop > c.start => self.elapsed / (c.stop - c.start),
             _ => 0.0,

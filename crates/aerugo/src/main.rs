@@ -1,7 +1,8 @@
 //! Aerugo: an engine reimplementation of Shin Megami Tensei III: Nocturne HD Remaster.
 //!
 //! Usage:
-//!   aerugo [--game <install dir>] [--vsync] [--lang ja|en|fr|it|de|es|zh|ko]
+//!   aerugo [--game <install dir>] [--vsync] [--msaa 1|2|4|8] [--anisotropy 1..16]
+//!          [--lang ja|en|fr|it|de|es|zh|ko]
 //!          [view-texture <bundle> <asset path substring>] [play-sound <bundle>]
 //!
 //! The installation can also be given with `AERUGO_GAME_DIR`. `AERUGO_CAPTURE=<tick>:<file.ppm>[,...]` saves
@@ -13,6 +14,7 @@ mod field_view;
 mod game;
 mod game_sound;
 mod input;
+mod load_view;
 mod messages;
 mod movie;
 mod name_view;
@@ -29,8 +31,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
-use aerugo_gfx::{DrawItem, Gfx, Sprite, TextureId};
+use aerugo_gfx::{DrawItem, Gfx, Quality, Sprite, TextureId};
 use aerugo_platform::{Platform, PlatformEvent};
+use aerugo_sim::save::SaveFile;
 use aerugo_sim::{FixedTimestep, GAME_TICK_HZ, Kernel};
 use anyhow::{Context, Result, bail};
 use sdl3::keyboard::Scancode;
@@ -42,11 +45,17 @@ use crate::text_render::TextRenderer;
 use crate::title_view::TitleScreens;
 use crate::ui_render::{UiRenderer, canvas_area};
 
+/// The quality of the 3D scene, unless other numbers are given.
+const DEFAULT_QUALITY: Quality = Quality { msaa: 4, anisotropy: 16 };
+
 #[derive(Debug)]
 struct Args {
     game: Option<PathBuf>,
     vsync: bool,
+    quality: Quality,
     language: Language,
+    /// The file of saved games.
+    save: Option<PathBuf>,
     view_texture: Option<(String, String)>,
     play_sound: Option<String>,
 }
@@ -55,7 +64,9 @@ fn parse_args() -> Result<Args> {
     let mut a = Args {
         game: std::env::var_os("AERUGO_GAME_DIR").map(PathBuf::from),
         vsync: false,
+        quality: DEFAULT_QUALITY,
         language: Language::English,
+        save: std::env::var_os("AERUGO_SAVE").map(PathBuf::from),
         view_texture: None,
         play_sound: None,
     };
@@ -64,6 +75,16 @@ fn parse_args() -> Result<Args> {
         match arg.as_str() {
             "--game" => a.game = Some(it.next().context("--game needs a path")?.into()),
             "--vsync" => a.vsync = true,
+            "--msaa" => {
+                let n = it.next().context("--msaa needs a number of samples")?;
+                a.quality.msaa = n.parse().with_context(|| format!("--msaa {n:?} is not a number"))?;
+            }
+            "--anisotropy" => {
+                let n = it.next().context("--anisotropy needs a number")?;
+                a.quality.anisotropy =
+                    n.parse().with_context(|| format!("--anisotropy {n:?} is not a number"))?;
+            }
+            "--save" => a.save = Some(it.next().context("--save needs a file")?.into()),
             "--lang" => {
                 let l = it.next().context("--lang needs a language code")?;
                 a.language = Language::parse(&l).with_context(|| format!("unknown language {l:?}"))?;
@@ -134,7 +155,7 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = parse_args()?;
     let mut platform = Platform::new("Aerugo: Shin Megami Tensei III", 1280, 720)?;
-    let mut gfx = Gfx::new(&platform.window, args.vsync)?;
+    let mut gfx = Gfx::new(&platform.window, args.vsync, args.quality)?;
     log::info!("Vulkan device: {}", gfx.device_name);
 
     let game_dir =
@@ -196,6 +217,11 @@ fn main() -> Result<()> {
         text_renderer,
         game_sound,
     );
+    if let Some(path) = &args.save {
+        let file = std::fs::read(path).with_context(|| path.display().to_string())?;
+        let file = SaveFile::open(&file).with_context(|| path.display().to_string())?;
+        game.saves = Some(Rc::new(file));
+    }
     let mut kernel: Kernel<Game> = Kernel::new();
     if view.is_none() {
         game.boot(&mut kernel);
@@ -253,6 +279,7 @@ fn main() -> Result<()> {
         // Layout groups place their children from the current sizes and visibility, as the engine does before drawing.
         ui_renderer.measure_layout_texts(&mut game.screens.ui, game.language as usize);
         game.screens.ui.rebuild_layout();
+        game.screens.place_save_list();
         // The scene is hidden behind the name entry screen.
         let scene = if view.is_some() || game.name_entry.running() {
             None

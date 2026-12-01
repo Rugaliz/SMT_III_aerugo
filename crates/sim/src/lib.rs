@@ -5,6 +5,7 @@
 
 pub mod collision;
 pub mod event;
+pub mod event_models;
 pub mod fade;
 pub mod field;
 pub mod field_files;
@@ -12,6 +13,8 @@ pub mod global;
 pub mod ground;
 pub mod input;
 pub mod kernel;
+pub mod lips;
+pub mod load_game;
 pub mod message;
 pub mod message_text;
 pub mod mode_select;
@@ -22,6 +25,7 @@ pub mod names;
 pub mod overview;
 pub mod process;
 pub mod rng;
+pub mod save;
 pub mod scene;
 pub mod scene_files;
 pub mod screen_effects;

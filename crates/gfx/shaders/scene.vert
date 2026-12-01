@@ -12,6 +12,8 @@ layout(location = 2) out vec2 v_uv;
 layout(location = 3) out vec4 v_color;
 layout(location = 4) out float v_fog;
 layout(location = 5) out vec2 v_ramp_uv;
+layout(location = 6) out vec4 v_shadow;
+layout(location = 7) out float v_shade;
 void main() {
     vec4 p = vec4(a_pos, 1.0);
     gl_Position = s.view_proj * p;
@@ -25,6 +27,8 @@ void main() {
     float r = radians(s.ramp.x);
     v_ramp_uv = vec2(ruv.x * cos(r) + ruv.y * sin(r), ruv.y * cos(r) - ruv.x * sin(r)) + 0.5
         + (1.0 - s.ramp_st.xy) + s.ramp_st.zw;
+    v_shadow = vec4(0.0);
+    v_shade = 0.0;
     // Fog by view depth, per vertex.
     float z = dot(s.view_z, p);
     v_fog = clamp(clamp((z + s.fog.x) / (s.fog.x - s.fog.y), 0.0, 1.0) * s.fog.z, 0.0, 1.0);

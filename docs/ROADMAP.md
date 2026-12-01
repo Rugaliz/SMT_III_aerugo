@@ -32,7 +32,8 @@
 - [x] NEW GAME: difficulty select (mode select) with its confirmation, cancel back to the title, and the
       transition into the opening (which holds: events are not ported)
 - [x] Animator state machines (integer parameters, transitions, write defaults)
-- [ ] Other menu entries' actions (load game, config, credits, exit dialog, ...), pointer input, button guide
+- [x] Load game: the save file, the list of saves, going on in the field at the terminal
+- [ ] Other menu entries' actions (config, credits, exit dialog, ...), pointer input, button guide
 - [x] Sliced (nine-slice) images
 - [x] Per-language textures on interface images
 - [ ] Per-controller textures and button icons
@@ -57,6 +58,8 @@
       train announcement and the arrival at the station
 - [x] The field: walking, collision, the follow camera
 - [x] The field: areas that start scripts, doors to other fields, the prompt, other characters
+- [x] The event at Yoyogi Park: placed lights, faces and lip movement, motion sounds
+- [x] Characters' shadows
 - [x] The town's overview, its places' pictures, things to examine on the ground
 - [ ] The field: people to talk to, moving doors, panels, map
 - [ ] Scene: shadows, final dithering, gradual sky fades, other events' looks, anti-aliasing option

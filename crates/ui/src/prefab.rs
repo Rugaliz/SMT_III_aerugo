@@ -11,7 +11,7 @@ use crate::anim::AnimatorDef;
 use crate::clip_player::{ClipPlayer, SimpleClip};
 use crate::color::Color;
 use crate::layout::{CanvasGroup, LayoutElement, LayoutGroup, SizeFitter};
-use crate::tex_switch::TexSwitch;
+use crate::tex_switch::{LanguagePosition, TexSwitch};
 use crate::text::TextStyle;
 use crate::tree::{AssetRef, Image, ImageMaterial, RectTransform, Sprite, Text};
 
@@ -40,6 +40,9 @@ pub struct PrefabNode {
     pub layout_element: Option<LayoutElement>,
     pub size_fitter: Option<SizeFitter>,
     pub tex_switch: Option<TexSwitch>,
+    pub language_position: Option<LanguagePosition>,
+    /// What is below the node shows only inside its rectangle.
+    pub mask: bool,
     /// Sorting order, for a nested canvas that overrides it.
     pub sorting_order: Option<i32>,
 }
@@ -61,6 +64,8 @@ impl PrefabNode {
             layout_element: None,
             size_fitter: None,
             tex_switch: None,
+            language_position: None,
+            mask: false,
             sorting_order: None,
         }
     }
@@ -224,6 +229,17 @@ fn transform(class: &str, v: &Value) -> Result<RectTransform> {
     Ok(t)
 }
 
+/// Where a node goes in each language.
+fn language_position(v: &Value) -> LanguagePosition {
+    let axis = |set: &str, name: &str| {
+        flag_of(v, set).then(|| LANGUAGES.map(|l| v[format!("{l}_{name}")].as_i64().unwrap_or(0) as f32))
+    };
+    LanguagePosition { axes: [axis("SetX", "X"), axis("SetY", "Y")] }
+}
+
+/// The languages' names in a node's data, in their order.
+const LANGUAGES: [&str; 8] = ["JA", "EN", "FR", "IT", "DE", "ES", "ZH", "KO"];
+
 /// The sprites stored under container path `asset_path` (a texture and its sprites) in `ar`, a bundle opened
 /// from a file named `bundle`.
 pub fn load_sprites(ar: &Archive, bundle: &str, asset_path: &str) -> Result<Vec<Sprite>> {
@@ -385,6 +401,8 @@ impl<'a> Loader<'a> {
             layout_element: None,
             size_fitter: None,
             tex_switch: None,
+            language_position: None,
+            mask: false,
             sorting_order: None,
         });
         let mut children = Vec::new();
@@ -459,6 +477,10 @@ impl<'a> Loader<'a> {
                                 cv["m_VerticalFit"].as_i64().unwrap_or(0) as i32,
                             ],
                         });
+                    }
+                    Some("RectMask2D") => self.prefab.nodes[index].mask = flag_of(&cv, "m_Enabled"),
+                    Some("LanguagePosition") => {
+                        self.prefab.nodes[index].language_position = Some(language_position(&cv));
                     }
                     Some("ChangeTex") => {
                         let flag = |k: &str| flag_of(&cv, k);

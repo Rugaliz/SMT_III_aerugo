@@ -15,6 +15,8 @@ pub struct UiText {
     pub scale_ratio: f32,
     /// Alpha from the canvas groups above the text.
     pub alpha: f32,
+    /// Where it shows, in its local space (left, bottom, right, top).
+    pub clip: Option<[f32; 4]>,
 }
 
 /// One drawing step of the tree, in order.
@@ -53,7 +55,14 @@ impl UiTree {
     /// among canvases of the same order) parents before children and siblings in order.
     pub fn draw_list(&self) -> Vec<UiDraw> {
         let mut out = Vec::new();
-        self.visit(self.root(), Affine::IDENTITY, 1.0, 1.0, ROOT_SORTING_ORDER, &mut out);
+        let above = Above {
+            to_canvas: Affine::IDENTITY,
+            scale: 1.0,
+            alpha: 1.0,
+            order: ROOT_SORTING_ORDER,
+            clip: None,
+        };
+        self.visit(self.root(), &above, &mut out);
         out.sort_by_key(|(order, _)| *order);
         out.into_iter().map(|(_, d)| d).collect()
     }
@@ -69,30 +78,30 @@ impl UiTree {
             .collect()
     }
 
-    fn visit(
-        &self,
-        id: NodeId,
-        parent: Affine,
-        parent_scale: f32,
-        parent_alpha: f32,
-        parent_order: i32,
-        out: &mut Vec<(i32, UiDraw)>,
-    ) {
+    fn visit(&self, id: NodeId, above: &Above, out: &mut Vec<(i32, UiDraw)>) {
         let n = self.node(id);
         if !n.active_self {
             return;
         }
-        let order = n.sorting_order.unwrap_or(parent_order);
+        let order = n.sorting_order.unwrap_or(above.order);
         // Canvas groups multiply the alpha of everything below them (one ignoring its parents starts over).
         let alpha = match &n.canvas_group {
             Some(g) if g.enabled && g.ignore_parent_groups => g.alpha,
-            Some(g) if g.enabled => parent_alpha * g.alpha,
-            _ => parent_alpha,
+            Some(g) if g.enabled => above.alpha * g.alpha,
+            _ => above.alpha,
         };
         let (rect, to_parent) = self.layout(id);
-        let m = parent.mul(&to_parent);
+        let m = above.to_canvas.mul(&to_parent);
         // The root is the canvas: its own scale is the canvas scale, not part of the ratio.
-        let scale = if id == self.root() { 1.0 } else { parent_scale * n.transform.local_scale[1] };
+        let scale = if id == self.root() { 1.0 } else { above.scale * n.transform.local_scale[1] };
+        let clip = if n.mask {
+            let [x, y, w, h] = rect;
+            let (a, b) = (m.apply([x, y, 0.0]), m.apply([x + w, y + h, 0.0]));
+            let own = [a[0], a[1], b[0], b[1]];
+            Some(above.clip.map_or(own, |c| intersection(c, own)))
+        } else {
+            above.clip
+        };
         if let Some(img) = &n.image
             && img.enabled
         {
@@ -101,20 +110,22 @@ impl UiTree {
                     q.color =
                         Color32::from(Color::new(img.color.r, img.color.g, img.color.b, img.color.a * alpha));
                 }
-                out.push((order, UiDraw::Quad(q)));
+                if clip.is_none_or(|c| clip_quad(&mut q.pos, &mut q.uv, c)) {
+                    out.push((order, UiDraw::Quad(q)));
+                }
             }
         }
         if let Some(t) = &n.text
             && t.enabled
             && !t.text.is_empty()
         {
-            out.push((
-                order,
-                UiDraw::Text(UiText { node: id, rect, to_canvas: m, scale_ratio: scale, alpha }),
-            ));
+            let clip = clip.map(|c| local_rect(&m, c));
+            let text = UiText { node: id, rect, to_canvas: m, scale_ratio: scale, alpha, clip };
+            out.push((order, UiDraw::Text(text)));
         }
+        let below = Above { to_canvas: m, scale, alpha, order, clip };
         for &c in &n.children {
-            self.visit(c, m, scale, alpha, order, out);
+            self.visit(c, &below, out);
         }
     }
 
@@ -216,6 +227,53 @@ impl UiTree {
             material: img.material,
         })
     }
+}
+
+/// What a node gets from those above it.
+struct Above {
+    to_canvas: Affine,
+    scale: f32,
+    alpha: f32,
+    order: i32,
+    /// Where it shows on the canvas (left, bottom, right, top).
+    clip: Option<[f32; 4]>,
+}
+
+fn intersection(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+}
+
+/// A canvas rectangle in the local space of a node that is neither turned nor mirrored.
+fn local_rect(m: &Affine, r: [f32; 4]) -> [f32; 4] {
+    let x = |v: f32| (v - m.t[0]) / m.m[0][0];
+    let y = |v: f32| (v - m.t[1]) / m.m[1][1];
+    [x(r[0]), y(r[1]), x(r[2]), y(r[3])]
+}
+
+/// Cut an upright quad (corners: bottom left, top left, then those on the right) to `clip`. False if nothing is
+/// left.
+pub fn clip_quad(pos: &mut [[f32; 2]; 4], uv: &mut [[f32; 2]; 4], clip: [f32; 4]) -> bool {
+    for (axis, (low, high)) in [(0, ([0, 1], [2, 3])), (1, ([0, 2], [1, 3]))] {
+        for (l, h) in low.into_iter().zip(high) {
+            let (a, b) = (pos[l][axis], pos[h][axis]);
+            let (ua, ub) = (uv[l], uv[h]);
+            let (to_a, to_b) = (a.max(clip[axis]), b.min(clip[axis + 2]));
+            if to_a >= to_b {
+                return false;
+            }
+            let at = |v: f32| {
+                let f = (v - a) / (b - a);
+                [ua[0] + (ub[0] - ua[0]) * f, ua[1] + (ub[1] - ua[1]) * f]
+            };
+            if to_a != a {
+                (pos[l][axis], uv[l]) = (to_a, at(to_a));
+            }
+            if to_b != b {
+                (pos[h][axis], uv[h]) = (to_b, at(to_b));
+            }
+        }
+    }
+    true
 }
 
 /// Image kinds.

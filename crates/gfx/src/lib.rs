@@ -18,7 +18,7 @@ mod text;
 mod video;
 
 pub use scene::{
-    Bloom, DepthOfField, Sampling, SceneFrame, SceneVertex, ScreenBlur, SkyFilter, SurfaceDraw,
+    Bloom, Caster, DepthOfField, Sampling, SceneFrame, SceneVertex, ScreenBlur, SkyFilter, SurfaceDraw,
     SurfaceParams, SurfaceState,
 };
 pub use text::{DrawItem, TextDraw, TextGlobals, TextVertex};
@@ -121,6 +121,12 @@ pub struct Gfx {
     scene: Option<scene::SceneRenderer>,
     samplers: scene::Samplers,
     min_ubo_align: u64,
+    /// Samples per pixel of the scene.
+    samples: vk::SampleCountFlags,
+    /// Samples along the steepest direction of a scene texture; 1: no anisotropic filtering.
+    anisotropy: f32,
+    /// Characters' shadows need them.
+    has_geometry_shaders: bool,
     pub vsync: bool,
     pub present_mode: vk::PresentModeKHR,
     want_extent: (u32, u32),
@@ -158,8 +164,30 @@ impl std::fmt::Debug for Gfx {
     }
 }
 
+/// How well the 3D scene is drawn.
+#[derive(Clone, Copy, Debug)]
+pub struct Quality {
+    /// Samples per pixel.
+    pub msaa: u32,
+    /// Anisotropic filtering of textures, 1 for none.
+    pub anisotropy: u32,
+}
+
+/// The highest supported sample count up to `wanted` (the flag of a count is the count itself).
+fn sample_count(wanted: u32, supported: vk::SampleCountFlags) -> vk::SampleCountFlags {
+    let mut n = wanted.clamp(1, 64).next_power_of_two();
+    if n > wanted {
+        n /= 2;
+    }
+    while n > 1 && !supported.contains(vk::SampleCountFlags::from_raw(n)) {
+        n /= 2;
+    }
+    vk::SampleCountFlags::from_raw(n.max(1))
+}
+
 impl Gfx {
-    pub fn new(window: &sdl3::video::Window, vsync: bool) -> Result<Self> {
+    /// `quality`: the device's nearest lower values are used.
+    pub fn new(window: &sdl3::video::Window, vsync: bool, quality: Quality) -> Result<Self> {
         // SAFETY: loading the system Vulkan loader runs its initialization; nothing else uses it concurrently.
         let entry = unsafe { ash::Entry::load()? };
         let app = CString::new("aerugo")?;
@@ -235,7 +263,14 @@ impl Gfx {
             .dynamic_rendering(true)
             .synchronization2(true)
             .shader_demote_to_helper_invocation(true);
-        let features = vk::PhysicalDeviceFeatures::default().texture_compression_bc(true);
+        // SAFETY: `pdev` belongs to this instance.
+        let has = unsafe { instance.get_physical_device_features(pdev) };
+        let has_anisotropy = has.sampler_anisotropy == vk::TRUE;
+        let has_geometry_shaders = has.geometry_shader == vk::TRUE;
+        let features = vk::PhysicalDeviceFeatures::default()
+            .texture_compression_bc(true)
+            .sampler_anisotropy(has_anisotropy)
+            .geometry_shader(has_geometry_shaders);
         // SAFETY: `pdev` belongs to this instance; the create info and its chained structs outlive the call.
         let device = unsafe {
             instance.create_device(
@@ -287,9 +322,15 @@ impl Gfx {
 
         let (w, h) = window.size_in_pixels();
         // SAFETY: `pdev` was enumerated from this instance.
-        let min_ubo_align = unsafe { instance.get_physical_device_properties(pdev) }
-            .limits
-            .min_uniform_buffer_offset_alignment;
+        let limits = unsafe { instance.get_physical_device_properties(pdev) }.limits;
+        let min_ubo_align = limits.min_uniform_buffer_offset_alignment;
+        let samples = sample_count(
+            quality.msaa,
+            limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts,
+        );
+        let max = if has_anisotropy { limits.max_sampler_anisotropy } else { 1.0 };
+        let anisotropy = (quality.anisotropy as f32).clamp(1.0, max);
+        log::info!("scene: {} samples per pixel, anisotropic filtering {anisotropy}x", samples.as_raw());
         let mut gfx = Self {
             _entry: entry,
             instance,
@@ -323,6 +364,9 @@ impl Gfx {
             scene: None,
             samplers: scene::Samplers::new(),
             min_ubo_align,
+            samples,
+            anisotropy,
+            has_geometry_shaders,
             vsync,
             present_mode: vk::PresentModeKHR::FIFO,
             want_extent: (w, h),
@@ -757,6 +801,11 @@ impl Gfx {
         Ok(())
     }
 
+    /// Whether characters' shadows can be drawn.
+    pub fn draws_shadows(&self) -> bool {
+        self.has_geometry_shaders
+    }
+
     /// Mark the swapchain for recreation (window resized / vsync toggled).
     pub fn resize(&mut self, w: u32, h: u32) {
         self.want_extent = (w, h);
@@ -1076,5 +1125,17 @@ impl Drop for Gfx {
             self.surface_fn.destroy_surface(self.surface, None);
             self.instance.destroy_instance(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_counts_fall_back_to_what_the_device_has() {
+        let has = vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_2 | vk::SampleCountFlags::TYPE_4;
+        let n = |wanted| sample_count(wanted, has).as_raw();
+        assert_eq!([n(0), n(1), n(2), n(3), n(4), n(8), n(100)], [1, 1, 2, 2, 4, 4, 4]);
     }
 }

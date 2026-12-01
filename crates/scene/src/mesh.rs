@@ -148,15 +148,26 @@ impl Mesh {
         let opts = ReadOpts { max_array: usize::MAX, max_bytes: 0, max_string: usize::MAX };
         let (class, v, raw) = ar.read(r, opts)?;
         ensure!(class == "Mesh", "object is a {class}, not a mesh");
-        Self::parse(&v, &raw).with_context(|| format!("mesh {}", v["m_Name"]))
+        // The vertices may be in a file of their own.
+        let s = &v["m_StreamData"];
+        let streamed = match s["size"].as_u64() {
+            Some(size) if size > 0 => {
+                let path = s["path"].as_str().context("stream path")?;
+                Some(ar.stream(path, s["offset"].as_u64().unwrap_or(0), size)?)
+            }
+            _ => None,
+        };
+        Self::parse(&v, &raw, streamed.as_deref()).with_context(|| format!("mesh {}", v["m_Name"]))
     }
 
-    fn parse(v: &Value, raw: &[u8]) -> Result<Mesh> {
+    fn parse(v: &Value, raw: &[u8], streamed: Option<&[u8]>) -> Result<Mesh> {
         ensure!(int(v, "m_MeshCompression")? == 0, "compressed meshes are not supported");
-        ensure!(v["m_StreamData"]["size"].as_u64().unwrap_or(0) == 0, "streamed meshes are not supported");
         let vd = &v["m_VertexData"];
         let count = int(vd, "m_VertexCount")? as usize;
-        let data = blob(raw, &vd["m_DataSize"])?;
+        let data = match streamed {
+            Some(d) => d,
+            None => blob(raw, &vd["m_DataSize"])?,
+        };
         let channels = Self::channels(vd, count)?;
         let get = |i: usize| channels.get(i).copied().flatten();
         let position = get(POSITION).context("no positions")?;

@@ -10,6 +10,7 @@ use crate::movie::{self, MovieHost};
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use std::rc::Rc;
 
+use crate::load_game;
 use crate::mode_select;
 use crate::sequence::{self, CallData, SequenceHooks};
 
@@ -207,6 +208,10 @@ const CANCEL_FADE: u16 = 0xE;
 const NEW_GAME_WAIT: i32 = 0x1E;
 /// Cursor positions with special rules: the continue entry, the exit entry.
 const POS_CONTINUE: i32 = 4;
+/// The sequence.
+pub const SEQUENCE: i32 = 2;
+
+const POS_LOAD: i32 = 0;
 const POS_LICENSE: i32 = 7;
 const POS_EXIT: i32 = 9;
 /// Message table of the title's dialogs, and its bundle key.
@@ -1018,11 +1023,14 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
                 return None;
             }
             let pos = ctx.title().pos;
-            if !matches!(pos, 1..=3) {
+            if !matches!(pos, POS_LOAD..=3) {
                 report_unported(ctx.title(), &format!("main menu entry {pos}"));
                 return None;
             }
-            if ctx.title().cnt < NEW_GAME_WAIT {
+            if pos == POS_LOAD {
+                sequence::call(s, load_game::SEQUENCE, None, 0, false);
+                ctx.title().step = 0x2B;
+            } else if ctx.title().cnt < NEW_GAME_WAIT {
                 ctx.title().cnt += 1;
             } else {
                 s.request_end(id);

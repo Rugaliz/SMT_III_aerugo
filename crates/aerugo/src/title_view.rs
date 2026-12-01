@@ -100,6 +100,8 @@ pub struct TitleScreens {
     pub(crate) talk: Option<crate::talk_view::TalkNodes>,
     /// The name entry screen, while it exists.
     pub(crate) names: Option<crate::name_view::NameNodes>,
+    /// The screen of saved games, while it exists.
+    pub(crate) saves: Option<crate::load_view::LoadNodes>,
     pub(crate) prompt: Option<NodeId>,
     /// The scripts' pictures, by number.
     pub(crate) pictures: Vec<NodeId>,
@@ -121,6 +123,7 @@ impl TitleScreens {
             modes: None,
             talk: None,
             names: None,
+            saves: None,
             prompt: None,
             pictures: Vec::new(),
             place_title: None,

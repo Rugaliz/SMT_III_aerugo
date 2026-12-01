@@ -6,6 +6,7 @@
 //! cancel button. The window opens before the first page and closes on request, timed by a hidden panel's
 //! alpha; what is visible is the talk window objects, which fade in and out by themselves.
 
+use crate::lips::{LipEvent, Speech};
 use crate::message_text::{self, MessageText, TextContext, TextStart};
 use crate::process::{ProcessFn, ProcessHost, ProcessId, Scheduler};
 
@@ -439,6 +440,8 @@ pub struct MessageManager {
     /// 1 a page is being set up, 2 a page was turned, 3 a page is complete.
     pub speaking: i32,
     voice_play: bool,
+    /// What happened to the lips since the game last looked.
+    pub lip_events: Vec<LipEvent>,
     /// Manager bit 0: pages of transparency mode 0 show at once.
     stat: u32,
     ctr: u32,
@@ -455,6 +458,7 @@ impl Default for MessageManager {
             window_index: 0,
             speaking: 0,
             voice_play: false,
+            lip_events: Vec::new(),
             stat: 0,
             ctr: 0,
         }
@@ -734,10 +738,11 @@ impl MessageManager {
         } else {
             i.stat &= !NO_SPEAKER;
         }
-        if text.result & message_text::RESULT_LIPS != 0 {
-            log::debug!("message lip movement is not ported yet");
-        }
+        let lips = text.result & message_text::RESULT_LIPS != 0;
         i.text = Some(text);
+        if lips {
+            self.lip_events.push(LipEvent::Page);
+        }
         if no_wait {
             self.switch_speaker(env.view, false, false);
         } else {
@@ -1000,6 +1005,7 @@ impl MessageManager {
         if waits {
             // A spoken message is cut off instead of the page-turn sound.
             if env.voices.on() && self.voice_play {
+                self.lip_events.push(LipEvent::Stop);
                 env.voices.stop();
             } else {
                 env.sounds.push(SE_PAGE);
@@ -1034,8 +1040,15 @@ impl MessageManager {
         let id: String = tag.chars().filter(|c| !matches!(c, '<' | '>')).collect();
         // Only messages of events (letter, event number) are spoken here.
         if id.get(1..4).is_some_and(|n| n.parse::<u32>().is_ok()) && env.voices.play(&id) {
+            self.lip_events.push(LipEvent::Voice(id));
             self.voice_play = true;
         }
+    }
+
+    /// The state of speech.
+    pub fn speech(&self, voice_playing: bool) -> Speech {
+        let voice = self.speaking != 2 && self.voice_play && voice_playing;
+        Speech { speaking: self.is_speaking(voice_playing), voice }
     }
 
     /// The page shown is being spoken (or, without a voice, revealed).

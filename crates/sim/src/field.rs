@@ -181,6 +181,10 @@ impl Default for FieldState {
     }
 }
 
+/// What a door's terminal is.
+const TERMINAL: i16 = 3;
+const SMALL_TERMINAL: i16 = 4;
+
 /// What follows going through a door: a script in place of the area's, and then another door.
 #[derive(Clone, Debug, Default)]
 struct After {
@@ -230,6 +234,8 @@ pub trait FieldHost {
     fn field(&mut self) -> &mut FieldState;
     /// The pad as walking reads it.
     fn walk_input(&self) -> WalkInput;
+    /// The field terminal `terminal` is in; small terminals are numbered apart.
+    fn terminal_field(&mut self, small: bool, terminal: i32) -> Option<i32>;
 }
 
 /// The number of sound `n` of field `field`.
@@ -352,6 +358,30 @@ fn go_through<C: ScriptProcessHost>(
         camera: door.camera.clone(),
     };
     call(s, entry);
+}
+
+/// Begin at a terminal, in a game that was loaded.
+pub fn call_terminal<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, small: bool, terminal: i32) {
+    let loaded = ctx.field().loaded;
+    *ctx.field() = FieldState { loaded, ..FieldState::default() };
+    let Some(field) = ctx.terminal_field(small, terminal).filter(|&f| f != 0) else {
+        return log::error!("no field has terminal {terminal} (small: {small})");
+    };
+    ctx.load_event_bundle(&key(field));
+    let kind = if small { SMALL_TERMINAL } else { TERMINAL };
+    let doors = load_doors(ctx, field);
+    let found = doors.into_iter().enumerate().find(|(_, d)| {
+        (d.flag == 0 || ctx.global().flag(i32::from(d.flag)))
+            && d.kind == field_files::DOOR_TERMINAL
+            && d.event == kind
+            && i32::from(d.leaves) == terminal
+            && d.leads_to == LEADS_TO_FIELD
+    });
+    let Some((number, door)) = found else {
+        return log::error!("field {field} has no door for terminal {terminal} (small: {small})");
+    };
+    ctx.field().area = 1;
+    go_through(ctx, s, number, &door, field);
 }
 
 /// Start the event a door leads to; the field goes on after it.

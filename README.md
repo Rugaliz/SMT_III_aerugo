@@ -47,8 +47,12 @@ its script runs and its dialogue appears in the message window, revealed charact
 the confirm button, with its choices and the name entry screen (western languages). It runs to its end with its
 3D scene, music, effects and voices, and leads into the field: the train announcement, the arrival at the
 station, and walking around it with the camera following. Talking to the
-staff and leaving the station work too, and so does the overview of the town with its places. Events entered
-from there run as far as they are ported.
+staff and leaving the station work too, and so does the overview of the town with its places. The event at
+Yoyogi Park plays to its end. Characters cast their shadows in fields and events.
+
+LOAD GAME lists the saved games of the file given with `--save` (the original's `SMT3HDDATA.sav`, which is only
+read) and goes on from the terminal where one was saved, with its event flags, variables, items and names. The
+party and the menus are not there yet.
 
 Useful while developing:
 
@@ -56,6 +60,10 @@ Useful while developing:
 cargo run --release -- --game "/path/to/smt3hd" view-texture title t_logo   # show one texture
 cargo run --release -- --game "/path/to/smt3hd" play-sound b_bgm01           # play one sound
 cargo run --release -- --vsync                                              # cap to the display rate
+cargo run --release -- --msaa 8                                             # samples per pixel of the 3D scene (1: off, 4: default)
+cargo run --release -- --anisotropy 8                                       # anisotropic filtering (1: off, 16: default)
+cargo run --release -- --save SMT3HDDATA.sav                                # saved games for LOAD GAME
+AERUGO_SLOT=3 cargo run --release -- --save SMT3HDDATA.sav                  # go on from a slot at once
 AERUGO_CAPTURE=40:logo.ppm cargo run --release -- --game "/path/to/smt3hd"  # save the frame at tick 40
 ```
 

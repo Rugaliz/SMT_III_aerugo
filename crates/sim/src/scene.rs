@@ -4,9 +4,11 @@
 
 use std::collections::HashMap;
 
+use crate::event_models::event_model;
+use crate::lips::{LipEvent, Lips, Mouth, Speech, parse_times};
 use crate::scene_files::{
-    EventPack, FieldCamera, FieldFace, FieldObjects, LIST_FIELD, LIST_UNIT, ListEntry, PACK_FIELD_OBJECTS,
-    PACK_UNIT, Placement, parse_list,
+    EventPack, FieldCamera, FieldFace, FieldLight, FieldObjects, LIST_FIELD, LIST_LIPS, ListEntry,
+    PACK_FIELD_MODEL, PACK_FIELD_OBJECTS, PACK_UNIT, Placement, parse_lights, parse_list,
 };
 use crate::screen_effects::ScreenEffects;
 use crate::unit_models::unit_model;
@@ -19,7 +21,49 @@ const OPAQUE: f32 = 128.0;
 const WAIT_SMOOTH: i32 = 10;
 
 /// Sky filter alpha offsets events show instead of the ones they ask for: (event, filter, asked), shown.
-const SKY_ALPHA_OVERRIDES: [((i32, usize, i32), i32); 1] = [((601, 20, 0), -40)];
+const SKY_ALPHA_OVERRIDES: [((i32, usize, i32), i32); 3] =
+    [((601, 20, 0), -40), ((602, 96, -80), -60), ((602, 96, -105), -70)];
+/// Percentage of the sky filter's colors events show.
+const SKY_COLORS: [(i32, i32); 1] = [(602, 80)];
+/// How much of the scene's light and fog color the field of an event takes.
+const FIELD_LIGHT: [(i32, (f32, f32)); 1] = [(602, (0.9, 0.5))];
+/// Light and ambient color of units with their own light.
+const UNIT_LIGHT: f32 = 178.0 / 128.0;
+const UNIT_AMBIENT: f32 = 48.0 / 128.0;
+/// Shading is at most this soft.
+const SOFTEST: f32 = 20.0;
+const SOFTEN_STEP: f32 = 0.001;
+const BIAS_SCALE: f32 = -1.1;
+/// How soft shading is before scripts set it.
+const FACE_SOFTEN: f32 = 7.0;
+/// Scales of the light and ambient color of units with their own light, by softness.
+const SOFT_LIGHT: [(f32, f32); 21] = [
+    (1.0, 1.0),
+    (1.0, 1.0),
+    (1.4, 1.2),
+    (1.2, 1.1),
+    (1.2, 1.1),
+    (1.3, 1.2),
+    (1.3, 1.2),
+    (1.4, 1.3),
+    (1.3, 1.15),
+    (1.25, 1.15),
+    (1.2, 1.1),
+    (1.1, 1.1),
+    (1.2, 1.15),
+    (1.3, 1.2),
+    (1.3, 1.2),
+    (1.3, 1.2),
+    (1.0, 1.0),
+    (1.0, 1.0),
+    (1.0, 1.0),
+    (1.0, 1.0),
+    (1.3, 1.2),
+];
+/// Coordinates of this value leave the others alone and move theirs.
+const MOVES: f32 = 65536.0;
+/// A unit's motion groups, of which the first is its body's.
+const GROUPS: usize = 12;
 
 /// How a camera's image is processed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,14 +76,33 @@ pub struct CameraLook {
 
 /// The bloom of events that do not choose one.
 const EVENT_BLOOM: [f32; 3] = [2.0, 0.98, 0.4];
+const EVENT_BLOOMS: [(i32, [f32; 3]); 1] = [(602, [1.5, 0.98, 0.4])];
 /// Depth of field per event and camera ("" for the event's other cameras).
-const CAMERA_FOCUS: [(i32, &str, [f32; 3]); 2] =
-    [(601, "cam01", [2.0, 5.6, 45.0]), (601, "", [1.5, 5.6, 55.0])];
+const CAMERA_FOCUS: [(i32, &str, [f32; 3]); 7] = [
+    (601, "cam01", [2.0, 5.6, 45.0]),
+    (601, "", [1.5, 5.6, 55.0]),
+    (602, "cam01", [4.0, 2.0, 31.0]),
+    (602, "cam015", [3.0, 2.5, 32.0]),
+    (602, "cam02", [3.0, 2.5, 32.0]),
+    (602, "cam04", [3.0, 1.5, 25.0]),
+    (602, "cam03", [4.0, 3.5, 48.0]),
+];
 
 /// The look of `camera` in `event`.
 pub fn camera_look(event: i32, camera: &str) -> CameraLook {
     let of = |name: &str| CAMERA_FOCUS.iter().find(|f| f.0 == event && f.1 == name).map(|f| f.2);
-    CameraLook { depth_of_field: of(camera).or_else(|| of("")), bloom: Some(EVENT_BLOOM) }
+    let bloom = EVENT_BLOOMS.iter().find(|b| b.0 == event).map_or(EVENT_BLOOM, |b| b.1);
+    CameraLook { depth_of_field: of(camera).or_else(|| of("")), bloom: Some(bloom) }
+}
+
+/// Percentage of the sky filter's colors `event` shows.
+pub fn sky_colors(event: i32) -> i32 {
+    SKY_COLORS.iter().find(|s| s.0 == event).map_or(100, |s| s.1)
+}
+
+/// How much of the scene's light and fog color `event`'s field takes.
+pub fn field_light(event: i32) -> (f32, f32) {
+    FIELD_LIGHT.iter().find(|f| f.0 == event).map_or((1.0, 1.0), |f| f.1)
 }
 
 /// Bloom of the areas of fields: (field, area), setting.
@@ -66,12 +129,77 @@ pub fn unit_light(prefab: &str) -> Option<UnitLight> {
     (prefab == "npc_yuuko_e601").then_some(UnitLight { ramp: 15.0, start: -0.2, light: 0.8, ambient: 0.7 })
 }
 
+/// How a unit is lit: the light's color, the ambient color, the way the light shines, the toon ramp and where it
+/// starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UnitLighting {
+    pub color: [f32; 3],
+    pub ambient: [f32; 3],
+    pub dir: [f32; 3],
+    pub ramp: f32,
+    pub start: f32,
+}
+
+/// The shadow characters cast, as a light shining from a point sees them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+    /// Where the light shines from, in the models' units.
+    pub pos: [f32; 3],
+    /// Degrees it is turned about x, then y.
+    pub turn: [f32; 2],
+    /// Half the height it sees, and how far.
+    pub size: f32,
+    pub far: f32,
+    pub strength: f32,
+    /// Where the caster stands (x, z), and the height of the ground there.
+    pub caster: [f32; 2],
+    pub ground: f32,
+    /// The shadow falls only in front of the caster.
+    pub in_front: bool,
+    /// How much the shadow fades with height.
+    pub fades: f32,
+}
+
+/// The shadow of an event: where the light shines from, how it is turned, how much it sees.
+const EVENT_SHADOWS: [(i32, [f32; 3], [f32; 2], f32); 1] = [(602, [-52.0, 2.0, -3.5], [60.0, 50.0], 3.0)];
+const SHADOW_FAR: f32 = 10.0;
+const EVENT_SHADOW: f32 = 0.2;
+/// Shadows of units in a placed light: the light's distance from them, its height, turn and what it sees.
+const UNIT_SHADOW_BACK: f32 = 50.0;
+const SHADOW_UP: f32 = 200.0;
+const UNIT_SHADOW_TURN: f32 = 70.0;
+const UNIT_SHADOW_SIZE: f32 = 2.0;
+/// Angles in shadows are worked out with this.
+#[allow(clippy::approx_constant)]
+const SHADOW_PI: f32 = 3.14;
+/// The player's shadow: the light's distance, turn, what it sees, its strength and the part of it that shows.
+const PLAYER_SHADOW: (f32, f32, f32, f32) = (80.0, 60.0, 0.4, 20.0 / 48.0);
+const PLAYER_SHADOW_SIZE: f32 = 1.2;
+/// The same in fields with a strong light.
+const STRONG_FIELDS: [i32; 3] = [18, 28, 30];
+const STRONG_SHADOW: (f32, f32, f32, f32) = (40.0, 75.0, 0.8, 1.0);
+const STRONG_FADE: f32 = 4.0;
+/// The player's light when it shines straight down.
+const DOWN_LIGHT: [f32; 2] = [0.2, 0.1];
+const DOWN: f32 = 0.01;
+/// The shadow of the overview's mark: the light's turn, what it sees and its strength.
+const MARK_SHADOW: ([f32; 2], f32, f32) = ([90.0, 140.0], 2.0, 0.2);
+/// How much stronger shadows are in some fields, and areas of them.
+const FIELD_SHADOWS: [(i32, f32); 4] = [(31, 1.2), (32, 1.2), (36, 1.2), (37, 1.2)];
+const AREA_SHADOWS: [((i32, i32), f32); 5] =
+    [((19, 7), 1.5), ((20, 1), 0.4), ((20, 2), 0.4), ((20, 14), 0.4), ((20, 25), 0.4)];
+/// Fields with a lower ground.
+const LOW_FIELDS: std::ops::RangeInclusive<i32> = 41..=45;
+const LOW_SHADOW: f32 = 1.3;
+const LOW_GROUND: f32 = 60.0;
+
 /// Which of an event's objects a script's id names.
 #[derive(Clone, Debug, PartialEq)]
 enum Object {
     Camera(usize),
     Path(usize),
     Point(usize),
+    Light(usize),
     Unit(usize),
 }
 
@@ -136,6 +264,7 @@ struct PathMotion {
     path: usize,
     frame: f32,
     looping: bool,
+    paused: bool,
 }
 
 /// How a motion ends.
@@ -225,6 +354,40 @@ struct MotionStart {
     blend: i32,
 }
 
+/// A motion of a group of a unit (its face, its mouth).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Extra {
+    /// How it ends; none before the first one.
+    mode: Option<ExtraMode>,
+    /// It has not started yet.
+    pending: bool,
+    motion: i32,
+    /// Blend length, ticks.
+    blend: i32,
+    /// The motion it plays, and whether again and again.
+    playing: Option<(i32, bool)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtraMode {
+    /// Once, then the group's waiting motion.
+    Single,
+    Loop,
+    Once,
+    /// Once, whatever the lips do.
+    Kept,
+    Other,
+}
+
+/// A sound of a unit's motion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MotionSound {
+    motion: i32,
+    frame: i32,
+    sound: i32,
+    played: bool,
+}
+
 /// A unit (character or prop).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Unit {
@@ -247,6 +410,16 @@ pub struct Unit {
     pub controlled: Option<Controlled>,
     /// Its own light, in place of the scene's.
     pub light: Option<OwnLight>,
+    /// Its light has its own colors.
+    own_colors: bool,
+    /// The placed light that lights it.
+    placed_light: Option<usize>,
+    /// It casts a shadow.
+    pub shadow: bool,
+    extra: [Extra; GROUPS],
+    lip_group: usize,
+    lip_motion: i32,
+    sounds: Vec<MotionSound>,
     /// The bundle, folder and prefab of its model.
     pub bundle: String,
     pub dir: String,
@@ -365,6 +538,13 @@ pub trait SceneView {
     fn change_motion(&mut self, id: i32, motion: i32, blend: f32);
     /// Whether the unit's motion has played to its end.
     fn motion_ended(&self, id: i32) -> bool;
+    /// The frame the unit's motion `motion` is at, unless it is still blending into it.
+    fn motion_frame(&self, id: i32, motion: i32) -> Option<i32>;
+    /// Start motion `motion` (none: the one it starts with) of group `group` of a unit, blending over `blend`
+    /// seconds.
+    fn play_group(&mut self, id: i32, group: usize, motion: Option<i32>, blend: f32);
+    /// Whether the group's motion has played to its end.
+    fn group_ended(&self, id: i32, group: usize) -> bool;
 }
 
 /// What the scene needs from the game.
@@ -409,9 +589,17 @@ pub struct SceneState {
     pub fog_color: Value<3>,
     /// Maximum, minimum, near, far.
     pub fog: Value<4>,
+    lights: Vec<FieldLight>,
+    /// How soft shading is, and its bias.
+    soften: Option<Value<2>>,
     pub effects: ScreenEffects,
     /// Sky filter number, blend mode and alpha offset.
     pub sky: Option<(usize, i32, i32)>,
+    pub lips: Lips,
+    /// The state of speech, for this tick.
+    pub speech: Speech,
+    /// Sounds of the event its units' motions made.
+    pub sounds: Vec<i32>,
 }
 
 impl SceneState {
@@ -484,7 +672,7 @@ impl SceneState {
     pub fn move_camera(&mut self, camera: i32, path: i32) {
         match (self.object(camera).cloned(), self.object(path).cloned()) {
             (Some(Object::Camera(c)), Some(Object::Path(p))) => {
-                self.moves[c] = Some(PathMotion { path: p, frame: 0.0, looping: false });
+                self.moves[c] = Some(PathMotion { path: p, frame: 0.0, looping: false, paused: false });
             }
             _ => log::warn!("camera path: {camera} or {path} is missing"),
         }
@@ -498,6 +686,229 @@ impl SceneState {
                 }
             }
             _ => log::warn!("path loop: {object} is not a camera"),
+        }
+    }
+
+    /// Hold a camera on its path, or let it go on.
+    pub fn pause_path(&mut self, object: i32, paused: bool) {
+        match self.object(object) {
+            Some(&Object::Camera(c)) => {
+                if let Some(m) = &mut self.moves[c] {
+                    m.paused = paused;
+                }
+            }
+            _ => log::warn!("path pause: {object} is not a camera"),
+        }
+    }
+
+    /// Put a unit at `pos`; special coordinates move it along one axis.
+    pub fn set_unit_pos(&mut self, unit: i32, pos: [f32; 3]) {
+        let Some(u) = self.unit_mut(unit) else { return };
+        let p = &mut u.place.pos;
+        match pos.map(|v| v == MOVES) {
+            [_, true, true] => p[0] += pos[0],
+            [true, _, true] => p[1] += pos[1],
+            [true, true, _] => p[2] += pos[2],
+            _ => *p = pos,
+        }
+    }
+
+    /// Turn a unit (degrees): around y, then x, then z.
+    pub fn set_unit_rot(&mut self, unit: i32, deg: [f32; 3]) {
+        let about = |axis: usize| {
+            let (s, c) = (deg[axis].to_radians() * -0.5).sin_cos();
+            let mut q = [0.0, 0.0, 0.0, c];
+            q[axis] = s;
+            q
+        };
+        if let Some(u) = self.unit_mut(unit) {
+            u.place.rot = quat_mul(about(2), quat_mul(about(0), about(1)));
+        }
+    }
+
+    /// Give a unit's light its own colors.
+    pub fn light_unit(&mut self, unit: i32) {
+        if let Some(u) = self.unit_mut(unit) {
+            u.own_colors = true;
+        }
+    }
+
+    /// Light a unit with a placed light.
+    pub fn link_light(&mut self, unit: i32, light: i32) {
+        let Some(&Object::Light(l)) = self.object(light) else { return };
+        if let Some(u) = self.unit_mut(unit) {
+            u.placed_light = Some(l);
+        }
+    }
+
+    pub fn set_soften(&mut self, ticks: i32, soften: f32, bias: f32) {
+        let v = self.soften.get_or_insert(Value { now: [FACE_SOFTEN, 0.0], moving: None });
+        v.set(ticks, [soften, bias]);
+    }
+
+    /// How a unit standing at `centre` is lit.
+    pub fn unit_lighting(&self, u: &Unit, centre: [f32; 3]) -> UnitLighting {
+        let (color, ambient) = u.colors(self.light_color.now, self.ambient.now);
+        let mut l = UnitLighting { color, ambient, dir: self.light_dir.now, ramp: 0.0, start: 0.0 };
+        let placed = u.placed_light.and_then(|i| self.lights.get(i));
+        if let Some(p) = placed {
+            let way: [f32; 3] = std::array::from_fn(|i| centre[i] - p.place.pos[i]);
+            let far = way.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let k = if far <= p.inside {
+                1.0
+            } else if far < p.outside {
+                1.0 - (far - p.inside) / (p.outside - p.inside)
+            } else {
+                0.0
+            };
+            // Colors are kept in bytes of which 128 is one.
+            let toward = |a: [f32; 3], b: [f32; 3]| {
+                std::array::from_fn(|i| ((a[i] * (1.0 - k) + b[i] * k) * OPAQUE) as i32 as f32 / OPAQUE)
+            };
+            l.color = toward(l.color, p.color);
+            l.ambient = toward(l.ambient, p.ambient);
+            l.dir = way;
+            let [face, face_bias] = self.soften.map_or([FACE_SOFTEN, 0.0], |s| s.now);
+            let (mut soften, mut bias) = (p.soften, p.bias);
+            if soften >= 1.0 {
+                soften = face * (1.0 - k) + soften * k;
+                bias = face_bias * (1.0 - k) + bias * k;
+            }
+            (l.ramp, l.start) = (soften.min(SOFTEST) + SOFTEN_STEP, bias * BIAS_SCALE);
+        }
+        if placed.is_some() || u.own_colors {
+            let (a, b) = SOFT_LIGHT.get((l.ramp + SOFTEN_STEP) as usize).copied().unwrap_or((1.0, 1.0));
+            l.color = l.color.map(|v| v * a);
+            l.ambient = l.ambient.map(|v| v * b);
+        }
+        l
+    }
+
+    /// The shadow the characters cast, `t` of the way from the last tick to this one.
+    pub fn shadow(&self, t: f32) -> Option<Shadow> {
+        match self.place {
+            Some(place) => self.player_shadow(place, t),
+            None => self.event_shadow(),
+        }
+    }
+
+    fn event_shadow(&self) -> Option<Shadow> {
+        // Every unit with a shadow in a placed light moves the light of them all to itself.
+        let shaded = |u: &&Unit| u.shown && u.shadow && u.placed_light.is_some();
+        let last = self.units.iter().rev().find(shaded);
+        let placed = last.and_then(|u| Some((u, self.lights.get(u.placed_light?)?)));
+        let ground = last.map_or(0.0, |u| u.place.pos[1]);
+        let mut s = Shadow {
+            pos: [0.0; 3],
+            turn: [UNIT_SHADOW_TURN, 0.0],
+            size: UNIT_SHADOW_SIZE,
+            far: SHADOW_FAR,
+            strength: EVENT_SHADOW,
+            caster: [0.0; 2],
+            ground,
+            in_front: false,
+            fades: 1.0,
+        };
+        if let Some(e) = EVENT_SHADOWS.iter().find(|e| e.0 == self.event) {
+            (s.pos, s.turn, s.size) = (e.1, e.2, e.3);
+            return Some(s);
+        }
+        let (u, light) = placed?;
+        let p = u.place.pos;
+        let way: [f32; 3] = std::array::from_fn(|i| p[i] - light.place.pos[i]);
+        let n = way.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let way = way.map(|v| v / n);
+        s.pos = shadow_from(p, [way[0], way[2]], UNIT_SHADOW_BACK);
+        s.turn[1] = way[0].atan2(way[2]) * 180.0 / SHADOW_PI;
+        Some(s)
+    }
+
+    fn player_shadow(&self, place: (i32, i32), t: f32) -> Option<Shadow> {
+        let (field, area) = place;
+        if (2..10).contains(&field) {
+            return None;
+        }
+        let u = self.units.iter().find(|u| Some(u.id) == self.player && u.shown)?;
+        let p = u.controlled.map_or(u.place.pos, |c| c.place(t).0);
+        let [x, _, z] = u.light?.dir;
+        let n = (x * x + z * z).sqrt();
+        let way = if n < DOWN { DOWN_LIGHT } else { [x / n, z / n] };
+        let strong = STRONG_FIELDS.contains(&field);
+        let (back, turn, strength, part) = if strong { STRONG_SHADOW } else { PLAYER_SHADOW };
+        let mut s = Shadow {
+            pos: shadow_from(p, way, back),
+            turn: [turn, way[0].atan2(way[1]) * 180.0 / SHADOW_PI],
+            size: PLAYER_SHADOW_SIZE,
+            far: SHADOW_FAR,
+            strength: strength * part,
+            caster: [p[0], p[2]],
+            ground: p[1],
+            in_front: true,
+            fades: if strong { STRONG_FADE } else { 1.0 },
+        };
+        if self.overview {
+            (s.turn, s.size, s.strength) = MARK_SHADOW;
+        }
+        let of_area = AREA_SHADOWS.iter().find(|a| a.0 == (field, area)).map(|a| a.1);
+        let of_field = FIELD_SHADOWS.iter().find(|f| f.0 == field).map(|f| f.1);
+        s.strength *= of_area.or(of_field).unwrap_or(1.0);
+        if LOW_FIELDS.contains(&field) {
+            s.strength *= LOW_SHADOW;
+            s.ground += LOW_GROUND;
+        }
+        Some(s)
+    }
+
+    pub fn shade_unit(&mut self, unit: i32) {
+        if let Some(u) = self.unit_mut(unit) {
+            u.shadow = true;
+        }
+    }
+
+    /// Start a motion of a group: `mode` 0 plays it once and then the group's waiting motion, 1 loops it, 2 plays
+    /// it once.
+    pub fn start_group(&mut self, unit: i32, group: i32, motion: i32, blend: i32, mode: i32) {
+        let Some(u) = self.unit_mut(unit) else { return };
+        let Some(e) = usize::try_from(group).ok().and_then(|g| u.extra.get_mut(g)) else { return };
+        let mode = match mode {
+            0 => ExtraMode::Single,
+            1 => ExtraMode::Loop,
+            2 => ExtraMode::Once,
+            4 => ExtraMode::Kept,
+            _ => ExtraMode::Other,
+        };
+        (e.mode, e.pending, e.motion, e.blend) = (Some(mode), true, motion, blend);
+    }
+
+    /// Choose the unit that speaks, and its mouth's group and motion. `now`: the mouth moves at once.
+    pub fn set_lips(&mut self, unit: i32, group: i32, motion: i32, now: bool) {
+        let Some(u) = self.unit_mut(unit) else { return };
+        (u.lip_group, u.lip_motion) = (group.max(0) as usize, motion);
+        (self.lips.unit, self.lips.speaker) = (Some(unit), Some(unit));
+        if now {
+            self.start_group(unit, group, motion, 0, 1);
+        }
+    }
+
+    /// What messages did to the lips. `english`: voices are English.
+    pub fn lip_event(&mut self, e: &LipEvent, english: bool, view: &mut dyn SceneView) {
+        match e {
+            LipEvent::Page => {
+                let Some(id) = self.lips.speaker else { return };
+                let Some((group, motion)) = self.unit_mut(id).map(|u| (u.lip_group, u.lip_motion)) else {
+                    return;
+                };
+                self.start_group(id, group as i32, motion, 0, 1);
+                self.lips.unit = Some(id);
+            }
+            LipEvent::Voice(id) => self.lips.voice(id, english),
+            LipEvent::Stop => {
+                if let Some(u) = self.lips.stop().and_then(|id| self.unit_mut(id))
+                    && u.extra.get(u.lip_group).is_some_and(|e| e.mode != Some(ExtraMode::Kept))
+                {
+                    u.rest_group(view, u.lip_group);
+                }
+            }
         }
     }
 
@@ -684,20 +1095,34 @@ impl SceneState {
             if let Some([v]) = path.fovy.at(m.frame) {
                 camera.fovy = v;
             }
-            if m.frame < path.last_frame() {
-                m.frame += 1.0;
-            } else if m.looping {
-                m.frame = 0.0;
+            match m.frame < path.last_frame() {
+                _ if m.paused => {}
+                true => m.frame += 1.0,
+                false if m.looping => m.frame = 0.0,
+                false => {}
             }
         }
+        if let Some((id, mouth)) = self.lips.tick(1.0 / crate::GAME_TICK_HZ as f32)
+            && let Some(u) = self.unit_mut(id)
+        {
+            u.mouth(view, mouth);
+        }
+        let (speech, timed) = (self.speech, self.lips.timed());
         for u in &mut self.units {
             u.tick(view);
+            if u.controlled.is_none() {
+                u.tick_groups(view, speech, timed);
+                u.tick_sounds(view, &mut self.sounds);
+            }
         }
         self.light_color.step();
         self.light_dir.step();
         self.ambient.step();
         self.fog_color.step();
         self.fog.step();
+        if let Some(s) = &mut self.soften {
+            s.step();
+        }
         // The tick a camera takes over is not drawn, unless it stands where the last one did.
         self.hold = self.camera.is_none() && !(self.following && self.follow.is_some());
         let active = (self.camera, self.following);
@@ -810,6 +1235,76 @@ impl Unit {
 }
 
 impl Unit {
+    /// The light of the scene as the unit takes it: its color and the ambient color.
+    fn colors(&self, light: [f32; 3], ambient: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        if self.own_colors { ([UNIT_LIGHT; 3], [UNIT_AMBIENT; 3]) } else { (light, ambient) }
+    }
+
+    /// The mouth begins to move or comes to rest.
+    fn mouth(&mut self, view: &mut dyn SceneView, mouth: Mouth) {
+        let group = self.lip_group;
+        let Some(e) = self.extra.get_mut(group) else { return };
+        match mouth {
+            Mouth::Moves if !matches!(e.mode, Some(ExtraMode::Single | ExtraMode::Kept)) => {
+                e.playing = Some((e.motion, true));
+                view.play_group(self.id, group, Some(e.motion), e.blend as f32 / crate::GAME_TICK_HZ as f32);
+            }
+            _ => self.rest_group(view, group),
+        }
+    }
+
+    /// A group goes back to the state it starts with.
+    fn rest_group(&mut self, view: &mut dyn SceneView, group: usize) {
+        if let Some(e) = self.extra.get_mut(group)
+            && e.playing.take().is_some()
+        {
+            view.play_group(self.id, group, None, 0.0);
+        }
+    }
+
+    /// One tick of the groups besides the body's.
+    fn tick_groups(&mut self, view: &mut dyn SceneView, speech: Speech, timed: bool) {
+        for g in 1..GROUPS {
+            let Some(mode) = self.extra[g].mode else { continue };
+            let lips = g == self.lip_group && !matches!(mode, ExtraMode::Single | ExtraMode::Kept);
+            if self.extra[g].pending && (!lips || speech.voice) {
+                let e = &mut self.extra[g];
+                e.pending = false;
+                e.playing = Some((e.motion, mode == ExtraMode::Loop));
+                let blend = e.blend as f32 / crate::GAME_TICK_HZ as f32;
+                view.play_group(self.id, g, Some(e.motion), blend);
+            }
+            if lips && !timed && !speech.speaking {
+                self.rest_group(view, g);
+            }
+            let Some((motion, again)) = self.extra[g].playing else { continue };
+            if view.group_ended(self.id, g) {
+                if mode == ExtraMode::Single {
+                    self.extra[g].playing = Some((0, true));
+                    view.play_group(self.id, g, Some(0), 0.0);
+                } else if again {
+                    view.play_group(self.id, g, Some(motion), 0.0);
+                }
+            }
+        }
+    }
+
+    /// The sounds of the motion it is in.
+    fn tick_sounds(&mut self, view: &dyn SceneView, out: &mut Vec<i32>) {
+        if self.sounds.iter().all(|s| s.motion != self.motion || s.played) {
+            return;
+        }
+        let Some(frame) = view.motion_frame(self.id, self.motion) else { return };
+        for s in self.sounds.iter_mut().filter(|s| s.motion == self.motion && !s.played) {
+            if s.frame - 1 <= frame {
+                s.played = true;
+                out.push(s.sound);
+            }
+        }
+    }
+}
+
+impl Unit {
     /// One tick of walking.
     fn walk(&mut self, view: &mut dyn SceneView, way: [f32; 3], step: f32, turn: f32) {
         if let Some(s) = self.start.filter(|s| s.motion != self.motion) {
@@ -833,8 +1328,13 @@ impl Unit {
     }
 }
 
-/// Load an event's pack and asset list.
-pub fn load_pack<C: SceneHost + ?Sized>(ctx: &mut C, event: i32) {
+/// Where the light of a shadow shines from, `back` along its way (x, z) from a caster at `p`.
+fn shadow_from(p: [f32; 3], way: [f32; 2], back: f32) -> [f32; 3] {
+    [(p[0] - way[0] * back) / 100.0, (SHADOW_UP - p[1]) / 100.0, (p[2] - way[1] * back) / 100.0]
+}
+
+/// Load an event's pack and asset list. `english`: voices are English.
+pub fn load_pack<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, english: bool) {
     let bundle = format!("e{event:03}");
     let file = |ctx: &mut C, name: &str| ctx.scene_file(&bundle, &format!("dds3data/event/{bundle}/{name}"));
     let pack = match file(ctx, &format!("{bundle}.be.bytes")).map(EventPack::parse) {
@@ -843,6 +1343,12 @@ pub fn load_pack<C: SceneHost + ?Sized>(ctx: &mut C, event: i32) {
         None => return log::error!("event pack {event} not found"),
     };
     let list = file(ctx, &format!("{bundle}list.bytes")).map(|d| parse_list(&d)).unwrap_or_default();
+    if list.iter().any(|e| e.kind == LIST_LIPS) {
+        let name = format!("{bundle}kuti{}.bytes", if english { "_e" } else { "" });
+        if let Some(d) = file(ctx, &name) {
+            ctx.scene().lips.set_times(parse_times(&d));
+        }
+    }
     ctx.scene().packs.insert(event, (pack, list));
 }
 
@@ -863,11 +1369,22 @@ pub fn load_field<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, id: i32) {
         Some(Err(e)) => return log::error!("field {id} of event {event}: {e:#}"),
         None => return log::error!("event {event} has no field objects"),
     };
+    let lights = pack.items.iter().find(|i| i.kind == PACK_FIELD_MODEL).and_then(|i| pack.bytes(i));
+    let lights = match lights.map(parse_lights) {
+        Some(Ok(l)) => l,
+        Some(Err(e)) => return log::error!("field {id} of event {event}: {e:#}"),
+        None => Vec::new(),
+    };
     let Some(entry) = list.iter().find(|e| e.kind == LIST_FIELD).cloned() else {
         return log::error!("event {event} lists no field");
     };
     let field = FieldModel { bundle: entry.bundle, dir: entry.dir, prefab: entry.prefab };
     place_area(ctx, objects, field);
+    let scene = ctx.scene();
+    for (i, l) in lights.iter().enumerate() {
+        scene.add_object(&l.place.name, Object::Light(i));
+    }
+    scene.lights = lights;
 }
 
 /// Show a field's model and place its objects.
@@ -903,17 +1420,25 @@ pub fn clear_field<C: SceneHost + ?Sized>(ctx: &mut C) {
 /// Add unit `id` of an event's pack. Returns its script id, or -1.
 pub fn add_unit<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, id: i32) -> i32 {
     let (scene, view) = ctx.scene_view();
-    let Some((pack, list)) = scene.packs.get(&event) else {
+    let Some((pack, _)) = scene.packs.get(&event) else {
         log::error!("unit {id} of event {event}: its pack is not loaded");
         return -1;
     };
-    let name = pack.item(PACK_UNIT, id as u32).map(|i| i.name.to_uppercase());
-    let entry = list.iter().find(|e| e.kind == LIST_UNIT && Some(e.name.to_uppercase()) == name).cloned();
-    let Some(entry) = entry else {
+    let name = pack.item(PACK_UNIT, id as u32).map(|i| i.name.as_str());
+    let Some((bundle, dir, prefab)) = name.and_then(|n| event_model(event, n)) else {
         log::error!("event {event} has no model for unit {id}");
         return -1;
     };
-    place_model(scene, view, entry.bundle, entry.dir, entry.prefab)
+    let sounds: Vec<MotionSound> = pack
+        .motion_sounds(id as u32)
+        .into_iter()
+        .map(|(motion, frame, sound)| MotionSound { motion, frame, sound, played: false })
+        .collect();
+    let unit = place_model(scene, view, bundle, dir, prefab);
+    if let Some(u) = scene.unit_mut(unit) {
+        u.sounds = sounds;
+    }
+    unit
 }
 
 /// Add a unit with the given model at the origin. Returns its script id.
@@ -941,6 +1466,13 @@ fn place_model(
         scripted: false,
         controlled: None,
         light: None,
+        own_colors: false,
+        placed_light: None,
+        shadow: false,
+        extra: [Extra::default(); GROUPS],
+        lip_group: 0,
+        lip_motion: 0,
+        sounds: Vec::new(),
         bundle,
         dir,
         prefab,
@@ -1005,6 +1537,9 @@ mod tests {
     struct View {
         played: Vec<(i32, i32, f32)>,
         ended: bool,
+        frame: Option<i32>,
+        groups: Vec<(usize, Option<i32>)>,
+        group_ended: bool,
     }
 
     impl SceneView for View {
@@ -1021,6 +1556,15 @@ mod tests {
         fn change_motion(&mut self, _: i32, _: i32, _: f32) {}
         fn motion_ended(&self, _: i32) -> bool {
             self.ended
+        }
+        fn motion_frame(&self, _: i32, _: i32) -> Option<i32> {
+            self.frame
+        }
+        fn play_group(&mut self, _: i32, group: usize, motion: Option<i32>, _: f32) {
+            self.groups.push((group, motion));
+        }
+        fn group_ended(&self, _: i32, _: usize) -> bool {
+            self.group_ended
         }
     }
 
@@ -1068,11 +1612,118 @@ mod tests {
             scripted: false,
             controlled: None,
             light: None,
+            own_colors: false,
+            placed_light: None,
+            shadow: false,
+            extra: [Extra::default(); GROUPS],
+            lip_group: 0,
+            lip_motion: 0,
+            sounds: Vec::new(),
             bundle: String::new(),
             dir: String::new(),
             prefab: String::new(),
         });
         s
+    }
+
+    #[test]
+    fn units_are_moved_along_axes_and_turned() {
+        let mut s = scene();
+        let id = s.units[0].id;
+        s.set_unit_pos(id, [1.0, 2.0, 3.0]);
+        s.set_unit_pos(id, [MOVES, 5.0, MOVES]);
+        assert_eq!(s.units[0].place.pos, [1.0, 7.0, 3.0]);
+        s.set_unit_rot(id, [0.0, -90.0, 0.0]);
+        let q = quat_y(std::f32::consts::FRAC_PI_2);
+        assert!(s.units[0].place.rot.iter().zip(q).all(|(a, b)| (a - b).abs() < 1e-6));
+    }
+
+    #[test]
+    fn groups_play_their_motions_and_the_mouth_waits_for_the_voice() {
+        let (mut s, mut v) = (scene(), View::default());
+        s.event = 602;
+        let id = s.units[0].id;
+        // Once, then the waiting motion again and again.
+        s.start_group(id, 2, 4, 0, 0);
+        s.tick(&mut v);
+        assert_eq!(v.groups, [(2, Some(4))]);
+        v.group_ended = true;
+        s.tick(&mut v);
+        assert_eq!(v.groups.last(), Some(&(2, Some(0))));
+        v.group_ended = false;
+        v.groups.clear();
+        s.start_group(id, 2, 1, 0, 2);
+        s.set_lips(id, 3, 1, true);
+        s.tick(&mut v);
+        assert_eq!(v.groups, [(2, Some(1))]);
+        s.speech = Speech { speaking: true, voice: true };
+        s.tick(&mut v);
+        assert_eq!(v.groups.last(), Some(&(3, Some(1))));
+        s.speech = Speech::default();
+        s.tick(&mut v);
+        s.tick(&mut v);
+        assert_eq!(v.groups[2..], [(3, None)]);
+    }
+
+    #[test]
+    fn placed_lights_light_units_by_distance() {
+        let mut s = scene();
+        let place = Placement { name: "l".into(), pos: [0.0; 3], rot: [0.0; 4], scale: [1.0; 3] };
+        s.lights.push(FieldLight {
+            place,
+            inside: 10.0,
+            outside: 20.0,
+            soften: 11.0,
+            bias: 0.0,
+            color: [1.0; 3],
+            ambient: [0.5; 3],
+        });
+        let (id, light) = (s.units[0].id, s.add_object("l", Object::Light(0)));
+        s.light_unit(id);
+        let near = |v: f32, w: f32| assert!((v - w).abs() < 0.01, "{v} {w}");
+        near(s.unit_lighting(&s.units[0], [0.0; 3]).color[0], UNIT_LIGHT);
+        s.link_light(id, light);
+        s.set_soften(0, 10.0, 0.0);
+        let l = s.unit_lighting(&s.units[0], [5.0, 0.0, 0.0]);
+        near(l.color[0], 1.1);
+        near(l.ambient[0], 0.55);
+        near(l.ramp, 11.0);
+        assert_eq!(l.dir, [5.0, 0.0, 0.0]);
+        // Half way out; as soft as half of both, 10.5.
+        let l = s.unit_lighting(&s.units[0], [15.0, 0.0, 0.0]);
+        near(l.ramp, 10.5);
+        near(l.color[0], (UNIT_LIGHT + 1.0) / 2.0 * 1.2);
+    }
+
+    #[test]
+    fn shadows_follow_the_player_and_are_the_events_own() {
+        let mut s = scene();
+        assert_eq!(s.shadow(1.0), None);
+        s.event = 602;
+        assert_eq!(s.shadow(1.0).unwrap().pos, [-52.0, 2.0, -3.5]);
+        s.event = 0;
+        s.place = Some((11, 1));
+        s.player = Some(s.units[0].id);
+        let light = OwnLight { color: [1.0; 3], dir: [0.0, 0.5, 2.0], ambient: [0.0; 3], ramp: 0.0 };
+        s.units[0].light = Some(light);
+        s.units[0].place.pos = [100.0, -300.0, 200.0];
+        let shadow = s.shadow(1.0).unwrap();
+        assert_eq!(shadow.pos, [1.0, 5.0, 1.2]);
+        assert_eq!((shadow.turn[1], shadow.caster, shadow.ground), (0.0, [100.0, 200.0], -300.0));
+        s.place = Some((5, 1));
+        assert_eq!(s.shadow(1.0), None);
+    }
+
+    #[test]
+    fn motions_make_their_sounds_once() {
+        let (mut s, mut v) = (scene(), View::default());
+        s.event = 602;
+        s.units[0].sounds = vec![MotionSound { motion: 0, frame: 10, sound: 70, played: false }];
+        for frame in [None, Some(8), Some(9), Some(10)] {
+            v.frame = frame;
+            s.tick(&mut v);
+        }
+        assert_eq!(s.sounds, [70]);
     }
 
     #[test]

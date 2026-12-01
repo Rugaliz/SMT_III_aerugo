@@ -200,6 +200,16 @@ impl Animator {
         (len > 0.0).then(|| p.time / len)
     }
 
+    /// When the layer is in the state `name` and not fading: how many times it has played through, its clip's
+    /// length and whether that loops.
+    pub fn settled_in(&self, layer: usize, name: &str) -> Option<(f32, f32, bool)> {
+        let state = self.state(layer, name)?;
+        let l = self.layers.get(layer).filter(|l| l.next.is_none() && l.current.state == state)?;
+        let clip = self.clip(layer, state)?;
+        let len = clip.length();
+        (len > 0.0).then(|| (l.current.time / len, len, clip.looping))
+    }
+
     fn clip(&self, layer: usize, state: usize) -> Option<&Clip> {
         self.def.clips.get(self.def.layers.get(layer)?.states.get(state)?.clip?)
     }

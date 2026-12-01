@@ -8,7 +8,7 @@ use aerugo_gfx::{TextDraw, TextGlobals, TextVertex};
 use aerugo_ui::font::FontAsset;
 use aerugo_ui::material::{BRIGHTNESS_LEVELS, CONTRAST_LEVELS, DEFAULT_LEVEL, TextMaterial};
 use aerugo_ui::text::{GlyphQuad, MaterialMetrics, TextStyle, layout, preferred_width};
-use aerugo_ui::{Affine, AssetRef, NodeId, TextureRef, UiText, UiTree};
+use aerugo_ui::{Affine, AssetRef, NodeId, TextureRef, UiText, UiTree, clip_quad};
 use aerugo_unity::{ObjRef, ReadOpts};
 use anyhow::{Context, Result, bail};
 
@@ -99,8 +99,8 @@ impl TextRenderer {
     /// The bundle and file index holding serialized file `file` (searched in the open bundles, then the font
     /// bundles).
     fn locate(assets: &mut Assets, file: &str) -> Option<(Rc<str>, usize)> {
-        if let Some((b, node)) = assets.opened_file(file) {
-            return Some((Rc::from(b), node));
+        if let Some((b, node)) = assets.bundle_of(file) {
+            return Some((b.into(), node));
         }
         for b in FONT_BUNDLES {
             let Ok(ar) = assets.bundle(b) else { continue };
@@ -303,7 +303,8 @@ impl TextRenderer {
                 None => mat.clone(),
                 Some(name) => self.tag_materials.get(name).cloned().flatten()?,
             };
-            let vertices = vertices(quads.iter().filter(|q| q.material == g), item.alpha);
+            let quads = quads.iter().filter(|q| q.material == g);
+            let vertices = vertices(quads, item.alpha, item.clip);
             if !vertices.is_empty() {
                 out.push(TextDraw { atlas, globals: globals(&m, &item.to_canvas, view), vertices });
             }
@@ -367,9 +368,25 @@ fn load_resource_material(p: &mut PlayerFiles, name: &str, extra_padding: bool) 
 }
 
 /// Two triangles per glyph: bottom-left, top-left, top-right and top-right, bottom-right, bottom-left.
-fn vertices<'a>(quads: impl Iterator<Item = &'a GlyphQuad>, alpha: f32) -> Vec<TextVertex> {
+fn vertices<'a>(
+    quads: impl Iterator<Item = &'a GlyphQuad>,
+    alpha: f32,
+    clip: Option<[f32; 4]>,
+) -> Vec<TextVertex> {
     let mut out = Vec::new();
     for q in quads {
+        let (mut pos, mut uv) = (q.pos, q.uv);
+        if let Some(clip) = clip {
+            // The right corners go the other way round in a glyph.
+            let swap = |c: &mut [[f32; 2]; 4]| c.swap(2, 3);
+            swap(&mut pos);
+            swap(&mut uv);
+            if !clip_quad(&mut pos, &mut uv, clip) {
+                continue;
+            }
+            swap(&mut pos);
+            swap(&mut uv);
+        }
         let v = |k: usize| {
             let mut color = q.colors[k].0;
             if alpha != 1.0 {
@@ -377,10 +394,10 @@ fn vertices<'a>(quads: impl Iterator<Item = &'a GlyphQuad>, alpha: f32) -> Vec<T
                 color[3] = (f32::from(color[3]) * alpha).round_ties_even() as u8;
             }
             TextVertex {
-                pos: [q.pos[k][0], q.pos[k][1], 0.0],
+                pos: [pos[k][0], pos[k][1], 0.0],
                 normal: [0.0, 0.0, -1.0],
                 color,
-                uv0: q.uv[k],
+                uv0: uv[k],
                 // Face-texture coordinates are not packed: the face and outline textures are plain white.
                 uv1: [0.0, q.scale],
             }

@@ -4,13 +4,23 @@
 layout(set = 1, binding = 0) uniform sampler2D t_main;
 layout(set = 1, binding = 1) uniform sampler2D t_toon;
 layout(set = 1, binding = 2) uniform sampler2D t_ramp;
+layout(set = 1, binding = 3) uniform sampler2D t_shadow;
 layout(location = 0) in vec3 v_pos;
 layout(location = 1) in vec3 v_normal;
 layout(location = 2) in vec2 v_uv;
 layout(location = 3) in vec4 v_color;
 layout(location = 4) in float v_fog;
 layout(location = 5) in vec2 v_ramp_uv;
+layout(location = 6) in vec4 v_shadow;
+layout(location = 7) in float v_shade;
 layout(location = 0) out vec4 o_color;
+// The output's alpha is the part of the pixel the surface covers.
+layout(constant_id = 0) const uint COVERAGE = 0;
+
+// The part of the pixel on the visible side (v >= 0) of a cut-out's edge.
+float covered(float v) {
+    return clamp(v / max(fwidth(v), 1e-5) + 0.5, 0.0, 1.0);
+}
 
 vec3 contrast(vec3 c, float k) {
     return k != 0.0 ? 1.0 / (1.0 + exp2((c - 0.5) * -k * 1.442695022)) : c;
@@ -51,14 +61,25 @@ vec4 field() {
     } else {
         c.rgb *= s.ex_light.rgb;
     }
+    // The shadow of the characters.
+    if (v_shade > 0.0) {
+        vec2 at = v_shadow.xy / v_shadow.w;
+        c.rgb *= 1.0 - texture(t_shadow, vec2(0.5 + 0.5 * at.x, 0.5 - 0.5 * at.y)).r * min(v_shade, 1.0);
+    }
     vec3 rgb = c.rgb * (s.ambient_light.rgb + 0.5);
     float a = c.a * s.alpha.x * 0.01;
     vec3 f = fogged(rgb);
-    if (s.mode.z == 0.0) return vec4(f, clamp(a * s.alpha.y, 0.0, 1.0));
+    if (s.mode.z == 0.0) return vec4(f, COVERAGE != 0 ? 1.0 : clamp(a * s.alpha.y, 0.0, 1.0));
     // Transparent by the image's alpha.
     bool blended = s.mode.w == 3.0;
     float at = a * s.alpha.y;
-    if ((blended ? at + s.alpha.w : at - 0.5 - s.alpha.w) < 0.0) discard;
+    float edge = blended ? at + s.alpha.w : at - 0.5 - s.alpha.w;
+    if (COVERAGE != 0) {
+        float cover = covered(edge);
+        if (cover <= 0.0) discard;
+        return vec4(f * (blended ? at : 1.0), cover);
+    }
+    if (edge < 0.0) discard;
     float w = blended ? at : 1.0;
     return vec4(f * w, w);
 }
@@ -95,12 +116,18 @@ vec4 character() {
         a *= s.alpha.y;
     }
     c = fogged(c);
+    float cover = 1.0;
     if (s.mode.z != 0.0) {
-        if (a + s.alpha.w < 0.0) discard;
+        if (COVERAGE != 0) {
+            cover = covered(a + s.alpha.w);
+            if (cover <= 0.0) discard;
+        } else if (a + s.alpha.w < 0.0) {
+            discard;
+        }
         c *= s.mode.w == 0.0 ? 1.0 : a;
     }
     c = s.main_color.w == 0.0 || s.main_color.w == 2.0 ? c * s.all.rgb : vec3(dot(c, vec3(0.3, 0.6, 0.1)));
-    return vec4(clamp(contrast(c, s.emission.w), 0.0, 1.0), clamp(a, 0.0, 1.0));
+    return vec4(clamp(contrast(c, s.emission.w), 0.0, 1.0), COVERAGE != 0 ? cover : clamp(a, 0.0, 1.0));
 }
 
 void main() {
