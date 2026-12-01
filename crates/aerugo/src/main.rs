@@ -10,7 +10,9 @@
 //! scancode name, e.g. `Space`) for that one tick. `AERUGO_EXIT=<tick>` quits once that game tick is reached.
 
 mod assets;
+mod credits_view;
 mod field_view;
+mod fixed_texts;
 mod game;
 mod game_sound;
 mod input;
@@ -271,6 +273,9 @@ fn main() -> Result<()> {
             game.pad.update(input::gamepad_bits(&platform.input.buttons, &platform.input.axes));
             game.pad.update_sticks(input::sticks(&platform.input.axes));
             kernel.tick(&mut game);
+            if game.exit_requested {
+                break 'main;
+            }
         }
         // Animations run in real time, between and across ticks.
         game.screens.ui.advance_animators(frame_dt);
@@ -279,7 +284,7 @@ fn main() -> Result<()> {
         // Layout groups place their children from the current sizes and visibility, as the engine does before drawing.
         ui_renderer.measure_layout_texts(&mut game.screens.ui, game.language as usize);
         game.screens.ui.rebuild_layout();
-        game.screens.place_save_list();
+        game.screens.place_lists();
         // The scene is hidden behind the name entry screen.
         let scene = if view.is_some() || game.name_entry.running() {
             None

@@ -17,6 +17,8 @@ const VOICE_CHANNELS: usize = 2;
 const MIN_CROSSFADE: f32 = 0.1;
 /// Fade of music stopped by the event and menu commands.
 const FADE_OUT: f32 = 2.0;
+/// Seconds music takes to stop.
+const STOP_FADE: f32 = 0.1;
 /// Fade into the music a transition asks for.
 const TRANSITION_FADE: f32 = 1.0;
 /// Music is not started closer to its end than this.
@@ -453,6 +455,12 @@ impl Sounds {
         if id != -1 {
             self.fade_out_channels(b, id, FADE_OUT);
         }
+    }
+
+    /// Stop the music named `name`.
+    pub fn stop_music_named(&mut self, b: &mut dyn SoundBackend, name: &str) {
+        let id = self.ids.find_name(Kind::Music, name);
+        self.fade_out_channels(b, id, STOP_FADE);
     }
 
     /// Fade out music number `n`.

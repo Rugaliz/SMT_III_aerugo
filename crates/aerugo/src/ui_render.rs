@@ -41,6 +41,7 @@ impl UiRenderer {
     /// Measure the text nodes automatic layouts read (before the layout is rebuilt).
     pub fn measure_layout_texts(&mut self, ui: &mut UiTree, lang: usize) {
         ui.text_preferred.clear();
+        ui.text_heights.clear();
         open_player(&mut self.player, &mut self.assets.borrow_mut());
         for id in ui.layout_text_nodes() {
             let Some(t) = ui.text(id) else { continue };
@@ -52,6 +53,13 @@ impl UiRenderer {
                 &t.text,
                 lang,
             );
+            if ui.needs_text_height(id) {
+                let width = ui.rect(id)[2];
+                let h = self.text.borrow_mut().preferred_height(id, t, width, lang);
+                if let Some(h) = h {
+                    ui.text_heights.insert(id, h);
+                }
+            }
             if let Some(w) = w {
                 ui.text_preferred.insert(id, w);
             }

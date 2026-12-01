@@ -52,7 +52,7 @@ Yoyogi Park plays to its end. Characters cast their shadows in fields and events
 
 LOAD GAME lists the saved games of the file given with `--save` (the original's `SMT3HDDATA.sav`, which is only
 read) and goes on from the terminal where one was saved, with its event flags, variables, items and names. The
-party and the menus are not there yet.
+party and the menus are not there yet. The license information, the localization credits and EXIT work too.
 
 Useful while developing:
 

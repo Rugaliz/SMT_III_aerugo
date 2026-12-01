@@ -27,6 +27,11 @@ pub(crate) struct View {
     pub(crate) cursor: [f32; 3],
     pub(crate) name_window: bool,
     pub(crate) menu_destroyed: bool,
+    pub(crate) exit_question: String,
+    pub(crate) exit_param: i32,
+    pub(crate) exit_chosen: usize,
+    pub(crate) license: bool,
+    pub(crate) license_scroll: f32,
 }
 
 impl TitleView for View {
@@ -109,6 +114,25 @@ impl TitleView for View {
     fn set_name_window_shown(&mut self, shown: bool) {
         self.name_window = shown;
     }
+    fn set_exit_question(&mut self, text: &str) {
+        self.exit_question = text.to_string();
+    }
+    fn exit_param(&self) -> Option<i32> {
+        Some(self.exit_param)
+    }
+    fn set_exit_param(&mut self, v: i32) {
+        self.exit_param = v;
+    }
+    fn set_exit_answers(&mut self, _: [&str; 2], chosen: usize) {
+        self.exit_chosen = chosen;
+    }
+    fn set_license_shown(&mut self, shown: bool) {
+        self.license = shown;
+    }
+    fn set_license_text(&mut self, _: &str) {}
+    fn set_license_scroll(&mut self, scroll: f32) {
+        self.license_scroll = scroll;
+    }
     fn destroy_menu(&mut self) {
         self.menu_destroyed = true;
         self.loaded = false;
@@ -161,6 +185,7 @@ pub(crate) struct Ctx {
     pub(crate) mode_select: ModeSelect,
     pub(crate) modes: ModesView,
     pub(crate) bundles: Vec<String>,
+    pub(crate) exit_requested: bool,
     pub(crate) game_state: Vec<GameStateOp>,
     pub(crate) bgm: Vec<String>,
 }
@@ -361,6 +386,12 @@ impl TitleHost for Ctx {
     }
     fn suspend_data_exists(&self) -> bool {
         false
+    }
+    fn fixed_text(&mut self, n: usize) -> String {
+        n.to_string()
+    }
+    fn request_exit(&mut self) {
+        self.exit_requested = true;
     }
     fn dlc_message_pending(&mut self) -> bool {
         false

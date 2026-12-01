@@ -28,6 +28,15 @@ fn menu_note(n: usize) -> String {
 /// Help line objects.
 const MENU_NOTES: usize = 5;
 
+/// The question before leaving, and the license information.
+const MENU_QUESTION: &str = "titlemain/namechoice/talk_window/Text01TM";
+const MENU_ANSWERS: &str = "titlemain/talk01_choice";
+const LICENSE: &str = "license_infometion";
+const LICENSE_TEXT: &str = "license_infometion/scroll/content/Text (TMP)";
+const LICENSE_VIEW: &str = "license_infometion/scroll";
+const LICENSE_CONTENT: &str = "license_infometion/scroll/content";
+const LICENSE_HANDLE: &str = "license_infometion/Scrollbar/Sliding Area/Handle";
+
 /// Handles into the screens once loaded.
 #[derive(Debug, Clone, Copy)]
 struct Loaded {
@@ -102,10 +111,14 @@ pub struct TitleScreens {
     pub(crate) names: Option<crate::name_view::NameNodes>,
     /// The screen of saved games, while it exists.
     pub(crate) saves: Option<crate::load_view::LoadNodes>,
+    /// The credits' screen, while it exists.
+    pub(crate) credits: Option<crate::credits_view::CreditsNodes>,
     pub(crate) prompt: Option<NodeId>,
     /// The scripts' pictures, by number.
     pub(crate) pictures: Vec<NodeId>,
     pub(crate) place_title: Option<crate::field_view::PlaceTitle>,
+    /// Where the license information is scrolled to.
+    license_scroll: f32,
     /// Sprites of language textures already read (bundle, container path).
     switched_sprites: HashMap<(String, String), Option<Vec<Sprite>>>,
 }
@@ -124,6 +137,8 @@ impl TitleScreens {
             talk: None,
             names: None,
             saves: None,
+            credits: None,
+            license_scroll: 1.0,
             prompt: None,
             pictures: Vec::new(),
             place_title: None,
@@ -194,6 +209,38 @@ impl TitleScreens {
         if let Some(n) = node {
             self.ui.set_active(n, shown);
         }
+    }
+
+    fn menu_node(&self, path: &str) -> Option<NodeId> {
+        self.ui.find(self.menu()?.menu, path)
+    }
+
+    fn set_menu_text(&mut self, path: &str, text: &str) {
+        if let Some(n) = self.menu_node(path) {
+            self.ui.set_text(n, text);
+        }
+    }
+
+    /// Place scrolled lists, now that their sizes are known.
+    pub fn place_lists(&mut self) {
+        self.place_save_list();
+        if self.shown(self.menu_node(LICENSE)) {
+            let scroll = self.license_scroll;
+            let nodes = [LICENSE_VIEW, LICENSE_CONTENT, LICENSE_HANDLE].map(|p| self.menu_node(p));
+            self.place_scrolled(nodes, scroll);
+        }
+    }
+
+    /// Scroll `content` in `view` (1: the top) and size its bar's `handle`: as much of the bar as is seen.
+    pub(crate) fn place_scrolled(&mut self, nodes: [Option<NodeId>; 3], scroll: f32) {
+        let [Some(view), Some(content), Some(handle)] = nodes else { return };
+        let (seen, size) = (self.ui.rect(view)[3], self.ui.rect(content)[3]);
+        let hidden = (size - seen).max(0.0);
+        self.ui.node_mut(content).transform.anchored_position[1] = (1.0 - scroll) * hidden;
+        let length = (seen / size).clamp(0.0, 1.0);
+        let bottom = scroll * (1.0 - length);
+        let t = &mut self.ui.node_mut(handle).transform;
+        (t.anchor_min, t.anchor_max) = ([0.0, bottom], [1.0, bottom + length]);
     }
 
     fn shown(&self, node: Option<NodeId>) -> bool {
@@ -396,6 +443,46 @@ impl TitleView for TitleScreens {
 
     fn set_name_window_shown(&mut self, shown: bool) {
         self.set_shown(self.menu().and_then(|l| l.name_window), shown);
+    }
+
+    fn set_exit_question(&mut self, text: &str) {
+        self.set_menu_text(MENU_QUESTION, text);
+    }
+
+    fn exit_param(&self) -> Option<i32> {
+        self.ui.animator_int(self.menu_node(MENU_ANSWERS)?, mode_select::CHOICE_PARAM)
+    }
+
+    fn set_exit_param(&mut self, v: i32) {
+        if let Some(n) = self.menu_node(MENU_ANSWERS) {
+            self.ui.set_animator_int(n, mode_select::CHOICE_PARAM, v);
+        }
+    }
+
+    fn set_exit_answers(&mut self, texts: [&str; 2], chosen: usize) {
+        for (i, text) in texts.into_iter().enumerate() {
+            let answer = format!("{MENU_ANSWERS}/choice_answer{:02}", i + 1);
+            self.set_menu_text(&format!("{answer}/answer01TM"), text);
+            let cursor = self.menu_node(&format!("{answer}/choice_cursur"));
+            if self.shown(cursor) != (i == chosen) {
+                self.set_shown(cursor, i == chosen);
+            }
+        }
+    }
+
+    fn set_license_shown(&mut self, shown: bool) {
+        let n = self.menu_node(LICENSE);
+        if self.shown(n) != shown {
+            self.set_shown(n, shown);
+        }
+    }
+
+    fn set_license_text(&mut self, text: &str) {
+        self.set_menu_text(LICENSE_TEXT, text);
+    }
+
+    fn set_license_scroll(&mut self, scroll: f32) {
+        self.license_scroll = scroll;
     }
 }
 

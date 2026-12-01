@@ -5,6 +5,7 @@
 //! to the logos, with the title name drawn over the movies, and the main menu: its entrance, cursor, help text,
 //! cancel back to "press start" and confirm (the chosen entry's actions are not ported yet; they hold).
 
+use crate::credits;
 use crate::fade::FadeHost;
 use crate::movie::{self, MovieHost};
 use crate::process::{ProcessFn, ProcessId, Scheduler};
@@ -76,6 +77,17 @@ pub trait TitleView {
     /// The name entry window inside the menu group.
     fn name_window_shown(&self) -> bool;
     fn set_name_window_shown(&mut self, shown: bool);
+    /// The text of the name window, which asks before leaving.
+    fn set_exit_question(&mut self, text: &str);
+    /// The answers' animator parameter.
+    fn exit_param(&self) -> Option<i32>;
+    fn set_exit_param(&mut self, v: i32);
+    /// The answers' texts, yes first, and which has the cursor.
+    fn set_exit_answers(&mut self, texts: [&str; 2], chosen: usize);
+    /// The license information: its text and where it is scrolled to (1: the top).
+    fn set_license_shown(&mut self, shown: bool);
+    fn set_license_text(&mut self, text: &str);
+    fn set_license_scroll(&mut self, scroll: f32);
     /// Remove the menu screen (once; later calls do nothing).
     fn destroy_menu(&mut self);
     /// Remove the two logo screens (likewise).
@@ -134,6 +146,10 @@ pub trait TitleHost: FadeHost + MovieHost + Sized + 'static {
     fn ui_shown(&self, layer: i32) -> bool;
     /// A suspended game (quick save) exists.
     fn suspend_data_exists(&self) -> bool;
+    /// Text `n` of those that are not in the message tables.
+    fn fixed_text(&mut self, n: usize) -> String;
+    /// Leave the game.
+    fn request_exit(&mut self);
     /// Newly installed downloadable content has a message to show.
     fn dlc_message_pending(&mut self) -> bool;
 }
@@ -219,8 +235,23 @@ const MESSAGES: &str = "CAMP";
 const MESSAGES_BUNDLE: &str = "common";
 /// Language number whose menu hides the third entry.
 pub const LANGUAGE_ID_KOREAN: i32 = 7;
-/// Step of the name entry, which keeps the name window.
-const STEP_NAME_ENTRY: i32 = 0x27;
+const POS_CREDITS: i32 = 8;
+/// Steps of the question before leaving, the license information and the credits.
+const STEP_EXIT: i32 = 0x27;
+const STEP_LICENSE: i32 = 0x28;
+const STEP_LICENSE_SHOWN: i32 = 0x29;
+const STEP_CREDITS: i32 = 0x2A;
+/// The question before leaving and its answers, with their colour materials: the question, the answer under the
+/// cursor and the other.
+const EXIT_QUESTION: &str = "CAMP_L0059";
+const EXIT_ANSWERS: [&str; 2] = ["NMEDRAW_L0001", "NMEDRAW_L0002"];
+const COLOR_QUESTION: usize = 0;
+const COLOR_ANSWER_CHOSEN: usize = 8;
+const COLOR_ANSWER: usize = 0x16;
+/// The license information's text, and how far it scrolls at once.
+const LICENSE_TEXT: usize = 27060;
+const LICENSE_SCROLL: f32 = 0.05;
+const LICENSE_FADE_IN: u16 = 10;
 
 /// `text` drawn with colour material `n` (`<material="TMCnn">` in front).
 pub fn color_tag(text: &str, n: usize) -> String {
@@ -278,6 +309,10 @@ pub struct Title {
     pub dlc2_game: bool,
     pub dlc9_game: bool,
     pub dlc_msg_save: bool,
+    /// The answer under the cursor of the question before leaving: 0 yes, 1 no.
+    pub exit_choice: usize,
+    /// Where the license information is scrolled to.
+    pub license_scroll: f32,
     /// Steps not ported yet were reached (reported once).
     unported_reported: bool,
 }
@@ -319,6 +354,8 @@ impl Default for Title {
             dlc2_game: false,
             dlc9_game: false,
             dlc_msg_save: false,
+            exit_choice: 0,
+            license_scroll: 1.0,
             unported_reported: false,
         }
     }
@@ -476,7 +513,7 @@ fn draw_menu<C: TitleHost>(ctx: &mut C) {
     }
     let cursor_pos = v.menu_item_position(prev);
     // (The original also resets the choice window's animator parameter, which nothing on the title sets.)
-    if step != STEP_NAME_ENTRY && v.name_window_shown() {
+    if step != STEP_EXIT && v.name_window_shown() {
         v.set_name_window_shown(false);
     }
     let suspend = ctx.suspend_data_exists();
@@ -663,6 +700,89 @@ fn menu_in<C: TitleHost>(ctx: &mut C, park_title: bool) {
 
 fn any_skip_pressed<C: TitleHost>(ctx: &C) -> bool {
     SKIP_BUTTONS.iter().any(|&b| ctx.pad_press(b))
+}
+
+/// The question before leaving the game.
+fn ask_exit<C: TitleHost>(ctx: &mut C) {
+    if ctx.title_view().exit_param().is_some_and(|p| p != 1) {
+        ctx.title_view().set_exit_param(1);
+    }
+    if !ctx.title_view().name_window_shown() {
+        ctx.title_view().set_name_window_shown(true);
+    }
+    let question = color_tag(&ctx.localize(EXIT_QUESTION), COLOR_QUESTION);
+    ctx.title_view().set_exit_question(&question);
+    // (Pointer input is not ported.)
+    if ctx.pad_repeat(PAD_UP) || ctx.pad_repeat(PAD_DOWN) {
+        let t = ctx.title();
+        t.exit_choice = 1 - t.exit_choice;
+        ctx.play_se(SE_CURSOR);
+    }
+    let chosen = ctx.title().exit_choice;
+    let mut texts = EXIT_ANSWERS.map(|id| ctx.localize(id));
+    for (i, t) in texts.iter_mut().enumerate() {
+        *t = color_tag(t, if i == chosen { COLOR_ANSWER_CHOSEN } else { COLOR_ANSWER });
+    }
+    ctx.title_view().set_exit_answers([&texts[0], &texts[1]], chosen);
+    if ctx.pad_trigger(PAD_CONFIRM[0]) {
+        if chosen == 0 {
+            ctx.request_exit();
+        } else {
+            leave_exit(ctx);
+        }
+        close_exit(ctx);
+    }
+    if ctx.pad_trigger(PAD_CANCEL) {
+        leave_exit(ctx);
+        close_exit(ctx);
+    }
+}
+
+/// Back to the menu.
+fn leave_exit<C: TitleHost>(ctx: &mut C) {
+    if ctx.title_view().exit_param().is_some_and(|p| p != 0) {
+        ctx.title_view().set_exit_param(0);
+    }
+    let t = ctx.title();
+    t.cnt = 0;
+    t.step = 0x13;
+}
+
+fn close_exit<C: TitleHost>(ctx: &mut C) {
+    ctx.play_se(SE_DECIDE);
+    ctx.title().exit_choice = 0;
+    if ctx.title_view().name_window_shown() {
+        ctx.title_view().set_name_window_shown(false);
+    }
+}
+
+/// The license information.
+fn show_license<C: TitleHost>(ctx: &mut C) {
+    if ctx.title_view().menu_shown() {
+        ctx.title_view().set_menu_shown(false);
+    }
+    ctx.title_view().set_license_shown(true);
+    // (Pointer input is not ported.)
+    let by = if ctx.pad_repeat(PAD_DOWN) {
+        -LICENSE_SCROLL
+    } else if ctx.pad_repeat(PAD_UP) {
+        LICENSE_SCROLL
+    } else {
+        0.0
+    };
+    let t = ctx.title();
+    t.license_scroll = (t.license_scroll + by).clamp(0.0, 1.0);
+    let scroll = t.license_scroll;
+    let text = color_tag(&ctx.fixed_text(LICENSE_TEXT), 0);
+    ctx.title_view().set_license_text(&text);
+    ctx.title_view().set_license_scroll(scroll);
+    if ctx.pad_trigger(PAD_CANCEL) {
+        ctx.title_view().set_license_shown(false);
+        ctx.play_se(SE_CANCEL);
+        let t = ctx.title();
+        t.cnt = 0;
+        t.step = 0x13;
+    }
 }
 
 /// Report once that the title reached something not ported yet (it holds there).
@@ -1023,13 +1143,19 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
                 return None;
             }
             let pos = ctx.title().pos;
-            if !matches!(pos, POS_LOAD..=3) {
+            if !matches!(pos, POS_LOAD..=3 | POS_LICENSE..=POS_EXIT) {
                 report_unported(ctx.title(), &format!("main menu entry {pos}"));
                 return None;
             }
             if pos == POS_LOAD {
                 sequence::call(s, load_game::SEQUENCE, None, 0, false);
                 ctx.title().step = 0x2B;
+            } else if pos == POS_LICENSE {
+                ctx.title().step = STEP_LICENSE;
+            } else if pos == POS_CREDITS {
+                ctx.title().step = STEP_CREDITS;
+            } else if pos == POS_EXIT {
+                ctx.title().step = STEP_EXIT;
             } else if ctx.title().cnt < NEW_GAME_WAIT {
                 ctx.title().cnt += 1;
             } else {
@@ -1047,8 +1173,10 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
                 }
             }
             // Entries other than the store, license and exit leave the title's screens.
-            ctx.title_view().destroy_menu();
-            ctx.title_view().destroy_logos();
+            if pos != POS_LICENSE && pos != POS_EXIT {
+                ctx.title_view().destroy_menu();
+                ctx.title_view().destroy_logos();
+            }
             let t = ctx.title();
             t.movie_skip = false;
             t.title_main_init_flag = 0;
@@ -1056,6 +1184,15 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
             t.menu_cursor_cnt = pos + 1;
             t.title_set_up = false;
         }
+        STEP_EXIT => ask_exit(ctx),
+        STEP_LICENSE => {
+            movie::stop(ctx, s);
+            ctx.fade().fade_in(0, 0, 0, LICENSE_FADE_IN);
+            ctx.title().step = STEP_LICENSE_SHOWN;
+        }
+        STEP_LICENSE_SHOWN => show_license(ctx),
+        // Asked for until the sequence changes.
+        STEP_CREDITS => sequence::call(s, credits::SEQUENCE, None, 0, false),
         0x2B => {
             s.request_end(id);
             ctx.title_view().destroy_logos();
@@ -1398,6 +1535,34 @@ mod tests {
             tick(&mut ctx, &mut s);
         }
         assert_eq!(ctx.movie.playing, MOVIE_PRESS_START);
+    }
+
+    #[test]
+    fn exit_asks_first() {
+        let (mut ctx, mut s) = reach_menu();
+        while ctx.title.step != 0x13 {
+            tick(&mut ctx, &mut s);
+        }
+        press(&mut ctx, &mut s, PAD_UP);
+        assert_eq!(ctx.title.pos, POS_EXIT);
+        press(&mut ctx, &mut s, PAD_CONFIRM[0]);
+        for _ in 0..4 {
+            tick(&mut ctx, &mut s);
+        }
+        assert_eq!((ctx.title.step, ctx.view.exit_param, ctx.view.name_window), (STEP_EXIT, 1, true));
+        // Down to no: back to the menu.
+        press(&mut ctx, &mut s, PAD_DOWN);
+        assert_eq!(ctx.view.exit_chosen, 1);
+        press(&mut ctx, &mut s, PAD_CONFIRM[0]);
+        assert_eq!((ctx.title.step, ctx.view.exit_param, ctx.view.name_window), (0x13, 0, false));
+        assert!(!ctx.exit_requested);
+        // Again, with yes.
+        press(&mut ctx, &mut s, PAD_CONFIRM[0]);
+        for _ in 0..4 {
+            tick(&mut ctx, &mut s);
+        }
+        press(&mut ctx, &mut s, PAD_CONFIRM[0]);
+        assert!(ctx.exit_requested);
     }
 
     #[test]

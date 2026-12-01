@@ -547,13 +547,18 @@ impl<'a> Loader<'a> {
 
     fn image(&mut self, v: &Value) -> Result<Image> {
         let c = &v["m_Color"];
-        let sprite = match self.file.resolve(self.ar, &v["m_Sprite"])? {
-            Some(r) => Some(self.sprite(r)?),
-            None => None,
+        // Sprites of other bundles are not read yet; their images are left out.
+        let (sprite, found) = match self.file.resolve(self.ar, &v["m_Sprite"]) {
+            Ok(Some(r)) => (Some(self.sprite(r)?), true),
+            Ok(None) => (None, true),
+            Err(e) => {
+                log::debug!("{}: {e:#}", self.bundle);
+                (None, false)
+            }
         };
         let flag = |k: &str| v[k].as_u64().map(|x| x != 0).or_else(|| v[k].as_bool()).unwrap_or(false);
         Ok(Image {
-            enabled: flag("m_Enabled"),
+            enabled: flag("m_Enabled") && found,
             color: Color::new(f32_of(&c["r"])?, f32_of(&c["g"])?, f32_of(&c["b"])?, f32_of(&c["a"])?),
             sprite,
             kind: v["m_Type"].as_i64().unwrap_or(0) as i32,
@@ -561,9 +566,14 @@ impl<'a> Loader<'a> {
             use_sprite_mesh: flag("m_UseSpriteMesh"),
             fill_center: flag("m_FillCenter"),
             pixels_per_unit_multiplier: v["m_PixelsPerUnitMultiplier"].as_f64().map_or(1.0, |x| x as f32),
-            material: match self.file.resolve(self.ar, &v["m_Material"])? {
-                Some(r) => self.material(r)?,
-                None => ImageMaterial::default(),
+            // Likewise, materials of other bundles draw like the default one.
+            material: match self.file.resolve(self.ar, &v["m_Material"]) {
+                Ok(Some(r)) => self.material(r)?,
+                Ok(None) => ImageMaterial::default(),
+                Err(e) => {
+                    log::debug!("{}: {e:#}", self.bundle);
+                    ImageMaterial::default()
+                }
             },
         })
     }

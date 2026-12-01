@@ -192,10 +192,39 @@ pub fn layout(
     rect: [f32; 4],
     scale_ratio: f32,
 ) -> Vec<GlyphQuad> {
+    arrange(text, font, mat, tag_material, style, rect, scale_ratio).0
+}
+
+/// The height the text wants when it is `width` wide: from its first line's top to its last one's bottom, with the
+/// positive margins, rounded down to 1/100 after adding 0.01.
+pub fn preferred_height(
+    text: &str,
+    font: &FontAsset,
+    tag_material: &dyn Fn(&str) -> Option<MaterialMetrics>,
+    style: &TextStyle,
+    width: f32,
+) -> f32 {
+    let mat = MaterialMetrics { padding: 0.0, is_sdf: true, gradient: None };
+    let rect = [0.0, 0.0, width, LARGE_POSITIVE];
+    let h = arrange(text, font, mat, tag_material, style, rect, 1.0).1;
+    let h = h + style.margin[1].max(0.0) + style.margin[3].max(0.0);
+    (h * 100.0 + 1.0) as i32 as f32 / 100.0
+}
+
+/// The glyphs, and the height of all lines.
+fn arrange(
+    text: &str,
+    font: &FontAsset,
+    mat: MaterialMetrics,
+    tag_material: &dyn Fn(&str) -> Option<MaterialMetrics>,
+    style: &TextStyle,
+    rect: [f32; 4],
+    scale_ratio: f32,
+) -> (Vec<GlyphQuad>, f32) {
     let (chars, char_material, char_alpha, materials) =
         parse_material_tags(text, style.rich_text, tag_material);
     if chars.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0.0);
     }
     let metrics = |m: Option<usize>| m.map_or(mat, |i| materials[i].1);
     if style.font_style != 0 || style.right_to_left || !matches!(style.overflow, 0 | OVERFLOW_TRUNCATE) {
@@ -222,7 +251,7 @@ pub fn layout(
         })
         .collect();
     if chars.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0.0);
     }
 
     let face = &font.face;
@@ -422,7 +451,7 @@ pub fn layout(
             && run.max_ascender - (element_descender - run.line_offset) > margin_height + WIDTH_EPSILON
         {
             if run.line == 0 {
-                return Vec::new();
+                return (Vec::new(), 0.0);
             }
             static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -579,7 +608,7 @@ pub fn layout(
             atlas: ch.atlas,
         });
     }
-    out
+    (out, run.max_ascender - run.max_descender)
 }
 
 /// The width the text wants on one line per paragraph (the text component's preferred width, which layouts

@@ -210,6 +210,8 @@ pub struct UiTree {
     /// Preferred widths of the text nodes that automatic layouts read (measured by the text renderer, which
     /// has the fonts; see [`UiTree::layout_text_nodes`]).
     pub text_preferred: std::collections::HashMap<NodeId, f32>,
+    /// Likewise their heights.
+    pub text_heights: std::collections::HashMap<NodeId, f32>,
 }
 
 impl UiTree {
@@ -235,7 +237,13 @@ impl UiTree {
             sorting_order: Some(ROOT_SORTING_ORDER),
             alive: true,
         };
-        Self { nodes: vec![root], sprites: Vec::new(), canvas, text_preferred: Default::default() }
+        Self {
+            nodes: vec![root],
+            sprites: Vec::new(),
+            canvas,
+            text_preferred: Default::default(),
+            text_heights: Default::default(),
+        }
     }
 
     pub fn root(&self) -> NodeId {

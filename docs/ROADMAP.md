@@ -33,7 +33,8 @@
       transition into the opening (which holds: events are not ported)
 - [x] Animator state machines (integer parameters, transitions, write defaults)
 - [x] Load game: the save file, the list of saves, going on in the field at the terminal
-- [ ] Other menu entries' actions (config, credits, exit dialog, ...), pointer input, button guide
+- [x] Exit, license information, localization credits
+- [ ] Other menu entries' actions (config, downloadable contents, continue), pointer input, button guide
 - [x] Sliced (nine-slice) images
 - [x] Per-language textures on interface images
 - [ ] Per-controller textures and button icons

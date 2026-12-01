@@ -7,7 +7,7 @@ use std::rc::Rc;
 use aerugo_gfx::{TextDraw, TextGlobals, TextVertex};
 use aerugo_ui::font::FontAsset;
 use aerugo_ui::material::{BRIGHTNESS_LEVELS, CONTRAST_LEVELS, DEFAULT_LEVEL, TextMaterial};
-use aerugo_ui::text::{GlyphQuad, MaterialMetrics, TextStyle, layout, preferred_width};
+use aerugo_ui::text::{GlyphQuad, MaterialMetrics, TextStyle, layout, preferred_height, preferred_width};
 use aerugo_ui::{Affine, AssetRef, NodeId, TextureRef, UiText, UiTree, clip_quad};
 use aerugo_unity::{ObjRef, ReadOpts};
 use anyhow::{Context, Result, bail};
@@ -82,6 +82,8 @@ pub struct TextRenderer {
     layouts: HashMap<NodeId, (LayoutKey, Rc<Vec<GlyphQuad>>)>,
     /// Materials named by text tags (`None`: could not be loaded).
     tag_materials: HashMap<String, Option<Rc<Material>>>,
+    /// Heights measured: the text, its width and language.
+    heights: HashMap<NodeId, (String, f32, usize, f32)>,
     /// Fonts resolved for measuring, by the component's font settings.
     measure_resolved: HashMap<(Option<AssetRef>, Option<AssetRef>, bool), Option<Resolved>>,
 }
@@ -216,6 +218,34 @@ impl TextRenderer {
             None => Some(MaterialMetrics { padding: 0.0, is_sdf: true, gradient: None }),
         };
         Some(preferred_width(text, &font.asset, &lookup, &t.style))
+    }
+
+    /// The height text component `t` of a node wants when it is `width` wide, once
+    /// [`preferred_width`](Self::preferred_width) has seen the component.
+    pub fn preferred_height(
+        &mut self,
+        id: NodeId,
+        t: &aerugo_ui::Text,
+        width: f32,
+        lang: usize,
+    ) -> Option<f32> {
+        let key = (t.font.clone(), t.material.clone(), t.change_font);
+        let r = self.measure_resolved.get(&key)?.clone()?;
+        let font = self.fonts.get(&r.font)?.clone();
+        if let Some((text, w, l, h)) = self.heights.get(&id)
+            && *text == t.text
+            && (*w, *l) == (width, lang)
+        {
+            return Some(*h);
+        }
+        let mut style = t.style.clone();
+        if let Some(s) = r.line_spacing {
+            style.line_spacing = s;
+        }
+        let any = |_: &str| Some(MaterialMetrics { padding: 0.0, is_sdf: true, gradient: None });
+        let h = preferred_height(&t.text, &font.asset, &any, &style, width);
+        self.heights.insert(id, (t.text.clone(), width, lang, h));
+        Some(h)
     }
 
     /// The glyph mesh of one text item, or `None` when it cannot be drawn (reported once).

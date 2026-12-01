@@ -4,6 +4,7 @@
 //! This crate has no graphics, audio or window dependencies.
 
 pub mod collision;
+pub mod credits;
 pub mod event;
 pub mod event_models;
 pub mod fade;

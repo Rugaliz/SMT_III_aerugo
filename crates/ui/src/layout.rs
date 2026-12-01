@@ -178,6 +178,7 @@ impl UiTree {
                 Kind::Flexible => consider(0, -1.0),
                 Kind::Preferred => match (axis, self.text_preferred.get(&id)) {
                     (0, Some(&w)) => consider(0, w),
+                    (1, _) if self.text_heights.contains_key(&id) => consider(0, self.text_heights[&id]),
                     _ => {
                         if !SIZES_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                             log::warn!("{}: text heights in automatic layouts are not supported yet", n.name);
@@ -205,7 +206,8 @@ impl UiTree {
     }
 
     /// Active text nodes whose size an automatic layout reads: children of layout groups and nodes with a
-    /// content size fitter. Their preferred widths go in [`UiTree::text_preferred`] before
+    /// content size fitter. Their preferred widths go in [`UiTree::text_preferred`] (and heights, where
+    /// [`needs_text_height`](Self::needs_text_height), in [`UiTree::text_heights`]) before
     /// [`UiTree::rebuild_layout`].
     pub fn layout_text_nodes(&self) -> Vec<NodeId> {
         self.active_pre_order()
@@ -218,6 +220,15 @@ impl UiTree {
                             .is_some_and(|p| self.node(p).layout_group.as_ref().is_some_and(|g| g.enabled)))
             })
             .collect()
+    }
+
+    /// An automatic layout reads the text's height.
+    pub fn needs_text_height(&self, id: NodeId) -> bool {
+        let n = self.node(id);
+        n.size_fitter.as_ref().is_some_and(|f| f.enabled && f.fit[1] != 0)
+            || n.parent
+                .and_then(|p| self.node(p).layout_group.as_ref())
+                .is_some_and(|g| g.enabled && g.control_size[1])
     }
 
     fn min_size(&self, id: NodeId, axis: usize) -> f32 {

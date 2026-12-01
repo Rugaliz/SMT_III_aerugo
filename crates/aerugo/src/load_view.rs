@@ -155,20 +155,9 @@ impl TitleScreens {
     /// Place the list for its first row, now that its size is known.
     pub fn place_save_list(&mut self) {
         let Some(top) = self.saves.as_ref().filter(|s| s.rows[0].is_some()).map(|s| s.top) else { return };
-        let (Some(mask), Some(content), Some(handle)) =
-            (self.load_node(MASK), self.load_node(CONTENT), self.load_node(HANDLE))
-        else {
-            return;
-        };
-        let (view, size) = (self.ui.rect(mask)[3], self.ui.rect(content)[3]);
-        let hidden = (size - view).max(0.0);
         let place = top as f32 / (SLOTS as f32 - ROWS as f32);
-        self.ui.node_mut(content).transform.anchored_position[1] = place * hidden;
-        // The bar's handle is as much of it as is seen of the list.
-        let length = (view / size).clamp(0.0, 1.0);
-        let bottom = (1.0 - place) * (1.0 - length);
-        let t = &mut self.ui.node_mut(handle).transform;
-        (t.anchor_min, t.anchor_max) = ([0.0, bottom], [1.0, bottom + length]);
+        let nodes = [MASK, CONTENT, HANDLE].map(|p| self.load_node(p));
+        self.place_scrolled(nodes, 1.0 - place);
     }
 
     fn set_endings(&mut self, row: usize, endings: &[bool; ENDINGS]) {

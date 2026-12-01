@@ -1,5 +1,6 @@
 //! The game context shared by every process, and the boot sequence.
 
+use aerugo_sim::credits::{self, Credits, CreditsHost, CreditsView};
 use aerugo_sim::event::{self, EventHost, EventState};
 use aerugo_sim::field::{self, FieldHost, FieldState, FieldView};
 use aerugo_sim::global::{GlobalHost, GlobalWork};
@@ -27,6 +28,7 @@ use std::rc::Rc;
 use aerugo_ui::localize::Localize;
 
 use crate::assets::Assets;
+use crate::fixed_texts::FixedTexts;
 use crate::game_sound::{GameSound, load_sounds};
 use crate::input::KeyFrame;
 use crate::messages;
@@ -92,6 +94,11 @@ pub struct Game {
     pub title: Title,
     pub mode_select: ModeSelect,
     pub load_game: LoadGame,
+    pub credits: Credits,
+    /// The player leaves the game.
+    pub exit_requested: bool,
+    /// Texts that are not in the message tables, once asked for.
+    fixed_texts: Option<Option<FixedTexts>>,
     /// The saved games.
     pub saves: Option<Rc<SaveFile>>,
     pub screens: TitleScreens,
@@ -157,6 +164,9 @@ impl Game {
             title: Title::default(),
             mode_select: ModeSelect::default(),
             load_game: LoadGame::default(),
+            credits: Credits::default(),
+            exit_requested: false,
+            fixed_texts: None,
             saves: None,
             screens,
             movie: MovieManager::new(),
@@ -520,6 +530,7 @@ impl SequenceHost for Game {
     fn sequence(&self, number: i32) -> Option<SequenceHooks<Self>> {
         match number {
             2 => Some(title::hooks()),
+            credits::SEQUENCE => Some(credits::hooks()),
             load_game::SEQUENCE => Some(load_game::hooks()),
             mode_select::SEQUENCE => Some(mode_select::hooks()),
             event::SEQUENCE => Some(event::hooks()),
@@ -589,9 +600,38 @@ impl TitleHost for Game {
         // Saved games are not read yet.
         false
     }
+    fn fixed_text(&mut self, n: usize) -> String {
+        let texts = self.fixed_texts.get_or_insert_with(|| {
+            let game = self.assets.borrow().game().to_path_buf();
+            FixedTexts::open(&game).inspect_err(|e| log::error!("{e:#}")).ok()
+        });
+        let text = texts.as_ref().map(|t| t.get(n));
+        text.and_then(|t| t.inspect_err(|e| log::error!("{e:#}")).ok()).unwrap_or_default()
+    }
+    fn request_exit(&mut self) {
+        self.exit_requested = true;
+    }
     fn dlc_message_pending(&mut self) -> bool {
         // What was installed before is not remembered yet: nothing is new.
         false
+    }
+}
+
+impl CreditsHost for Game {
+    fn credits(&mut self) -> &mut Credits {
+        &mut self.credits
+    }
+    fn credits_view(&mut self) -> &mut dyn CreditsView {
+        &mut self.screens
+    }
+    fn load_credits_sounds(&mut self, group: i32, key: &str) {
+        self.load_sound_keys(group, key);
+    }
+    fn play_music(&mut self, name: &str) {
+        self.play_bgm(name);
+    }
+    fn stop_music(&mut self, name: &str) {
+        self.sounds.stop_music_named(&mut self.game_sound, name);
     }
 }
 
