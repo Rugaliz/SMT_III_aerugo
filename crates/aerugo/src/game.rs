@@ -1,5 +1,6 @@
 //! The game context shared by every process, and the boot sequence.
 
+use aerugo_sim::config::{self, Config, ConfigHost, ConfigView};
 use aerugo_sim::credits::{self, Credits, CreditsHost, CreditsView};
 use aerugo_sim::event::{self, EventHost, EventState};
 use aerugo_sim::field::{self, FieldHost, FieldState, FieldView};
@@ -16,6 +17,7 @@ use aerugo_sim::save::SaveFile;
 use aerugo_sim::scene::{SceneHost, SceneState, SceneView};
 use aerugo_sim::script_process::ScriptProcessHost;
 use aerugo_sim::sequence::{self, SequenceHooks, SequenceHost};
+use aerugo_sim::settings::{self, Settings};
 use aerugo_sim::sound::{self, SoundBackend, Sounds};
 use aerugo_sim::title::{self, Title, TitleHost, TitleView};
 use aerugo_sim::walk::WalkInput;
@@ -23,6 +25,7 @@ use aerugo_sim::{Fade, FadeHost, Kernel, KernelHost, ProcessHost, Rng};
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use aerugo_ui::localize::Localize;
@@ -34,11 +37,14 @@ use crate::input::KeyFrame;
 use crate::messages;
 use crate::movie::MoviePlayer;
 use crate::scene_view::SceneScreen;
+use crate::settings_file;
 use crate::text_render::TextRenderer;
 use crate::title_view::TitleScreens;
 
 /// Seed of the game's random generator at boot.
 const BOOT_SEED: u32 = 0x1234_5678;
+/// The setting holding the difficulty.
+const DIFFICULTY_NUMBER: u32 = 9;
 /// Where terminals are.
 const TERMINALS_BUNDLE: &str = "f_bin";
 const TERMINALS: &str = "dds3data/fld/f/bin/fldhitdata.asset";
@@ -95,6 +101,12 @@ pub struct Game {
     pub mode_select: ModeSelect,
     pub load_game: LoadGame,
     pub credits: Credits,
+    pub config: Config,
+    pub settings: Settings,
+    /// Where the settings are kept.
+    pub settings_path: Option<PathBuf>,
+    /// The screens and the sizes each can have.
+    pub displays: Vec<Vec<(i32, i32)>>,
     /// The player leaves the game.
     pub exit_requested: bool,
     /// Texts that are not in the message tables, once asked for.
@@ -165,6 +177,10 @@ impl Game {
             mode_select: ModeSelect::default(),
             load_game: LoadGame::default(),
             credits: Credits::default(),
+            config: Config::default(),
+            settings: Settings::new(english),
+            settings_path: None,
+            displays: Vec::new(),
             exit_requested: false,
             fixed_texts: None,
             saves: None,
@@ -202,7 +218,7 @@ impl Game {
     fn pad(&self, button: u32, check: Check) -> bool {
         // The gamepad counts only for processes allowed to read the pad; the keyboard is read directly.
         let pad = self.input_enabled.then_some(&self.pad);
-        input::pad_check(pad, &self.keyboard, &self.keys, button, 0, check)
+        input::pad_check(pad, &self.settings, &self.keyboard, &self.keys, (button, 0), check)
     }
 
     /// Load the slot to start from instead of the title, for development: `AERUGO_SLOT=<number from 1>`. Its
@@ -292,7 +308,9 @@ impl FieldHost for Game {
     fn walk_input(&self) -> WalkInput {
         use input::button;
         let pad = self.input_enabled.then_some(&self.pad);
-        let check = |id, context, c| input::pad_check(pad, &self.keyboard, &self.keys, id, context, c);
+        let check = |id, context, c| {
+            input::pad_check(pad, &self.settings, &self.keyboard, &self.keys, (id, context), c)
+        };
         let held = |id, context| check(id, context, Check::Press);
         let analog = pad.map_or([[0x80; 2]; 2], |p| p.analog);
         // The keys standing for the right stick count while it is centred.
@@ -301,19 +319,35 @@ impl FieldHost for Game {
             0x80 if self.key_held(high) => 0xFF,
             v => v,
         };
+        // Settings turn the camera the other way.
+        let inverted = |at| self.settings.get(settings::GAME, at) != 0;
+        let other = |v: u8| 0xFF - v.saturating_sub(1);
+        let mut look_keys = [keys(0, button::L, button::R), keys(1, button::D, button::U)];
+        let mut turn = [held(button::L1, 1), held(button::R1, 1)];
+        let mut turn_now = [button::L1, button::R1].map(|b| check(b, 1, Check::Trigger));
+        if inverted(settings::CAMERA_HORIZONTAL) {
+            look_keys[0] = other(look_keys[0]);
+            turn.reverse();
+            turn_now.reverse();
+        }
+        if inverted(settings::CAMERA_VERTICAL) {
+            look_keys[1] = other(look_keys[1]);
+        }
         WalkInput {
             stick: analog[0],
             look: analog[1],
-            look_keys: [keys(0, button::L, button::R), keys(1, button::D, button::U)],
+            look_keys,
             up: held(button::U, 0),
             down: held(button::D, 0),
             right: held(button::R, 0),
             left: held(button::L, 0),
             careful: held(button::RD, 1) || held(button::L1, 1) && held(button::R1, 1),
             steady: held(button::RD, 0),
-            turn: [held(button::L1, 1), held(button::R1, 1)],
-            turn_now: [check(button::L1, 1, Check::Trigger), check(button::R1, 1, Check::Trigger)],
+            turn,
+            turn_now,
             shown: self.ui_shown,
+            margin: self.settings.analog_zone(),
+            turn_speed: self.settings.analog_camera(),
         }
     }
 }
@@ -426,7 +460,8 @@ impl MessageHost for Game {
     }
     fn message_input(&self) -> MessageInput {
         let pad = self.input_enabled.then_some(&self.pad);
-        let check = |id, cip, c| input::pad_check(pad, &self.keyboard, &self.keys, id, cip, c);
+        let check =
+            |id, cip, c| input::pad_check(pad, &self.settings, &self.keyboard, &self.keys, (id, cip), c);
         MessageInput {
             ok: check(message::PAD_OK, 0, Check::Trigger),
             cancel: check(message::PAD_CANCEL, 0, Check::Trigger),
@@ -457,7 +492,7 @@ impl NameEntryHost for Game {
     }
     fn name_pad(&self, button: u32, context: i32, check: Check) -> bool {
         let pad = self.input_enabled.then_some(&self.pad);
-        input::pad_check(pad, &self.keyboard, &self.keys, button, context, check)
+        input::pad_check(pad, &self.settings, &self.keyboard, &self.keys, (button, context), check)
     }
     fn name_text(&self, id: &str) -> String {
         self.messages.text(id)
@@ -475,9 +510,7 @@ impl ScriptProcessHost for Game {
         (&mut self.sounds, &mut self.game_sound)
     }
     fn config_bit(&self, bit: u32) -> bool {
-        // The game configuration is not ported yet: all bits clear.
-        log::debug!("configuration bit {bit} read: configuration is not ported yet");
-        false
+        self.settings.asked(bit) != 0
     }
     fn random(&mut self, limit: u32) -> u32 {
         self.rng.below(limit)
@@ -531,6 +564,7 @@ impl SequenceHost for Game {
         match number {
             2 => Some(title::hooks()),
             credits::SEQUENCE => Some(credits::hooks()),
+            config::SEQUENCE => Some(config::hooks()),
             load_game::SEQUENCE => Some(load_game::hooks()),
             mode_select::SEQUENCE => Some(mode_select::hooks()),
             event::SEQUENCE => Some(event::hooks()),
@@ -615,6 +649,57 @@ impl TitleHost for Game {
         // What was installed before is not remembered yet: nothing is new.
         false
     }
+    fn play_menu_music(&mut self, name: &str) {
+        self.play_bgm(name);
+    }
+}
+
+impl ConfigHost for Game {
+    fn config(&mut self) -> &mut Config {
+        &mut self.config
+    }
+    fn config_view(&mut self) -> &mut dyn ConfigView {
+        &mut self.screens
+    }
+    fn settings(&mut self) -> &mut Settings {
+        &mut self.settings
+    }
+    fn store_settings(&mut self) {
+        if let Some(path) = &self.settings_path
+            && let Err(e) = settings_file::store(path, &self.settings)
+        {
+            log::error!("settings: {e:#}");
+        }
+    }
+    fn config_pad(&self, button: u32, context: i32, check: Check) -> bool {
+        let pad = self.input_enabled.then_some(&self.pad);
+        input::pad_check(pad, &self.settings, &self.keyboard, &self.keys, (button, context), check)
+    }
+    fn pressed_keys(&self) -> Vec<i32> {
+        self.keys.pressed_numbers()
+    }
+    fn common_key(&self, index: usize) -> bool {
+        self.keyboard.common_pressed(index)
+    }
+    fn pressed_pad(&self) -> u64 {
+        self.pad.pressed()
+    }
+    fn downloaded_content(&self, n: i32) -> bool {
+        self.assets.borrow().downloaded(n)
+    }
+    fn western(&self) -> bool {
+        self.language.group() == 1
+    }
+    fn displays(&self) -> Vec<Vec<(i32, i32)>> {
+        self.displays.clone()
+    }
+    fn set_event_flag(&mut self, flag: i32, on: bool) {
+        if on {
+            self.global.set_flag(flag);
+        } else {
+            self.global.clear_flag(flag);
+        }
+    }
 }
 
 impl CreditsHost for Game {
@@ -650,6 +735,9 @@ impl LoadHost for Game {
     }
     fn language(&self) -> usize {
         self.language as usize
+    }
+    fn loaded_difficulty(&mut self, difficulty: i32) {
+        self.settings.set_difficulty(difficulty);
     }
 }
 
@@ -697,6 +785,9 @@ impl ModeSelectHost for Game {
                 }
             }
             GameStateOp::FieldNext { step, event } => self.field.next = (step, event),
+            GameStateOp::SetConfigBit { bit: DIFFICULTY_NUMBER, value } => {
+                self.settings.set_difficulty(value)
+            }
             op => log::info!("game state is not ported yet: {op:?}"),
         }
     }

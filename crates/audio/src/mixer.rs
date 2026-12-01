@@ -124,6 +124,10 @@ impl Mixer {
         self.group_gain[g as usize] = db_to_gain(db);
     }
 
+    pub fn set_group_gain(&mut self, g: Group, gain: f32) {
+        self.group_gain[g as usize] = gain;
+    }
+
     pub fn set_master_db(&mut self, db: f32) {
         self.master_gain = db_to_gain(db);
     }

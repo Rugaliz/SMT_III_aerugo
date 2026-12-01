@@ -4,6 +4,8 @@
 //! This crate has no graphics, audio or window dependencies.
 
 pub mod collision;
+pub mod config;
+mod config_tables;
 pub mod credits;
 pub mod event;
 pub mod event_models;
@@ -34,6 +36,7 @@ pub mod script;
 pub mod script_commands;
 pub mod script_process;
 pub mod sequence;
+pub mod settings;
 pub mod sound;
 pub mod sound_ids;
 #[cfg(test)]

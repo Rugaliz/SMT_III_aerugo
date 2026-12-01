@@ -570,6 +570,11 @@ impl Sounds {
     }
 
     /// Voices are English.
+    /// English voices from here on.
+    pub fn set_english(&mut self, english: bool) {
+        self.english = english;
+    }
+
     pub fn english(&self) -> bool {
         self.english
     }

@@ -10,6 +10,7 @@
 //! scancode name, e.g. `Space`) for that one tick. `AERUGO_EXIT=<tick>` quits once that game tick is reached.
 
 mod assets;
+mod config_view;
 mod credits_view;
 mod field_view;
 mod fixed_texts;
@@ -22,6 +23,7 @@ mod movie;
 mod name_view;
 mod player_files;
 mod scene_view;
+mod settings_file;
 mod sound;
 mod talk_view;
 mod text_render;
@@ -33,16 +35,21 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
+use aerugo_audio::Group;
 use aerugo_gfx::{DrawItem, Gfx, Quality, Sprite, TextureId};
-use aerugo_platform::{Platform, PlatformEvent};
+use aerugo_platform::{Platform, PlatformEvent, ScreenMode};
+use aerugo_sim::input::CONFIG_LEN;
 use aerugo_sim::save::SaveFile;
-use aerugo_sim::{FixedTimestep, GAME_TICK_HZ, Kernel};
+use aerugo_sim::settings::{ANTIALIASING, BRIGHTNESS, CONTRAST, RENDER_SIZE, SHADOWS};
+use aerugo_sim::{FixedTimestep, GAME_TICK_HZ, Kernel, config, settings};
+use aerugo_ui::material::{BRIGHTNESS_LEVELS, CONTRAST_LEVELS};
 use anyhow::{Context, Result, bail};
 use sdl3::keyboard::Scancode;
 
 use crate::assets::Assets;
 use crate::game::{Game, Language};
 use crate::movie::MoviePlayer;
+use crate::scene_view::Look;
 use crate::text_render::TextRenderer;
 use crate::title_view::TitleScreens;
 use crate::ui_render::{UiRenderer, canvas_area};
@@ -153,6 +160,86 @@ fn write_ppm(path: &std::path::Path, c: &aerugo_gfx::Capture) -> Result<()> {
     std::fs::write(path, data).with_context(|| format!("write {}", path.display()))
 }
 
+/// Port design: how large the scene is drawn for the window, by its setting. (The original draws it 640x360,
+/// 1280x720 or 1920x1080 large whatever the window's size.)
+const RENDER_SCALES: [f32; 3] = [1.0 / 3.0, 2.0 / 3.0, 1.0];
+/// Settings that are on or off are on at this value.
+const SETTING_ON: i32 = 0;
+
+/// The settings that have taken effect.
+#[derive(Debug, Default)]
+struct Applied {
+    volumes: Option<[f32; 4]>,
+    graphics: Option<(u32, f32)>,
+    display_changes: u32,
+}
+
+impl Applied {
+    fn update(
+        &mut self,
+        game: &mut Game,
+        platform: &mut Platform,
+        gfx: &mut Gfx,
+        sound: &sound::Sound,
+        args: &Args,
+    ) -> Result<()> {
+        game.sounds.set_english(game.settings.get(settings::AUDIO, settings::VOICE_LANGUAGE) != 0);
+        let set = &game.settings;
+        let volumes = VOLUMES.map(|(at, _)| set.volume(at));
+        if self.volumes != Some(volumes) {
+            self.volumes = Some(volumes);
+            let mut mixer = sound.mixer.lock();
+            for ((_, group), v) in VOLUMES.into_iter().zip(volumes) {
+                mixer.set_group_gain(group, v);
+            }
+        }
+        let msaa = if set.graphics[ANTIALIASING] == SETTING_ON { args.quality.msaa } else { 1 };
+        let scale = usize::try_from(set.graphics[RENDER_SIZE]).ok().and_then(|i| RENDER_SCALES.get(i));
+        let graphics = (msaa, scale.copied().unwrap_or(1.0));
+        if self.graphics != Some(graphics) {
+            self.graphics = Some(graphics);
+            gfx.set_scene(graphics.0, graphics.1)?;
+        }
+        if self.display_changes != set.display_changes {
+            self.display_changes = set.display_changes;
+            let d = set.display;
+            let at = |v: i32| usize::try_from(v).unwrap_or(0);
+            let sizes = game.displays.get(at(d[settings::MONITOR])).or(game.displays.first());
+            let size = sizes.and_then(|s| s.get(at(d[settings::RESOLUTION])));
+            let mode = match d[settings::SCREEN_MODE] {
+                settings::MODE_FULLSCREEN => ScreenMode::Fullscreen,
+                settings::MODE_BORDERLESS => ScreenMode::Borderless,
+                _ => ScreenMode::Window,
+            };
+            if let Some(&size) = size {
+                platform.set_display(at(d[settings::MONITOR]), size, mode);
+            }
+            gfx.set_vsync(args.vsync || d[settings::VSYNC] == SETTING_ON);
+        }
+        Ok(())
+    }
+}
+
+/// The volume settings and what they change.
+const VOLUMES: [(usize, Group); 4] = [
+    (settings::MUSIC_VOLUME, Group::Bgm),
+    (settings::EFFECT_VOLUME, Group::Se),
+    (settings::VOICE_VOLUME, Group::Voice),
+    (settings::MOVIE_VOLUME, Group::Movie),
+];
+
+/// Port design: the display settings of a first start are the window's.
+fn first_display(game: &mut Game, platform: &Platform, vsync: bool) {
+    let window = platform.window.size();
+    let sizes = game.displays.first().map_or(&[][..], Vec::as_slice);
+    let size = config::nearest_size(sizes, (window.0 as i32, window.1 as i32));
+    let values = &mut game.settings.now[settings::DISPLAY];
+    values[settings::RESOLUTION] = size;
+    values[settings::SCREEN_MODE] = settings::MODE_WINDOW;
+    values[settings::VSYNC] = i32::from(!vsync);
+    game.settings.keep();
+}
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = parse_args()?;
@@ -209,6 +296,7 @@ fn main() -> Result<()> {
     let layout = input::choose_layout(&layouts);
     log::info!("keyboard layout table: {}", layout.map_or("none", |l| l.name.as_str()));
     let keys = input::KeyFrame::new(layout);
+    let key_names = layout.map(|l| l.labels.clone()).unwrap_or_default();
     let game_sound = game_sound::GameSound::new(&game_dir, assets.clone(), sound.mixer.clone())?;
     let mut game = Game::new(
         assets.clone(),
@@ -219,6 +307,17 @@ fn main() -> Result<()> {
         text_renderer,
         game_sound,
     );
+    game.screens.key_names = key_names;
+    game.displays = platform.displays();
+    game.settings_path = settings_file::path();
+    let mut applied = Applied::default();
+    match game.settings_path.as_deref().and_then(settings_file::load) {
+        Some(values) => game.settings.restore(values),
+        None => {
+            first_display(&mut game, &platform, args.vsync);
+            applied.display_changes = game.settings.display_changes;
+        }
+    }
     if let Some(path) = &args.save {
         let file = std::fs::read(path).with_context(|| path.display().to_string())?;
         let file = SaveFile::open(&file).with_context(|| path.display().to_string())?;
@@ -254,6 +353,7 @@ fn main() -> Result<()> {
                 PlatformEvent::Key(_) => {}
             }
         }
+        applied.update(&mut game, &mut platform, &mut gfx, &sound, &args)?;
         game.movies.update();
         let now = Instant::now();
         let frame_dt = now.duration_since(last_frame).as_secs_f32();
@@ -269,6 +369,7 @@ fn main() -> Result<()> {
                 pressed_keys.insert(sc);
             }
             game.keys.set(&held, &pressed_keys);
+            game.keyboard.config.copy_from_slice(&game.settings.kept[settings::KEYBOARD][..CONFIG_LEN]);
             game.keyboard.update(&game.keys, 1.0 / GAME_TICK_HZ as f32);
             game.pad.update(input::gamepad_bits(&platform.input.buttons, &platform.input.axes));
             game.pad.update_sticks(input::sticks(&platform.input.axes));
@@ -286,10 +387,17 @@ fn main() -> Result<()> {
         game.screens.ui.rebuild_layout();
         game.screens.place_lists();
         // The scene is hidden behind the name entry screen.
+        let levels = |preview| [BRIGHTNESS, CONTRAST].map(|at| game.settings.level(at, preview));
+        ui_renderer.levels = [levels(false), levels(true)];
+        let look = Look {
+            brightness: BRIGHTNESS_LEVELS[levels(false)[0]],
+            contrast: CONTRAST_LEVELS[levels(false)[1]],
+            shadows: game.settings.graphics[SHADOWS] == SETTING_ON,
+        };
         let scene = if view.is_some() || game.name_entry.running() {
             None
         } else {
-            game.scene_screen.frame(&mut gfx, &game.scene, steps.alpha, steps.ticks > 0)
+            game.scene_screen.frame(&mut gfx, &game.scene, steps.alpha, steps.ticks > 0, look)
         };
         let items: Vec<DrawItem> = match &view {
             Some(v) => v.sprites(&gfx).into_iter().map(DrawItem::Sprite).collect(),

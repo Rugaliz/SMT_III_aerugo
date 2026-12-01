@@ -401,6 +401,7 @@ impl Gfx {
                     uv01: [0.0, 0.0, u1, 0.0],
                     uv23: [0.0, v1, u1, v1],
                     color: [1.0; 4],
+                    levels: [1.0, 0.0, 0.0, 0.0],
                 };
                 d.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::VERTEX, 0, bytemuck::bytes_of(&push));
                 d.cmd_draw(cmd, 4, 1, 0, 0);

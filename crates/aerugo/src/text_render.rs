@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use aerugo_gfx::{TextDraw, TextGlobals, TextVertex};
 use aerugo_ui::font::FontAsset;
-use aerugo_ui::material::{BRIGHTNESS_LEVELS, CONTRAST_LEVELS, DEFAULT_LEVEL, TextMaterial};
+use aerugo_ui::material::{BRIGHTNESS_LEVELS, CONTRAST_LEVELS, TextMaterial};
 use aerugo_ui::text::{GlyphQuad, MaterialMetrics, TextStyle, layout, preferred_height, preferred_width};
 use aerugo_ui::{Affine, AssetRef, NodeId, TextureRef, UiText, UiTree, clip_quad};
 use aerugo_unity::{ObjRef, ReadOpts};
@@ -76,6 +76,8 @@ pub struct CanvasView {
 
 #[derive(Default)]
 pub struct TextRenderer {
+    /// The brightness and contrast settings.
+    pub levels: [usize; 2],
     fonts: HashMap<BundleObj, Rc<Font>>,
     materials: HashMap<(BundleObj, bool), Rc<Material>>,
     resolved: HashMap<ResolveKey, Option<Resolved>>,
@@ -336,7 +338,11 @@ impl TextRenderer {
             let quads = quads.iter().filter(|q| q.material == g);
             let vertices = vertices(quads, item.alpha, item.clip);
             if !vertices.is_empty() {
-                out.push(TextDraw { atlas, globals: globals(&m, &item.to_canvas, view), vertices });
+                out.push(TextDraw {
+                    atlas,
+                    globals: globals(&m, &item.to_canvas, view, self.levels),
+                    vertices,
+                });
             }
         }
         Some(out)
@@ -466,7 +472,7 @@ fn inverse(a: &Affine) -> [[f32; 4]; 4] {
     mat4(&Affine { m: im, t })
 }
 
-fn globals(m: &Material, to_canvas: &Affine, view: CanvasView) -> TextGlobals {
+fn globals(m: &Material, to_canvas: &Affine, view: CanvasView, levels: [usize; 2]) -> TextGlobals {
     let (canvas_to_ndc, screen) = (view.canvas_to_ndc, view.screen);
     let mat = &m.mat;
     let f = |k: &str| mat.float(k);
@@ -494,10 +500,9 @@ fn globals(m: &Material, to_canvas: &Affine, view: CanvasView) -> TextGlobals {
         p3: [f("_VertexOffsetX"), f("_VertexOffsetY"), f("_TextureWidth"), f("_TextureHeight")],
         p4: [f("_ScaleX"), f("_ScaleY"), f("_PerspectiveFilter"), 0.0],
         p5: [f("_FaceUVSpeedX"), f("_FaceUVSpeedY"), f("_OutlineUVSpeedX"), f("_OutlineUVSpeedY")],
-        // The graphics settings' brightness and contrast (not ported: their default level).
         p6: [
-            BRIGHTNESS_LEVELS[DEFAULT_LEVEL],
-            CONTRAST_LEVELS[DEFAULT_LEVEL],
+            BRIGHTNESS_LEVELS[levels[0]],
+            CONTRAST_LEVELS[levels[1]],
             f("_MaskSoftnessX"),
             f("_MaskSoftnessY"),
         ],

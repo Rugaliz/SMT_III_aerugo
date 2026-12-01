@@ -3,7 +3,9 @@
 
 mod tables;
 
-use tables::{COMMON_KEYS, KEY_PAD_MAP, KEYBOARD_PRESETS};
+use crate::settings::Settings;
+use tables::COMMON_KEYS;
+pub(crate) use tables::{KEY_PAD_MAP, KEYBOARD_PRESETS};
 
 /// Pad buttons, in the game's numbering.
 pub mod button {
@@ -33,6 +35,9 @@ pub const BUTTON_BITS: [u64; BUTTONS] = [
     0x800, 0x100, 0x400, 0x200, 0x4, 0x8, 0x1, 0x2, 0x1000, 0x2000, 0x4000, 0x8000, 0x200_0000, 0x100_0000,
     0x1_0000, 0x2_0000,
 ];
+
+/// The gamepad key of each pad button, by its number in the settings.
+pub const BUTTON_KEYS: [i32; BUTTONS] = [12, 9, 11, 10, 3, 4, 1, 2, 13, 14, 15, 16, 26, 25, 17, 18];
 
 /// Seconds before a held key starts repeating, and between repeats.
 pub const KEY_REPEAT_DELAY: f32 = 0.5;
@@ -102,27 +107,55 @@ pub struct PadState {
     /// Per stick: pushed state, marked like the buttons.
     pub analog_map: [u8; 2],
     analog_ticks: [u32; 2],
+    /// Key bits, and those that went down this tick.
+    bits: u64,
+    pressed: u64,
+    /// State bytes of the sticks' directions.
+    stick_map: [u8; STICK_KEYS.len()],
+    stick_ticks: [u32; STICK_KEYS.len()],
+}
+
+/// The sticks' directions: key bit, and the key's number.
+const STICK_KEYS: [(u64, i32); 8] = [
+    (0x10, 5),
+    (0x20, 6),
+    (0x40, 7),
+    (0x80, 8),
+    (0x10_0000, 21),
+    (0x20_0000, 22),
+    (0x40_0000, 23),
+    (0x80_0000, 24),
+];
+
+/// A state byte, one tick on.
+fn step_state(held: bool, map: &mut u8, ticks: &mut u32) {
+    *map = u8::from(held);
+    *ticks = if held { *ticks + 1 } else { 0 };
+    if *ticks == 1 {
+        *map |= 0x80 | 2;
+    }
+    if *ticks > 7 && ticks.is_multiple_of(2) {
+        *map |= 2;
+    }
 }
 
 impl PadState {
     /// One tick with the current key bits.
     #[allow(clippy::needless_range_loop)] // three arrays indexed by button
     pub fn update(&mut self, bits: u64) {
+        self.pressed = bits & !self.bits;
+        self.bits = bits;
         for b in 0..BUTTONS {
-            if bits & BUTTON_BITS[b] == 0 {
-                self.map[b] = 0;
-                self.held_ticks[b] = 0;
-            } else {
-                self.map[b] = 1;
-                self.held_ticks[b] += 1;
-                if self.held_ticks[b] == 1 {
-                    self.map[b] |= 0x80 | 2;
-                }
-            }
-            if self.held_ticks[b] > 7 && self.held_ticks[b] & 1 == 0 {
-                self.map[b] |= 2;
-            }
+            step_state(bits & BUTTON_BITS[b] != 0, &mut self.map[b], &mut self.held_ticks[b]);
         }
+        for (i, k) in STICK_KEYS.iter().enumerate() {
+            step_state(bits & k.0 != 0, &mut self.stick_map[i], &mut self.stick_ticks[i]);
+        }
+    }
+
+    /// Key bits that went down this tick.
+    pub fn pressed(&self) -> u64 {
+        self.pressed
     }
 
     /// One tick of the sticks: [stick][x, y], each −1..1 with y up positive.
@@ -149,7 +182,17 @@ impl PadState {
 
     /// Port design: the gamepad answers each kind of check from its state byte (see the input notes).
     fn check(&self, id: u32, check: Check) -> u8 {
-        let v = self.map.get(id as usize).copied().unwrap_or(0);
+        Self::answer(self.map.get(id as usize).copied().unwrap_or(0), check)
+    }
+
+    /// The same of the key with a number.
+    fn check_key(&self, key: i32, check: Check) -> u8 {
+        let button = BUTTON_KEYS.iter().position(|&k| k == key).map(|b| self.map[b]);
+        let stick = STICK_KEYS.iter().position(|k| k.1 == key).map(|s| self.stick_map[s]);
+        Self::answer(button.or(stick).unwrap_or(0), check)
+    }
+
+    fn answer(v: u8, check: Check) -> u8 {
         match check {
             Check::Press => v & 1,
             Check::Trigger => v & 0x80,
@@ -255,6 +298,11 @@ impl Keyboard {
         Self { config: KEYBOARD_PRESETS[0], common, actions: [KeySet::default(); ACTIONS] }
     }
 
+    /// Common key `index` was pressed.
+    pub fn common_pressed(&self, index: usize) -> bool {
+        self.common.get(index).is_some_and(|k| k.slots.iter().any(|s| s.trg != 0))
+    }
+
     /// Keyboard preset number of the configuration.
     pub fn preset(&self) -> i32 {
         self.config[1]
@@ -340,7 +388,7 @@ impl Keyboard {
             if pad == -1 || pad != id as i32 || ctx != cip {
                 continue;
             }
-            if !(is_keyboard_pos(pos) || pos >= 0x42) {
+            if !(key_rows::is_key(pos) || pos >= 0x42) {
                 continue;
             }
             if !gate || !self.keycheck(action as usize, check) {
@@ -364,19 +412,34 @@ impl Keyboard {
     }
 }
 
-/// Keyboard key positions of the config row (the odd positions up to 64 hold mouse bindings).
-fn is_keyboard_pos(pos: usize) -> bool {
-    (4..=64).contains(&pos) && pos.is_multiple_of(2)
+/// The common keys' numbers.
+pub mod common {
+    pub const RIGHT: usize = 1;
+    pub const LEFT: usize = 3;
+    pub const ESCAPE: usize = 6;
+}
+
+/// Positions of the keyboard's settings.
+pub mod key_rows {
+    /// Keyboard key positions of the config row (the odd positions up to 65 hold mouse bindings).
+    pub fn is_key(pos: usize) -> bool {
+        (4..=64).contains(&pos) && pos.is_multiple_of(2)
+    }
+
+    /// Where the second key of a position is.
+    pub fn second(pos: usize) -> usize {
+        0x42 + pos.saturating_sub(4) / 2
+    }
 }
 
 /// A pad check: button `id` in context `cip` from the gamepad state (`None` while the running process may not
 /// read the pad) and the keyboard. Buttons 1 and 3 swap places first, as in the original.
 pub fn pad_check(
     pad: Option<&PadState>,
+    settings: &Settings,
     kb: &Keyboard,
     keys: &dyn Keys,
-    id: u32,
-    cip: i32,
+    (id, cip): (u32, i32),
     check: Check,
 ) -> bool {
     let id = match id {
@@ -384,7 +447,10 @@ pub fn pad_check(
         3 => 1,
         i => i,
     };
-    let gamepad = pad.map_or(0, |p| p.check(id, check));
+    let gamepad = pad.map_or(0, |p| match settings.pad_key(id, cip) {
+        Some(key) => p.check_key(key, check),
+        None => p.check(id, check),
+    });
     let (k, _) = kb.pad_map(keys, id, cip, check);
     gamepad | k != 0
 }
@@ -425,24 +491,24 @@ mod tests {
         keys.down = true;
         kb.update(&keys, 1.0 / 30.0);
         // Space is action 4, button RD in context 0; the checks swap RD with RR.
-        assert!(pad_check(None, &kb, &keys, button::RR, 0, Check::Press));
-        assert!(pad_check(None, &kb, &keys, button::RR, 0, Check::Trigger));
-        assert!(!pad_check(None, &kb, &keys, button::RD, 0, Check::Press));
+        assert!(pad_check(None, &Settings::new(false), &kb, &keys, (button::RR, 0), Check::Press));
+        assert!(pad_check(None, &Settings::new(false), &kb, &keys, (button::RR, 0), Check::Trigger));
+        assert!(!pad_check(None, &Settings::new(false), &kb, &keys, (button::RD, 0), Check::Press));
         // Held on the next tick: no longer a trigger.
         keys.down = false;
         kb.update(&keys, 1.0 / 30.0);
-        assert!(!pad_check(None, &kb, &keys, button::RR, 0, Check::Trigger));
-        assert!(pad_check(None, &kb, &keys, button::RR, 0, Check::Press));
+        assert!(!pad_check(None, &Settings::new(false), &kb, &keys, (button::RR, 0), Check::Trigger));
+        assert!(pad_check(None, &Settings::new(false), &kb, &keys, (button::RR, 0), Check::Press));
         // Return goes with action 4 as a common key.
         let mut keys = Kb::default();
         keys.held.insert(RETURN);
         kb.update(&keys, 1.0 / 30.0);
-        assert!(pad_check(None, &kb, &keys, button::RR, 0, Check::Press));
+        assert!(pad_check(None, &Settings::new(false), &kb, &keys, (button::RR, 0), Check::Press));
         // W moves up.
         let mut keys = Kb::default();
         keys.held.insert(W);
         kb.update(&keys, 1.0 / 30.0);
-        assert!(pad_check(None, &kb, &keys, button::U, 0, Check::Press));
+        assert!(pad_check(None, &Settings::new(false), &kb, &keys, (button::U, 0), Check::Press));
     }
 
     #[test]

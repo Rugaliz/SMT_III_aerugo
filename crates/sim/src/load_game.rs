@@ -110,6 +110,8 @@ pub trait LoadHost: EventHost + TitleHost {
     /// Downloadable content `n` is installed.
     fn downloaded(&self, n: i32) -> bool;
     fn language(&self) -> usize;
+    /// The difficulty of the game just loaded.
+    fn loaded_difficulty(&mut self, difficulty: i32);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -273,6 +275,7 @@ fn run<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<
             let chosen = ctx.load_game().chosen.unwrap_or(0) as usize;
             if let Some(slot) = ctx.saves().and_then(|f| f.slot(chosen).cloned()) {
                 slot.restore(ctx.global());
+                ctx.loaded_difficulty(slot.header.difficulty);
             }
             ctx.load_game().step = Step::Read;
         }

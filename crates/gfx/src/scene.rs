@@ -622,9 +622,22 @@ impl Gfx {
         }
     }
 
+    /// The number of samples changed: what was made for the old one goes.
+    pub(crate) fn remake_scene(&mut self) -> Result<()> {
+        // SAFETY: the device is live; waiting makes the old objects free to destroy.
+        unsafe { self.device.device_wait_idle()? };
+        self.destroy_targets();
+        let Some(s) = &mut self.scene else { return Ok(()) };
+        for (_, p) in s.surface_pipelines.drain() {
+            // SAFETY: no frame using the pipeline is in flight.
+            unsafe { self.device.destroy_pipeline(p, None) };
+        }
+        Ok(())
+    }
+
     /// Make the targets for the current window size.
     fn ensure_targets(&mut self) -> Result<()> {
-        let extent = self.sc.extent;
+        let extent = self.scene_extent();
         let current = self.scene.as_ref().and_then(|s| s.targets.as_ref()).map(|t| t.color[0].extent);
         if current == Some(extent) {
             return Ok(());
@@ -1087,7 +1100,7 @@ impl Gfx {
         slot: &mut u64,
         stride: u64,
     ) -> Result<()> {
-        let extent = self.sc.extent;
+        let extent = self.scene_extent();
         let (w, h) = (extent.width as f32, extent.height as f32);
         let targets = |g: &Self| -> Result<TargetViews> {
             let t = g.scene.as_ref().and_then(|s| s.targets.as_ref()).context("scene targets")?;
@@ -1248,7 +1261,7 @@ impl Gfx {
             let view = t.color[cur];
             let pass = self.post_pass(
                 "present.frag",
-                (vk::ImageView::null(), extent, format),
+                (vk::ImageView::null(), self.sc.extent, format),
                 [Source::View(view), Source::None, Source::None],
                 &p,
                 slot,

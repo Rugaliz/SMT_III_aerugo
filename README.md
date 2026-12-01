@@ -52,15 +52,18 @@ Yoyogi Park plays to its end. Characters cast their shadows in fields and events
 
 LOAD GAME lists the saved games of the file given with `--save` (the original's `SMT3HDDATA.sav`, which is only
 read) and goes on from the terminal where one was saved, with its event flags, variables, items and names. The
-party and the menus are not there yet. The license information, the localization credits and EXIT work too.
+party and the menus are not there yet. CONFIG has its six tabs: sound volumes, game options, graphics (render
+scale, shadows, antialiasing, brightness, contrast), display, and gamepad and keyboard bindings; settings are kept in
+`~/.config/aerugo-smt3/settings.txt` (`AERUGO_SETTINGS` names another file). The license information, the
+localization credits and EXIT work too.
 
 Useful while developing:
 
 ```sh
 cargo run --release -- --game "/path/to/smt3hd" view-texture title t_logo   # show one texture
 cargo run --release -- --game "/path/to/smt3hd" play-sound b_bgm01           # play one sound
-cargo run --release -- --vsync                                              # cap to the display rate
-cargo run --release -- --msaa 8                                             # samples per pixel of the 3D scene (1: off, 4: default)
+cargo run --release -- --vsync                                              # vertical sync, whatever the settings say
+cargo run --release -- --msaa 8                                             # samples per pixel while antialiasing is on (4: default)
 cargo run --release -- --anisotropy 8                                       # anisotropic filtering (1: off, 16: default)
 cargo run --release -- --save SMT3HDDATA.sav                                # saved games for LOAD GAME
 AERUGO_SLOT=3 cargo run --release -- --save SMT3HDDATA.sav                  # go on from a slot at once

@@ -22,6 +22,8 @@ const US_LAYOUT: &str = "KB0409US";
 pub struct KeyLayout {
     pub name: String,
     pub codes: HashMap<i32, u32>,
+    /// What each key is called.
+    pub labels: HashMap<i32, String>,
 }
 
 fn read_text_asset(b: &[u8]) -> Option<(String, &[u8])> {
@@ -48,16 +50,17 @@ pub fn load_layouts(game: &Path) -> Result<Vec<KeyLayout>> {
         }
         let units: Vec<u16> = text.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         let text = String::from_utf16_lossy(&units);
-        let mut codes = HashMap::new();
+        let (mut codes, mut labels) = (HashMap::new(), HashMap::new());
         for line in text.lines() {
             let f: Vec<&str> = line.split(',').map(str::trim).collect();
             if let (Some(no), Some(code)) =
                 (f.first().and_then(|s| s.parse().ok()), f.get(2).and_then(|s| s.parse().ok()))
             {
                 codes.insert(no, code);
+                labels.insert(no, f.get(3).unwrap_or(&"").to_string());
             }
         }
-        out.push(KeyLayout { name, codes });
+        out.push(KeyLayout { name, codes, labels });
     }
     if out.is_empty() {
         bail!("no keyboard layout tables in {}", path.display());
@@ -166,6 +169,7 @@ pub fn choose_layout(layouts: &[KeyLayout]) -> Option<&KeyLayout> {
 pub struct KeyFrame {
     /// Keycodes (in the current layout) of the keys held.
     held: HashSet<u32>,
+    pressed: HashSet<u32>,
     any_down: bool,
     /// Key number → keycode, from the chosen layout table.
     map: HashMap<i32, u32>,
@@ -176,7 +180,7 @@ impl KeyFrame {
         let map = layout
             .map(|l| l.codes.iter().filter_map(|(&no, &c)| sdl_keycode(c).map(|k| (no, k as u32))).collect())
             .unwrap_or_default();
-        Self { held: HashSet::new(), any_down: false, map }
+        Self { held: HashSet::new(), pressed: HashSet::new(), any_down: false, map }
     }
 
     /// Take the keys held now and whether any went down since the previous tick.
@@ -185,7 +189,16 @@ impl KeyFrame {
             Keycode::from_scancode(*sc, sdl3::sys::keycode::SDL_Keymod(0), false).map(|k| k as u32)
         };
         self.held = held.iter().filter_map(to_key).collect();
+        self.pressed = pressed.iter().filter_map(to_key).collect();
         self.any_down = !pressed.is_empty();
+    }
+
+    /// Numbers of the keys that went down.
+    pub fn pressed_numbers(&self) -> Vec<i32> {
+        let mut out: Vec<i32> =
+            self.map.iter().filter(|(_, k)| self.pressed.contains(k)).map(|(&n, _)| n).collect();
+        out.sort_unstable();
+        out
     }
 }
 

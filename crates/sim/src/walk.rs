@@ -7,11 +7,8 @@ use crate::scene::{Controlled, FollowCamera, Moving};
 
 type Vec3 = [f32; 3];
 
-/// A stick's centre and how far from it counts (with the configuration's default).
+/// A stick's centre.
 const CENTRE: u8 = 0x80;
-const STICK_MARGIN: u8 = 0x40;
-/// Degrees the camera turns per tick by buttons and stick (with the configuration's default).
-const CAMERA_TURN: f32 = 4.5;
 /// Degrees the camera tilts per tick, and at most.
 const CAMERA_TILT: f32 = 4.0;
 const MAX_TILT: f32 = 60.0;
@@ -88,6 +85,9 @@ pub struct WalkInput {
     pub turn_now: [bool; 2],
     /// The interface is shown.
     pub shown: bool,
+    /// How far from its centre a stick counts, and how fast the camera turns.
+    pub margin: u8,
+    pub turn_speed: f32,
 }
 
 /// A change of the player's motion.
@@ -295,7 +295,7 @@ impl Walk {
             self.no_input -= 1;
         }
         let moves = self.no_input < 1 && input.shown;
-        let far = |v: u8| (v < CENTRE - STICK_MARGIN, v > CENTRE + STICK_MARGIN);
+        let far = |v: u8| (v < CENTRE - input.margin, v > CENTRE + input.margin);
         let ((left, right), (down, up)) = (far(input.stick[0]), far(input.stick[1]));
         let keys = !(left || right || down || up);
         let up = moves && (up || keys && input.up);
@@ -461,7 +461,7 @@ impl Walk {
             self.camera_goal = snapped(self.camera_goal + by, 4);
             self.heading_goal = -self.camera_goal;
         } else if let Some(way) = camera_button(input.turn) {
-            self.camera += way * CAMERA_TURN;
+            self.camera += way * input.turn_speed;
             self.camera_goal = snapped(self.camera, 8);
         }
     }
@@ -484,20 +484,20 @@ impl Walk {
         if !input.shown {
             return;
         }
-        let far = |v: u8| v.abs_diff(CENTRE) > STICK_MARGIN;
+        let far = |v: u8| v.abs_diff(CENTRE) > input.margin;
         if control && input.look_keys.iter().any(|&v| far(v)) {
             let [x, y] = input.look_keys;
-            if x < CENTRE - STICK_MARGIN {
-                self.camera -= CAMERA_TURN;
-            } else if x > CENTRE + STICK_MARGIN {
-                self.camera += CAMERA_TURN;
+            if x < CENTRE - input.margin {
+                self.camera -= input.turn_speed;
+            } else if x > CENTRE + input.margin {
+                self.camera += input.turn_speed;
             }
             if x != CENTRE {
                 self.camera_goal = snapped(self.camera, 8);
             }
-            if y < CENTRE - STICK_MARGIN {
+            if y < CENTRE - input.margin {
                 self.tilt = (self.tilt - CAMERA_TILT).max(-MAX_TILT);
-            } else if y > CENTRE + STICK_MARGIN {
+            } else if y > CENTRE + input.margin {
                 self.tilt = (self.tilt + CAMERA_TILT).min(MAX_TILT);
             }
         } else if !control {
@@ -569,6 +569,8 @@ mod tests {
             look: [CENTRE; 2],
             look_keys: [CENTRE; 2],
             shown: true,
+            margin: 0x40,
+            turn_speed: 4.5,
             ..WalkInput::default()
         }
     }

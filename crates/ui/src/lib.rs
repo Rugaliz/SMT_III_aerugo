@@ -23,4 +23,4 @@ pub use color::{Color, Color32};
 pub use draw::{Canvas, UiDraw, UiQuad, UiText, clip_quad};
 pub use math::Affine;
 pub use prefab::{Prefab, TextureRef, load_sprites};
-pub use tree::{AssetRef, Image, Node, NodeId, RectTransform, Sprite, Text, UiTree};
+pub use tree::{AssetRef, Image, ImageMaterial, Levels, Node, NodeId, RectTransform, Sprite, Text, UiTree};

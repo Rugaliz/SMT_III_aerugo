@@ -5,6 +5,7 @@
 //! to the logos, with the title name drawn over the movies, and the main menu: its entrance, cursor, help text,
 //! cancel back to "press start" and confirm (the chosen entry's actions are not ported yet; they hold).
 
+use crate::config;
 use crate::credits;
 use crate::fade::FadeHost;
 use crate::movie::{self, MovieHost};
@@ -152,6 +153,8 @@ pub trait TitleHost: FadeHost + MovieHost + Sized + 'static {
     fn request_exit(&mut self);
     /// Newly installed downloadable content has a message to show.
     fn dlc_message_pending(&mut self) -> bool;
+    /// Play the music named `name`.
+    fn play_menu_music(&mut self, name: &str);
 }
 
 /// Movie frame after which the alternate opening movie hands over to the title name (step 9).
@@ -228,6 +231,7 @@ const POS_CONTINUE: i32 = 4;
 pub const SEQUENCE: i32 = 2;
 
 const POS_LOAD: i32 = 0;
+const POS_CONFIG: i32 = 5;
 const POS_LICENSE: i32 = 7;
 const POS_EXIT: i32 = 9;
 /// Message table of the title's dialogs, and its bundle key.
@@ -252,6 +256,8 @@ const COLOR_ANSWER: usize = 0x16;
 const LICENSE_TEXT: usize = 27060;
 const LICENSE_SCROLL: f32 = 0.05;
 const LICENSE_FADE_IN: u16 = 10;
+const CONFIG_FADE_IN: u16 = 10;
+const CONFIG_MUSIC: &str = "BGM_CONF_BGM00";
 
 /// `text` drawn with colour material `n` (`<material="TMCnn">` in front).
 pub fn color_tag(text: &str, n: usize) -> String {
@@ -1143,12 +1149,18 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
                 return None;
             }
             let pos = ctx.title().pos;
-            if !matches!(pos, POS_LOAD..=3 | POS_LICENSE..=POS_EXIT) {
+            if !matches!(pos, POS_LOAD..=3 | POS_CONFIG | POS_LICENSE..=POS_EXIT) {
                 report_unported(ctx.title(), &format!("main menu entry {pos}"));
                 return None;
             }
             if pos == POS_LOAD {
                 sequence::call(s, load_game::SEQUENCE, None, 0, false);
+                ctx.title().step = 0x2B;
+            } else if pos == POS_CONFIG {
+                ctx.fade().fade_in(0, 0, 0, CONFIG_FADE_IN);
+                ctx.play_menu_music(CONFIG_MUSIC);
+                sequence::call(s, config::SEQUENCE, None, 0, false);
+                // (The button guide is not ported.)
                 ctx.title().step = 0x2B;
             } else if pos == POS_LICENSE {
                 ctx.title().step = STEP_LICENSE;

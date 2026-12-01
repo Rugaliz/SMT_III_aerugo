@@ -10,6 +10,7 @@ use sdl3::audio::{AudioCallback, AudioFormat, AudioSpec, AudioStream, AudioStrea
 use sdl3::event::{Event, WindowEvent};
 use sdl3::gamepad::{Axis, Button, Gamepad};
 use sdl3::keyboard::Scancode;
+use sdl3::video::WindowPos;
 
 /// Raw input state, kept current at render rate.
 #[derive(Debug, Default)]
@@ -27,6 +28,15 @@ impl Input {
     pub fn latch(&mut self) -> (HashSet<Scancode>, HashSet<Button>) {
         (std::mem::take(&mut self.pressed_keys), std::mem::take(&mut self.pressed_buttons))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenMode {
+    Window,
+    /// The screen changes its size.
+    Fullscreen,
+    /// A window over the whole screen.
+    Borderless,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -61,7 +71,7 @@ impl AudioCallback<f32> for Output {
 
 pub struct Platform {
     _sdl: sdl3::Sdl,
-    _video: sdl3::VideoSubsystem,
+    video: sdl3::VideoSubsystem,
     pub window: sdl3::video::Window,
     events: sdl3::EventPump,
     gamepad_sys: sdl3::GamepadSubsystem,
@@ -113,7 +123,7 @@ impl Platform {
 
         Ok(Self {
             _sdl: sdl,
-            _video: video,
+            video,
             window,
             events,
             gamepad_sys,
@@ -172,6 +182,65 @@ impl Platform {
                 true
             }
             None => false,
+        }
+    }
+
+    /// The main screen first.
+    fn screens(&self) -> Vec<sdl3::video::Display> {
+        let mut all = self.video.displays().unwrap_or_default();
+        if let Ok(main) = self.video.get_primary_display() {
+            all.sort_by_key(|d| *d != main);
+        }
+        all
+    }
+
+    /// The screens, the main one first, and the sizes each can have, smallest first.
+    pub fn displays(&self) -> Vec<Vec<(i32, i32)>> {
+        let sizes = |d: &sdl3::video::Display| {
+            let modes = d.get_fullscreen_modes().unwrap_or_default();
+            let mut sizes: Vec<_> = modes.iter().map(|m| (m.w, m.h)).collect();
+            sizes.sort_unstable();
+            sizes.dedup();
+            sizes
+        };
+        self.screens().iter().map(sizes).collect()
+    }
+
+    /// Show the window on a screen, as large as `size` or filling it.
+    pub fn set_display(&mut self, screen: usize, size: (i32, i32), mode: ScreenMode) {
+        let screens = self.screens();
+        let Some(&screen) = screens.get(screen).or(screens.first()) else { return };
+        if self.window.get_display().ok() != Some(screen) {
+            let _ = self.window.set_fullscreen(false);
+            if let Ok(b) = screen.get_bounds() {
+                let middle =
+                    |at: i32, all: i32, part: i32| WindowPos::Positioned(at + ((all - part) / 2).max(0));
+                let (x, y) = (middle(b.x, b.w, size.0), middle(b.y, b.h, size.1));
+                self.window.set_position(x, y);
+            }
+        }
+        let found = screen.get_fullscreen_modes().unwrap_or_default();
+        let exclusive = found.into_iter().filter(|m| (m.w, m.h) == size);
+        let best = exclusive.max_by(|a, b| a.refresh_rate.total_cmp(&b.refresh_rate));
+        let result = match mode {
+            ScreenMode::Window => {
+                let _ = self.window.set_fullscreen(false);
+                let (w, h) = (size.0.max(1) as u32, size.1.max(1) as u32);
+                self.window.set_size(w, h).map_err(|e| e.to_string())
+            }
+            ScreenMode::Fullscreen => self
+                .window
+                .set_display_mode(best)
+                .and_then(|()| self.window.set_fullscreen(true))
+                .map_err(|e| e.to_string()),
+            ScreenMode::Borderless => self
+                .window
+                .set_display_mode(None)
+                .and_then(|()| self.window.set_fullscreen(true))
+                .map_err(|e| e.to_string()),
+        };
+        if let Err(e) = result {
+            log::error!("screen mode: {e}");
         }
     }
 

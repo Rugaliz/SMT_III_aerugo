@@ -113,6 +113,10 @@ pub struct TitleScreens {
     pub(crate) saves: Option<crate::load_view::LoadNodes>,
     /// The credits' screen, while it exists.
     pub(crate) credits: Option<crate::credits_view::CreditsNodes>,
+    /// The settings screen, while it exists.
+    pub(crate) config: Option<crate::config_view::ConfigNodes>,
+    /// What the keyboard's keys are called, by number.
+    pub key_names: HashMap<i32, String>,
     pub(crate) prompt: Option<NodeId>,
     /// The scripts' pictures, by number.
     pub(crate) pictures: Vec<NodeId>,
@@ -138,6 +142,8 @@ impl TitleScreens {
             names: None,
             saves: None,
             credits: None,
+            config: None,
+            key_names: HashMap::new(),
             license_scroll: 1.0,
             prompt: None,
             pictures: Vec::new(),
@@ -224,6 +230,7 @@ impl TitleScreens {
     /// Place scrolled lists, now that their sizes are known.
     pub fn place_lists(&mut self) {
         self.place_save_list();
+        self.place_config_lists();
         if self.shown(self.menu_node(LICENSE)) {
             let scroll = self.license_scroll;
             let nodes = [LICENSE_VIEW, LICENSE_CONTENT, LICENSE_HANDLE].map(|p| self.menu_node(p));

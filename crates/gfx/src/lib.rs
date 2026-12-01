@@ -40,6 +40,8 @@ pub struct Sprite {
     pub color: [f32; 4],
     /// Add to what is on the screen instead of blending over it.
     pub additive: bool,
+    /// Brightness, and contrast (0: as it is).
+    pub levels: [f32; 2],
 }
 
 impl Sprite {
@@ -53,6 +55,7 @@ impl Sprite {
             uv: [[u0, v0], [u1, v0], [u0, v1], [u1, v1]],
             color,
             additive: false,
+            levels: [1.0, 0.0],
         }
     }
 }
@@ -65,6 +68,7 @@ struct SpritePush {
     uv01: [f32; 4],
     uv23: [f32; 4],
     color: [f32; 4],
+    levels: [f32; 4],
 }
 
 struct GpuTexture {
@@ -123,6 +127,8 @@ pub struct Gfx {
     min_ubo_align: u64,
     /// Samples per pixel of the scene.
     samples: vk::SampleCountFlags,
+    possible_samples: vk::SampleCountFlags,
+    scene_scale: f32,
     /// Samples along the steepest direction of a scene texture; 1: no anisotropic filtering.
     anisotropy: f32,
     /// Characters' shadows need them.
@@ -324,10 +330,9 @@ impl Gfx {
         // SAFETY: `pdev` was enumerated from this instance.
         let limits = unsafe { instance.get_physical_device_properties(pdev) }.limits;
         let min_ubo_align = limits.min_uniform_buffer_offset_alignment;
-        let samples = sample_count(
-            quality.msaa,
-            limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts,
-        );
+        let possible_samples =
+            limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts;
+        let samples = sample_count(quality.msaa, possible_samples);
         let max = if has_anisotropy { limits.max_sampler_anisotropy } else { 1.0 };
         let anisotropy = (quality.anisotropy as f32).clamp(1.0, max);
         log::info!("scene: {} samples per pixel, anisotropic filtering {anisotropy}x", samples.as_raw());
@@ -365,6 +370,8 @@ impl Gfx {
             samplers: scene::Samplers::new(),
             min_ubo_align,
             samples,
+            possible_samples,
+            scene_scale: 1.0,
             anisotropy,
             has_geometry_shaders,
             vsync,
@@ -812,6 +819,30 @@ impl Gfx {
         self.dirty = true;
     }
 
+    pub fn set_vsync(&mut self, vsync: bool) {
+        if self.vsync != vsync {
+            self.vsync = vsync;
+            self.dirty = true;
+        }
+    }
+
+    /// Samples per pixel of the scene, and how large it is drawn for the window's size.
+    pub fn set_scene(&mut self, msaa: u32, scale: f32) -> Result<()> {
+        let samples = sample_count(msaa, self.possible_samples);
+        if self.samples != samples {
+            self.samples = samples;
+            self.remake_scene()?;
+        }
+        self.scene_scale = scale;
+        Ok(())
+    }
+
+    /// Size of the scene's images.
+    pub(crate) fn scene_extent(&self) -> vk::Extent2D {
+        let scaled = |v: u32| ((v as f32 * self.scene_scale).round() as u32).max(1);
+        vk::Extent2D { width: scaled(self.sc.extent.width), height: scaled(self.sc.extent.height) }
+    }
+
     pub fn extent(&self) -> (u32, u32) {
         (self.sc.extent.width, self.sc.extent.height)
     }
@@ -951,6 +982,7 @@ impl Gfx {
                     uv01: [u[0][0], u[0][1], u[1][0], u[1][1]],
                     uv23: [u[2][0], u[2][1], u[3][0], u[3][1]],
                     color: s.color,
+                    levels: [s.levels[0], s.levels[1], 0.0, 0.0],
                 };
                 d.cmd_push_constants(
                     cmd,

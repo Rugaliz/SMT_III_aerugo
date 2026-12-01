@@ -1,5 +1,7 @@
 //! The UI object tree: what exists, what is shown, and where.
 
+use std::collections::HashMap;
+
 use crate::anim::{AnimatorState, ColorChannel, Property, crc32};
 use crate::clip_player::ClipPlayer;
 use crate::color::Color;
@@ -146,12 +148,26 @@ pub struct ImageMaterial {
     pub alpha_scale: f32,
     /// Add to the screen instead of blending over it.
     pub additive: bool,
+    /// Which brightness and contrast it is drawn with.
+    pub levels: Levels,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Levels {
+    /// The screen's.
+    #[default]
+    Screen,
+    /// As it is.
+    None,
+    /// The brightness, or the contrast, being chosen.
+    Brightness,
+    Contrast,
 }
 
 impl Default for ImageMaterial {
     /// Images without a material of their own.
     fn default() -> Self {
-        Self { color_scale: 1.0, alpha_scale: 1.0, additive: false }
+        Self { color_scale: 1.0, alpha_scale: 1.0, additive: false, levels: Levels::Screen }
     }
 }
 
@@ -177,6 +193,8 @@ pub struct Node {
     /// The node is a canvas of its own with this sorting order: it and what is below it is drawn with the other
     /// canvases by order, not in the place of the tree.
     pub sorting_order: Option<i32>,
+    /// Nodes the node's scripts refer to.
+    pub links: HashMap<(&'static str, String), Vec<Option<NodeId>>>,
     alive: bool,
 }
 
@@ -209,9 +227,9 @@ pub struct UiTree {
     pub canvas: Canvas,
     /// Preferred widths of the text nodes that automatic layouts read (measured by the text renderer, which
     /// has the fonts; see [`UiTree::layout_text_nodes`]).
-    pub text_preferred: std::collections::HashMap<NodeId, f32>,
+    pub text_preferred: HashMap<NodeId, f32>,
     /// Likewise their heights.
-    pub text_heights: std::collections::HashMap<NodeId, f32>,
+    pub text_heights: HashMap<NodeId, f32>,
 }
 
 impl UiTree {
@@ -235,6 +253,7 @@ impl UiTree {
             language_position: None,
             mask: false,
             sorting_order: Some(ROOT_SORTING_ORDER),
+            links: HashMap::new(),
             alive: true,
         };
         Self {
@@ -289,6 +308,11 @@ impl UiTree {
                 layout_element: n.layout_element.clone(),
                 size_fitter: n.size_fitter.clone(),
                 sorting_order: n.sorting_order,
+                links: n
+                    .links
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.iter().map(|n| n.map(|i| NodeId(base + i as u32))).collect()))
+                    .collect(),
                 alive: true,
             });
             debug_assert_eq!(self.nodes.len() as u32, base + i as u32 + 1);
@@ -344,6 +368,11 @@ impl UiTree {
         let children = children.into_iter().map(|c| self.duplicate_below(c, Some(copy))).collect();
         self.node_mut(copy).children = children;
         copy
+    }
+
+    /// The nodes a script of `id` refers to in a field.
+    pub fn links(&self, id: NodeId, class: &'static str, field: &str) -> &[Option<NodeId>] {
+        self.node(id).links.get(&(class, field.to_string())).map_or(&[], Vec::as_slice)
     }
 
     /// Place a node among its siblings (0: first).

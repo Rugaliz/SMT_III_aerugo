@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use aerugo_gfx::{DrawItem, Gfx, Sprite, TextureId};
-use aerugo_ui::{Canvas, Color, Color32, TextureRef, UiDraw, UiQuad, UiTree};
+use aerugo_ui::material::{BRIGHTNESS_LEVELS, CONTRAST_LEVELS, DEFAULT_LEVEL};
+use aerugo_ui::{Canvas, Color, Color32, ImageMaterial, Levels, TextureRef, UiDraw, UiQuad, UiTree};
 use anyhow::Result;
 
 use crate::assets::Assets;
@@ -30,12 +31,22 @@ pub struct UiRenderer {
     text: Rc<RefCell<TextRenderer>>,
     /// The player's resource files, opened on first use (`None` inside: they failed to open).
     player: Option<Option<PlayerFiles>>,
+    /// The brightness and contrast settings: the screen's, and those being chosen.
+    pub levels: [[usize; 2]; 2],
 }
 
 impl UiRenderer {
     /// `text` is shared with the game, which measures message text with it.
     pub fn new(assets: Rc<RefCell<Assets>>, text: Rc<RefCell<TextRenderer>>) -> Self {
-        Self { assets, textures: HashMap::new(), failed: HashSet::new(), white: None, text, player: None }
+        Self {
+            assets,
+            textures: HashMap::new(),
+            failed: HashSet::new(),
+            white: None,
+            text,
+            player: None,
+            levels: [[DEFAULT_LEVEL; 2]; 2],
+        }
     }
 
     /// Measure the text nodes automatic layouts read (before the layout is rebuilt).
@@ -112,6 +123,16 @@ impl UiRenderer {
         ];
         let mut out = Vec::new();
         let white = self.white(gfx)?;
+        let [screen, chosen] = self.levels;
+        self.text.borrow_mut().levels = screen;
+        let levels = move |m: &ImageMaterial| match m.levels {
+            // Glowing images have no contrast.
+            Levels::Screen if m.additive => [BRIGHTNESS_LEVELS[screen[0]], 0.0],
+            Levels::Screen => [BRIGHTNESS_LEVELS[screen[0]], CONTRAST_LEVELS[screen[1]]],
+            Levels::None => [1.0, 0.0],
+            Levels::Brightness => [BRIGHTNESS_LEVELS[chosen[0]], 0.0],
+            Levels::Contrast => [1.0, CONTRAST_LEVELS[chosen[1]]],
+        };
         let push = |out: &mut Vec<DrawItem>, q: &UiQuad, tex: TextureId| {
             out.push(DrawItem::Sprite(Sprite {
                 tex,
@@ -123,6 +144,7 @@ impl UiRenderer {
                     [r * m.color_scale, g * m.color_scale, b * m.color_scale, a * m.alpha_scale]
                 },
                 additive: q.material.additive,
+                levels: levels(&q.material),
             }));
         };
         for d in ui.draw_list() {
@@ -160,7 +182,7 @@ impl UiRenderer {
             pos: [[-hw, -hh], [-hw, hh], [hw, -hh], [hw, hh]],
             uv: [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]],
             color,
-            material: Default::default(),
+            material: ImageMaterial { levels: Levels::None, ..Default::default() },
         };
         push(&mut out, &layer, white);
         Ok(out)

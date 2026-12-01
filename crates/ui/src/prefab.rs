@@ -13,7 +13,7 @@ use crate::color::Color;
 use crate::layout::{CanvasGroup, LayoutElement, LayoutGroup, SizeFitter};
 use crate::tex_switch::{LanguagePosition, TexSwitch};
 use crate::text::TextStyle;
-use crate::tree::{AssetRef, Image, ImageMaterial, RectTransform, Sprite, Text};
+use crate::tree::{AssetRef, Image, ImageMaterial, Levels, RectTransform, Sprite, Text};
 
 /// A texture inside a bundle: the bundle's name and the object.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -45,7 +45,15 @@ pub struct PrefabNode {
     pub mask: bool,
     /// Sorting order, for a nested canvas that overrides it.
     pub sorting_order: Option<i32>,
+    /// What the node's scripts refer to, for scripts that only point at other nodes.
+    pub links: Links,
 }
+
+/// Nodes by a script's class and field.
+pub type Links = HashMap<(&'static str, String), Vec<Option<usize>>>;
+
+/// Scripts whose references are kept.
+const LINKED: [&str; 5] = ["configUI", "configMenuUI", "Slider", "ScrollRect", "Scrollbar"];
 
 impl PrefabNode {
     pub fn new(name: &str, parent: Option<usize>, children: Vec<usize>, transform: RectTransform) -> Self {
@@ -67,6 +75,7 @@ impl PrefabNode {
             language_position: None,
             mask: false,
             sorting_order: None,
+            links: Links::new(),
         }
     }
 }
@@ -268,6 +277,7 @@ impl Prefab {
             .with_context(|| format!("{bundle}: no asset {asset_path}"))?;
         let mut loader = Loader::new(ar, bundle, root.node)?;
         loader.game_object(root.path_id, None)?;
+        loader.link();
         Ok(loader.prefab)
     }
 
@@ -301,6 +311,9 @@ struct Loader<'a> {
     prefab: Prefab,
     sprites: HashMap<ObjRef, usize>,
     materials: HashMap<ObjRef, ImageMaterial>,
+    /// The node of each object and component read, and the references to them.
+    owners: HashMap<i64, usize>,
+    references: Vec<(usize, &'static str, String, Vec<i64>)>,
 }
 
 impl<'a> Loader<'a> {
@@ -313,6 +326,8 @@ impl<'a> Loader<'a> {
             prefab: Prefab::default(),
             sprites: HashMap::new(),
             materials: HashMap::new(),
+            owners: HashMap::new(),
+            references: Vec::new(),
         })
     }
 
@@ -383,6 +398,7 @@ impl<'a> Loader<'a> {
         }
         let name = go["m_Name"].as_str().unwrap_or("").to_string();
         let index = self.prefab.nodes.len();
+        self.owners.insert(id, index);
         self.prefab.nodes.push(PrefabNode {
             name: name.clone(),
             active: go["m_IsActive"]
@@ -404,10 +420,13 @@ impl<'a> Loader<'a> {
             language_position: None,
             mask: false,
             sorting_order: None,
+            links: Links::new(),
         });
         let mut children = Vec::new();
+        let mut preview = None;
         for c in go["m_Component"].as_array().into_iter().flatten() {
             let Some(cid) = local_ref(&c["component"])? else { continue };
+            self.owners.insert(cid, index);
             let (cclass, cv) = self.file.read(cid)?;
             match cclass.as_str() {
                 "RectTransform" | "Transform" => {
@@ -478,6 +497,7 @@ impl<'a> Loader<'a> {
                             ],
                         });
                     }
+                    Some("UiHDConfig") => preview = cv["mType"].as_i64(),
                     Some("RectMask2D") => self.prefab.nodes[index].mask = flag_of(&cv, "m_Enabled"),
                     Some("LanguagePosition") => {
                         self.prefab.nodes[index].language_position = Some(language_position(&cv));
@@ -505,10 +525,18 @@ impl<'a> Loader<'a> {
                             })
                         }
                     },
-                    _ => {}
+                    Some(class) => {
+                        if let Some(&class) = LINKED.iter().find(|&&c| c == class) {
+                            self.reference(index, class, &cv);
+                        }
+                    }
+                    None => {}
                 },
                 _ => {}
             }
+        }
+        if let (Some(img), Some(kind)) = (&mut self.prefab.nodes[index].image, preview) {
+            img.material.levels = if kind == 0 { Levels::Brightness } else { Levels::Contrast };
         }
         for t in children {
             let (_, tv) = self.file.read(t)?;
@@ -519,19 +547,42 @@ impl<'a> Loader<'a> {
         Ok(index)
     }
 
-    /// An animator component with its controller and clips (all in this file).
-    fn animator(&self, v: &Value) -> Result<AnimatorDef> {
-        let cid = local_ref(&v["m_Controller"])?.context("animator without controller")?;
-        let (class, controller) = self.file.read(cid)?;
+    /// Remember what a script refers to.
+    fn reference(&mut self, index: usize, class: &'static str, v: &Value) {
+        let id = |v: &Value| v["m_FileID"].as_i64().filter(|&f| f == 0).and(v["m_PathID"].as_i64());
+        for (field, v) in v.as_object().into_iter().flatten() {
+            let ids = match v.as_array() {
+                Some(a) => a.iter().map(id).collect(),
+                None => id(v).map(|i| vec![i]),
+            };
+            if let Some(ids) = ids {
+                self.references.push((index, class, field.clone(), ids));
+            }
+        }
+    }
+
+    /// Set the links, now that all nodes are read.
+    fn link(&mut self) {
+        for (index, class, field, ids) in self.references.drain(..) {
+            let nodes = ids.iter().map(|i| self.owners.get(i).copied()).collect();
+            self.prefab.nodes[index].links.insert((class, field), nodes);
+        }
+    }
+
+    /// An animator component with its controller and clips.
+    fn animator(&mut self, v: &Value) -> Result<AnimatorDef> {
+        let r = self.file.resolve(self.ar, &v["m_Controller"])?.context("animator without controller")?;
+        let file = self.file_of(r)?;
+        let (class, controller) = file.read(r.path_id)?;
         if class != "AnimatorController" {
-            bail!("controller {cid} is a {class}");
+            bail!("controller {} is a {class}", r.path_id);
         }
         let mut clips = Vec::new();
-        for r in controller["m_AnimationClips"].as_array().into_iter().flatten() {
-            let id = local_ref(r)?.context("null animation clip")?;
-            let (class, clip) = self.file.read(id)?;
+        for c in controller["m_AnimationClips"].as_array().into_iter().flatten() {
+            let r = file.resolve(self.ar, c)?.context("null animation clip")?;
+            let (class, clip) = self.file_of(r)?.read(r.path_id)?;
             if class != "AnimationClip" {
-                bail!("clip {id} is a {class}");
+                bail!("clip {} is a {class}", r.path_id);
             }
             clips.push(clip);
         }

@@ -3,7 +3,7 @@
 #![allow(clippy::unreadable_literal)]
 
 /// Keyboard config positions: {context, pad button (-1 none), action, mouse id}.
-pub(crate) static KEY_PAD_MAP: [[i32; 4]; 97] = [
+pub static KEY_PAD_MAP: [[i32; 4]; 97] = [
     [0, -1, 0, -1],
     [0, -1, 0, -1],
     [0, -1, 0, -1],
@@ -104,7 +104,7 @@ pub(crate) static KEY_PAD_MAP: [[i32; 4]; 97] = [
 ];
 
 /// Keyboard presets (whole config rows: [1] preset number, [4 + 2a] key 1 of action a, [0x42 + a] key 2).
-pub(crate) static KEYBOARD_PRESETS: [[i32; 97]; 3] = [
+pub static KEYBOARD_PRESETS: [[i32; 97]; 3] = [
     [
         -1, 0, -1, -1, 34, -1, 48, -1, 47, -1, 49, -1, 76, -1, 62, -1, 44, -1, 50, -1, 40, -1, 54, -1, 53,
         -1, 55, -1, 33, -1, 35, -1, 62, -1, 63, -1, 66, -1, 52, -1, 32, -1, 35, -1, 32, -1, 33, -1, 35, -1,

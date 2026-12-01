@@ -255,6 +255,8 @@ fn local_rect(m: &Affine, r: [f32; 4]) -> [f32; 4] {
 pub fn clip_quad(pos: &mut [[f32; 2]; 4], uv: &mut [[f32; 2]; 4], clip: [f32; 4]) -> bool {
     for (axis, (low, high)) in [(0, ([0, 1], [2, 3])), (1, ([0, 2], [1, 3]))] {
         for (l, h) in low.into_iter().zip(high) {
+            // Mirrored quads run the other way.
+            let (l, h) = if pos[l][axis] > pos[h][axis] { (h, l) } else { (l, h) };
             let (a, b) = (pos[l][axis], pos[h][axis]);
             let (ua, ub) = (uv[l], uv[h]);
             let (to_a, to_b) = (a.max(clip[axis]), b.min(clip[axis + 2]));

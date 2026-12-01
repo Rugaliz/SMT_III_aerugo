@@ -44,6 +44,16 @@ pub fn language_texture(tex_path: &str, lang: usize) -> Option<(String, String)>
     Some((bundle, path))
 }
 
+/// Likewise, for a controller whose pictures go by `controller`.
+pub fn controller_texture(tex_path: &str, lang: usize, controller: &str) -> (String, String) {
+    let suffix = LANGUAGE_SUFFIXES.get(lang).copied().unwrap_or("_en");
+    let bundle = format!("{BUNDLE_PREFIX}_{controller}{suffix}");
+    let path = tex_path
+        .replace(DEFAULT_FOLDER, &format!("tex{suffix}/{controller}/"))
+        .replace(DEFAULT_SUFFIX, &format!("{suffix}_{controller}."));
+    (bundle, path)
+}
+
 impl UiTree {
     /// Apply the texture switches and positions of the objects below `root` for language `lang`; `load` gives the sprites of
     /// a texture (bundle, container path).

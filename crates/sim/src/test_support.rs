@@ -396,6 +396,7 @@ impl TitleHost for Ctx {
     fn dlc_message_pending(&mut self) -> bool {
         false
     }
+    fn play_menu_music(&mut self, _: &str) {}
 }
 
 impl MovieHost for Ctx {

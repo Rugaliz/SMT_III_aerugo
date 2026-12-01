@@ -34,7 +34,8 @@
 - [x] Animator state machines (integer parameters, transitions, write defaults)
 - [x] Load game: the save file, the list of saves, going on in the field at the terminal
 - [x] Exit, license information, localization credits
-- [ ] Other menu entries' actions (config, downloadable contents, continue), pointer input, button guide
+- [x] Settings: six tabs, key bindings, kept between runs
+- [ ] Other menu entries' actions (downloadable contents, continue), pointer input, button guide
 - [x] Sliced (nine-slice) images
 - [x] Per-language textures on interface images
 - [ ] Per-controller textures and button icons

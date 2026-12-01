@@ -117,6 +117,15 @@ struct Lighting {
     field: bool,
 }
 
+/// How the settings want the picture.
+#[derive(Clone, Copy, Debug)]
+pub struct Look {
+    pub brightness: f32,
+    /// 0: as it is.
+    pub contrast: f32,
+    pub shadows: bool,
+}
+
 impl SceneScreen {
     pub fn new(assets: Rc<RefCell<Assets>>) -> Self {
         Self {
@@ -246,13 +255,15 @@ impl SceneScreen {
         scene: &SceneState,
         alpha: f32,
         ticked: bool,
+        look: Look,
     ) -> Option<SceneFrame> {
         if !scene.active() {
             return None;
         }
         let mut frame = SceneFrame {
             depth_range: [NEAR, FAR],
-            brightness: 1.0,
+            brightness: look.brightness,
+            contrast: look.contrast,
             accumulate: ticked,
             hold: true,
             ..SceneFrame::default()
@@ -281,7 +292,7 @@ impl SceneScreen {
             }
             m
         });
-        let shadow = scene.shadow(alpha).filter(|_| gfx.draws_shadows());
+        let shadow = scene.shadow(alpha).filter(|_| look.shadows && gfx.draws_shadows());
         let shadow = shadow.map(|s| (s, shadow_view_proj(&s)));
         frame.shadow_view_proj = shadow.map(|s| s.1.c);
         let view_proj = proj.mul(&view);
