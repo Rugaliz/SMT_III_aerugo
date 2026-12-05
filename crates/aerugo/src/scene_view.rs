@@ -358,7 +358,7 @@ impl SceneScreen {
             clamp: BLOOM_CLAMP,
             diffusion: BLOOM_DIFFUSION,
         });
-        frame.blur = screen_blur(scene);
+        frame.blur = screen_blur(scene, gfx.extent());
         frame.sky_filter = self.sky_filter(scene);
         Some(frame)
     }
@@ -666,14 +666,20 @@ fn shadow_view_proj(s: &Shadow) -> Mat4 {
 }
 
 /// The screen effects as the renderer takes them.
-fn screen_blur(scene: &SceneState) -> ScreenBlur {
+/// Where the blur's centre falls: offsets are in screen pixels; a centre far off the screen turns it off.
+const BLUR_REACH: [f32; 2] = [-0.5, 1.5];
+
+fn screen_blur(scene: &SceneState, (w, h): (u32, u32)) -> ScreenBlur {
     let e = scene.effects.drawn();
+    let o = e.blur.offset;
+    let center = [e.blur.center[0] + o[0] / w as f32, e.blur.center[1] - o[1] / h as f32];
+    let off = center.iter().any(|c| *c < BLUR_REACH[0] || *c > BLUR_REACH[1]);
     ScreenBlur {
-        blur_blend: e.blur.blend as i32,
+        blur_blend: if off { 0 } else { e.blur.blend as i32 },
         blur_rotation: e.blur.rotation,
         blur_scale: e.blur.scale,
         blur_color: e.blur.color,
-        blur_center: e.blur.center,
+        blur_center: center,
         multi_blend: e.multi.blend as i32,
         multi_rotation: e.multi.rotation,
         multi_scale: e.multi.scale,

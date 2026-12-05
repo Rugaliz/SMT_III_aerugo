@@ -21,6 +21,7 @@ const FIELD_LIGHTS: i32 = 10;
 const FIELD_OBJECTS: i32 = 11;
 const SCENE_LIGHTS: i32 = 13;
 const FOGS: i32 = 14;
+const BLURS: i32 = 15;
 const DISTORTIONS: i32 = 17;
 const FILTERS: i32 = 18;
 
@@ -158,6 +159,16 @@ pub struct CutFog {
     pub color: [u8; 4],
 }
 
+/// A screen blur at a key: colour, blend, turn and scale per frame, and its centre's offset in screen pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CutBlur {
+    pub color: [u8; 4],
+    pub blend: i32,
+    pub rotate: f32,
+    pub scale: f32,
+    pub center: [i32; 2],
+}
+
 /// A screen distortion at a key.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CutDistortion {
@@ -193,6 +204,7 @@ pub struct CutScript {
     pub cameras: Vec<i32>,
     pub lights: Vec<CutLight>,
     pub fogs: Vec<CutFog>,
+    pub blurs: Vec<CutBlur>,
     pub distortions: Vec<CutDistortion>,
     pub filters: Vec<CutFilter>,
 }
@@ -231,6 +243,18 @@ impl CutScript {
                             color: vec4(o)?,
                             dir: vec4(o + 16)?,
                             ambient: vec4(o + 32)?,
+                        });
+                    }
+                }
+                BLURS => {
+                    for o in items {
+                        let c = d.get(o..o + 4).context("cut file too short")?;
+                        out.blurs.push(CutBlur {
+                            color: [c[0], c[1], c[2], c[3]],
+                            blend: i32_at(d, o + 4)?,
+                            rotate: f32_at(d, o + 8)?,
+                            scale: f32_at(d, o + 12)?,
+                            center: [i32_at(d, o + 16)?, i32_at(d, o + 20)?],
                         });
                     }
                 }

@@ -29,14 +29,33 @@ impl Ramp {
     }
 }
 
-/// An effect that can be on, with its color and alpha ramp.
+/// An effect that can be on: the colour scripts set (its target), what is shown, an alpha ramp toward the target and a
+/// change of everything from what is shown to the target.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Switch {
     rgba: [u8; 4],
-    /// Alpha now (0..255).
+    /// Alpha shown (0..255).
     alpha: i32,
+    /// Colour shown when it is not the target's.
+    shown: Option<[u8; 3]>,
     on: bool,
     ramp: Ramp,
+    swap: Option<Swap>,
+}
+
+/// A change from what was shown to the target over some ticks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Swap {
+    base: [u8; 4],
+    now: i32,
+    max: i32,
+}
+
+/// What a tick of a switch did: how far a change has gone, and whether an alpha ramp ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Stepped {
+    swap: Option<f32>,
+    ramp: bool,
 }
 
 impl Switch {
@@ -44,29 +63,68 @@ impl Switch {
         let target = i32::from(self.rgba[3]);
         self.ramp = Ramp::start(0, target, ticks);
         if ticks == 0 {
-            (self.alpha, self.on) = (target, true);
+            (self.alpha, self.on, self.shown) = (target, true, None);
         }
     }
 
     fn off(&mut self, ticks: i32) {
         self.ramp = Ramp::start(i32::from(self.rgba[3]), 0, ticks);
         if ticks == 0 {
-            self.on = false;
+            (self.on, self.swap) = (false, None);
         }
     }
 
-    fn step(&mut self) {
-        if let Some(a) = self.ramp.step() {
-            (self.alpha, self.on) = (a, a != 0);
+    /// Change from what is shown to the target over `ticks` (at once for 0: the target is shown, on or off as it was).
+    fn swap(&mut self, ticks: i32) {
+        let base = self.shown_rgba();
+        if ticks == 0 {
+            (self.alpha, self.shown, self.swap) = (i32::from(self.rgba[3]), None, None);
+        } else {
+            self.swap = Some(Swap { base, now: 0, max: ticks });
         }
+    }
+
+    /// What a cut shows directly.
+    fn show(&mut self, rgba: [u8; 4]) {
+        (self.shown, self.alpha) = (Some([rgba[0], rgba[1], rgba[2]]), i32::from(rgba[3]));
+    }
+
+    fn shown_rgba(&self) -> [u8; 4] {
+        let [r, g, b] = self.shown.unwrap_or([self.rgba[0], self.rgba[1], self.rgba[2]]);
+        [r, g, b, self.alpha.clamp(0, 255) as u8]
+    }
+
+    fn step(&mut self) -> Stepped {
+        let mut out = Stepped::default();
+        if let Some(w) = &mut self.swap {
+            w.now = (w.now + 1).min(w.max);
+            let r = w.now as f32 / w.max as f32;
+            let c = mix_bytes(w.base, self.rgba, r);
+            (self.shown, self.alpha, self.on) = (Some([c[0], c[1], c[2]]), i32::from(c[3]), c[3] != 0);
+            out.swap = Some(r);
+            if w.now >= w.max {
+                self.swap = None;
+            }
+        }
+        if let Some(a) = self.ramp.step() {
+            (self.alpha, self.on, self.shown) = (a, a != 0, None);
+            out.ramp = true;
+        }
+        out
     }
 
     /// Color with bytes over 128, scaled down so that no channel exceeds 1.
     fn color(&self) -> [f32; 3] {
-        let c = [0, 1, 2].map(|i| f32::from(self.rgba[i]) / 128.0);
+        let c = self.shown_rgba();
+        let c = [0, 1, 2].map(|i| f32::from(c[i]) / 128.0);
         let max = c[0].max(c[1]).max(c[2]);
         if max > 1.0 { c.map(|v| v / max) } else { c }
     }
+}
+
+/// Colours change byte by byte.
+pub fn mix_bytes(a: [u8; 4], b: [u8; 4], r: f32) -> [u8; 4] {
+    std::array::from_fn(|i| (f32::from(a[i]) * (1.0 - r) + f32::from(b[i]) * r) as i32 as u8)
 }
 
 /// How an effect combines with the screen.
@@ -122,6 +180,8 @@ pub struct Layer {
     pub center: [f32; 2],
     /// Diameter (discs only).
     pub area: f32,
+    /// Moves the centre by so many screen pixels (y up).
+    pub offset: [f32; 2],
 }
 
 /// The heat distortion, ready to draw.
@@ -165,6 +225,14 @@ struct MultiParams {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct BlurParams {
+    blend: i32,
+    rotate: f32,
+    scale: f32,
+    center: [i32; 2],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct DistortionParams {
     width: i32,
     speed: f32,
@@ -181,6 +249,11 @@ const OPENING_CAMERA: &str = "cam01";
 /// A turn, as rotations are given in radians and drawn in half turns of 3.14.
 #[expect(clippy::approx_constant, reason = "the original uses this rounded value")]
 const TURN: f32 = 6.28;
+/// Turns smaller than this (in half turns) stand still.
+const STILL: f32 = 0.001;
+/// Brightness the alpha of over-bright alpha and added blurs is measured from.
+const ALPHA_OVER: f32 = 1.5;
+const ADD_OVER: f32 = 1.1;
 /// Screen size positions are given in.
 const POSITION_SCREEN: [f32; 2] = [320.0, 224.0];
 /// Aspect-independent unit of the discs' diameters.
@@ -194,9 +267,18 @@ pub struct ScreenEffects {
     multi: Switch,
     multi_params: MultiParams,
     distortion: Switch,
+    /// The distortion shown, the one scripts set, and what a change started from.
     distortion_params: DistortionParams,
+    distortion_target: DistortionParams,
+    distortion_base: DistortionParams,
     filter: Switch,
     filter_blend: Blend,
+    filter_target: Blend,
+    /// The blur: its switch, what is shown, what scripts set, what a change started from.
+    blur: Switch,
+    blur_params: BlurParams,
+    blur_target: BlurParams,
+    blur_base: BlurParams,
     /// Counters of the opening event's pulses.
     pulse_alpha: f32,
     pulse_area: f32,
@@ -222,7 +304,7 @@ impl ScreenEffects {
         self.multi.on(ticks);
     }
     pub fn set_distortion(&mut self, width: i32, speed: f32, distortion: f32, blend: i32) {
-        let p = &mut self.distortion_params;
+        let p = &mut self.distortion_target;
         (p.width, p.speed, p.distortion, p.blend) = (width, speed, distortion, Blend::from_script(blend));
     }
     /// The distortion with its blend given as a cut does.
@@ -231,25 +313,46 @@ impl ScreenEffects {
         (p.width, p.speed, p.distortion) = (width, speed, distortion);
         p.blend = blend.unwrap_or(p.blend);
     }
-    /// The filter's blend, given as a cut does.
-    pub fn set_cut_filter(&mut self, blend: Blend) {
+    /// The distortion's area and colour, and whether it shows, as a cut shows them.
+    pub fn set_cut_distortion_area(&mut self, area: i32, pos: [i32; 2]) {
+        (self.distortion_params.area, self.distortion_params.pos) = (area, pos);
+    }
+    pub fn show_distortion(&mut self, rgba: [u8; 4], on: bool) {
+        self.distortion.show(rgba);
+        self.distortion.on = on;
+    }
+    /// The filter's blend and colour, and whether it shows, as a cut shows them.
+    pub fn show_filter(&mut self, blend: Blend, rgba: [u8; 4], on: bool) {
         self.filter_blend = blend;
+        self.filter.show(rgba);
+        self.filter.on = on;
     }
     pub fn set_distortion_color(&mut self, rgba: [u8; 4]) {
         self.distortion.rgba = rgba;
     }
     pub fn set_distortion_area(&mut self, area: i32, pos: [i32; 2]) {
-        (self.distortion_params.area, self.distortion_params.pos) = (area, pos);
+        (self.distortion_target.area, self.distortion_target.pos) = (area, pos);
     }
     pub fn distortion_on(&mut self, ticks: i32) {
         self.distortion.on(ticks);
+        if ticks == 0 {
+            self.distortion_params = self.distortion_target;
+        }
     }
     pub fn distortion_off(&mut self, ticks: i32) {
         self.distortion.off(ticks);
     }
+    /// Change the distortion from what is shown to what scripts set, over `ticks`.
+    pub fn distortion_swap(&mut self, ticks: i32) {
+        self.distortion_base = self.distortion_params;
+        self.distortion.swap(ticks);
+        if ticks == 0 {
+            self.distortion_params = self.distortion_target;
+        }
+    }
     /// `blend` 0 to 3: alpha, add, subtract, invert.
     pub fn set_filter(&mut self, blend: i32) {
-        self.filter_blend = match blend {
+        self.filter_target = match blend {
             0 => Blend::Alpha,
             1 => Blend::Add,
             2 => Blend::Subtract,
@@ -262,14 +365,71 @@ impl ScreenEffects {
     }
     pub fn filter_on(&mut self, ticks: i32) {
         self.filter.on(ticks);
+        if ticks == 0 {
+            self.filter_blend = self.filter_target;
+        }
     }
     pub fn filter_off(&mut self, ticks: i32) {
         self.filter.off(ticks);
+    }
+    /// Change the filter's colour from what is shown to what scripts set (its blend stays), over `ticks`.
+    pub fn filter_swap(&mut self, ticks: i32) {
+        self.filter.swap(ticks);
+        if ticks == 0 {
+            self.filter_blend = self.filter_target;
+        }
+    }
+    /// The blur, as a cut shows it: colour bytes, blend number, turn and scale per frame, centre offset in pixels.
+    pub fn show_blur(
+        &mut self,
+        color: [u8; 4],
+        blend: i32,
+        rotate: f32,
+        scale: f32,
+        center: [i32; 2],
+        on: bool,
+    ) {
+        self.blur_params = BlurParams { blend, rotate, scale, center };
+        self.blur.show(color);
+        self.blur.on = on;
+    }
+    /// The blur scripts set: turn, scale, blend number (0 to 2), colour and centre (screen pixels).
+    pub fn set_blur(&mut self, rotate: f32, scale: f32, blend: i32) {
+        let blend = match blend {
+            1 => 2,
+            2 => 3,
+            _ => 1,
+        };
+        (self.blur_target.rotate, self.blur_target.scale, self.blur_target.blend) = (rotate, scale, blend);
+    }
+    pub fn set_blur_color(&mut self, rgba: [u8; 4]) {
+        self.blur.rgba = rgba;
+    }
+    pub fn set_blur_area(&mut self, center: [i32; 2]) {
+        self.blur_target.center = center;
+    }
+    pub fn blur_on(&mut self, ticks: i32) {
+        self.blur.on(ticks);
+        if ticks == 0 {
+            self.blur_params = self.blur_target;
+        }
+    }
+    pub fn blur_off(&mut self, ticks: i32) {
+        self.blur.off(ticks);
+    }
+    /// Change the blur from what is shown to what scripts set, over `ticks`.
+    pub fn blur_swap(&mut self, ticks: i32) {
+        self.blur_base = self.blur_params;
+        self.blur.swap(ticks);
+        if ticks == 0 {
+            self.blur_params = self.blur_target;
+        }
     }
     /// Every blur off at once (not the filter).
     pub fn blurs_off(&mut self) {
         self.multi.off(0);
         self.distortion.off(0);
+        self.blur.off(0);
         (self.multi.ramp, self.distortion.ramp) = (Ramp::default(), Ramp::default());
     }
 
@@ -281,8 +441,23 @@ impl ScreenEffects {
     /// One tick in `event`, seen from `camera`.
     pub fn tick(&mut self, event: i32, camera: Option<&str>) {
         self.multi.step();
-        self.distortion.step();
-        self.filter.step();
+        let d = self.distortion.step();
+        if let Some(r) = d.swap {
+            self.distortion_params = mix_distortion(&self.distortion_base, &self.distortion_target, r);
+        }
+        if d.ramp {
+            self.distortion_params = self.distortion_target;
+        }
+        if self.filter.step().ramp {
+            self.filter_blend = self.filter_target;
+        }
+        let b = self.blur.step();
+        if let Some(r) = b.swap {
+            self.blur_params = mix_blur(&self.blur_base, &self.blur_target, r);
+        }
+        if b.ramp {
+            self.blur_params = self.blur_target;
+        }
         let opening = event == OPENING;
         let first = camera == Some(OPENING_CAMERA);
         let filter = self.draw_filter();
@@ -290,7 +465,13 @@ impl ScreenEffects {
         let multi = if self.multi.on { self.draw_multi(opening, first) } else { Layer::default() };
         let distortion =
             if self.distortion.on { self.draw_distortion(opening, first) } else { Distortion::default() };
-        let blur = if opening && camera.is_some() && !first { self.draw_extra() } else { Layer::default() };
+        let blur = if self.blur.on {
+            self.draw_blur()
+        } else if opening && camera.is_some() && !first {
+            self.draw_extra()
+        } else {
+            Layer::default()
+        };
         self.drawn = Drawn { blur, multi, distortion, filter };
     }
 
@@ -304,6 +485,7 @@ impl ScreenEffects {
             color: [c[0], c[1], c[2], ((self.multi.alpha as f32 / 128.0).min(1.0) * 1.1).min(1.0)],
             center: centre(p.pos),
             area: p.area as f32 / AREA_UNIT,
+            offset: [0.0; 2],
         };
         if !opening {
             return l;
@@ -378,6 +560,43 @@ impl ScreenEffects {
     }
 
     /// The opening event's faint trails after its first camera.
+    fn draw_blur(&self) -> Layer {
+        let p = self.blur_params;
+        let mut rotation = p.rotate / TURN;
+        if rotation.abs() < STILL {
+            rotation = 0.0;
+        }
+        let mut c = self.blur.shown_rgba().map(|b| f32::from(b) / 128.0);
+        let most = c[0].max(c[1]).max(c[2]);
+        let mut blend = Blend::Alpha;
+        // Colours over full brightness are scaled down and added instead.
+        let over = match p.blend {
+            1 | 0x44 => (most > 1.0).then(|| {
+                blend = Blend::Add;
+                ALPHA_OVER
+            }),
+            2 | 0x48 => {
+                blend = Blend::Add;
+                (most > 1.0).then_some(ADD_OVER)
+            }
+            _ => None,
+        };
+        if let Some(base) = over {
+            (0..3).for_each(|i| c[i] /= most);
+            c[3] += (most - base) * 0.5;
+        }
+        c[3] = c[3].max(0.0);
+        Layer {
+            blend,
+            rotation,
+            scale: p.scale,
+            color: c,
+            center: [0.5, 0.5],
+            area: 0.0,
+            offset: p.center.map(|v| v as f32),
+        }
+    }
+
     fn draw_extra(&mut self) -> Layer {
         self.extra_phase += 0.05;
         let alpha = 4 + (self.extra_phase.sin() * 2.0) as i32;
@@ -388,6 +607,7 @@ impl ScreenEffects {
             color: [1.0, 1.0, 120.0 / 128.0, (alpha as f32 / 128.0 * 1.1).clamp(0.0, 1.0)],
             center: [0.5, 0.53],
             area: 0.0,
+            offset: [0.0; 2],
         }
     }
 
@@ -405,6 +625,31 @@ impl ScreenEffects {
     }
 }
 
+/// A change of the distortion (its blend stays).
+fn mix_distortion(a: &DistortionParams, b: &DistortionParams, r: f32) -> DistortionParams {
+    let f = |x: f32, y: f32| x * (1.0 - r) + y * r;
+    let i = |x: i32, y: i32| f(x as f32, y as f32) as i32;
+    DistortionParams {
+        width: i(a.width, b.width),
+        speed: f(a.speed, b.speed),
+        distortion: f(a.distortion, b.distortion),
+        blend: a.blend,
+        area: i(a.area, b.area),
+        pos: [i(a.pos[0], b.pos[0]), i(a.pos[1], b.pos[1])],
+    }
+}
+
+/// A change of the blur (its blend stays).
+fn mix_blur(a: &BlurParams, b: &BlurParams, r: f32) -> BlurParams {
+    let f = |x: f32, y: f32| x * (1.0 - r) + y * r;
+    BlurParams {
+        blend: a.blend,
+        rotate: f(a.rotate, b.rotate),
+        scale: f(a.scale, b.scale),
+        center: std::array::from_fn(|k| f(a.center[k] as f32, b.center[k] as f32) as i32),
+    }
+}
+
 /// Feedback shrinks a third as much as the scripts ask.
 fn shrink(scale: f32) -> f32 {
     if scale < 1.0 { 1.0 - (1.0 - scale) / 3.0 } else { scale }
@@ -419,6 +664,39 @@ fn centre(pos: [i32; 2]) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bright_alpha_blurs_turn_additive() {
+        let mut e = ScreenEffects::default();
+        e.show_blur([0x80, 0x80, 0x80, 0x60], 0x44, 0.0, 0.986, [-6, 26], true);
+        e.tick(0, None);
+        let b = e.drawn().blur;
+        assert_eq!((b.blend, b.color, b.offset), (Blend::Alpha, [1.0, 1.0, 1.0, 0.75], [-6.0, 26.0]));
+        e.show_blur([0xC0, 0x60, 0x60, 0x40], 0x44, 0.0, 1.0, [0, 0], true);
+        e.tick(0, None);
+        let b = e.drawn().blur;
+        assert_eq!((b.blend, b.color), (Blend::Add, [1.0, 0.5, 0.5, 0.5]));
+        e.blur_off(0);
+        e.tick(0, None);
+        assert_eq!(e.drawn().blur.blend, Blend::Off);
+    }
+
+    #[test]
+    fn swaps_change_from_what_is_shown_to_the_target() {
+        let mut e = ScreenEffects::default();
+        e.set_blur(0.0, 0.9, 0);
+        e.set_blur_color([128, 128, 128, 76]);
+        e.blur_on(0);
+        e.set_blur(0.0, 0.5, 1);
+        e.set_blur_color([128, 128, 128, 0]);
+        e.blur_swap(4);
+        e.tick(0, None);
+        let b = e.drawn().blur;
+        assert_eq!((b.blend, b.color[3]), (Blend::Alpha, 57.0 / 128.0));
+        assert!((b.scale - 0.8).abs() < 1e-6);
+        (0..3).for_each(|_| e.tick(0, None));
+        assert_eq!(e.drawn().blur.blend, Blend::Off);
+    }
 
     #[test]
     fn ramps_reach_their_target_and_stop() {

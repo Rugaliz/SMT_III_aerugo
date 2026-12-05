@@ -1520,8 +1520,10 @@ impl SceneState {
 
     /// Begin an event's scene (0: end the scene).
     pub fn begin(&mut self, event: i32) {
-        // The effects' random numbers run on from scene to scene.
-        *self = Self { event, effect_rng: self.effect_rng, ..Self::default() };
+        // The effects' random numbers and the screen effects (kept between events by the original) run on from scene
+        // to scene.
+        let effects = std::mem::take(&mut self.effects);
+        *self = Self { event, effect_rng: self.effect_rng, effects, ..Self::default() };
     }
 
     /// One tick: what moves by itself.

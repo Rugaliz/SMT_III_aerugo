@@ -81,6 +81,14 @@ mod cmd {
     pub const SET_SKY: u16 = 20;
     pub const REMOVE_UNIT: u16 = 22;
     pub const BLURS_OFF: u16 = 67;
+    pub const BLUR_ON: u16 = 65;
+    pub const BLUR_OFF: u16 = 66;
+    pub const DISTORTION_SWAP: u16 = 296;
+    pub const BLUR: u16 = 297;
+    pub const BLUR_COLOR: u16 = 298;
+    pub const BLUR_AREA: u16 = 299;
+    pub const BLUR_SWAP: u16 = 300;
+    pub const FILTER_SWAP: u16 = 303;
     pub const SOFTEN: u16 = 71;
     pub const SKY_ALPHA: u16 = 72;
     pub const PLACE_UNIT: u16 = 74;
@@ -419,6 +427,20 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
             cmd::WAIT_BLEND => self.ctx.scene().set_wait_blend(i[0], i[1] + i[2]),
             cmd::LIGHT_PERSON => self.ctx.scene().light_person(i[0]),
             cmd::DISTORTION_OFF => self.ctx.scene().effects.distortion_off(i[0]),
+            cmd::DISTORTION_SWAP => self.ctx.scene().effects.distortion_swap(i[0]),
+            cmd::FILTER_SWAP => self.ctx.scene().effects.filter_swap(i[0]),
+            cmd::BLUR => {
+                let [rotate, scale] = self.floats(work, 0);
+                self.ctx.scene().effects.set_blur(rotate, scale, i[2]);
+            }
+            cmd::BLUR_COLOR => {
+                let c = self.rgba(work);
+                self.ctx.scene().effects.set_blur_color(c);
+            }
+            cmd::BLUR_AREA => self.ctx.scene().effects.set_blur_area([i[0], i[1]]),
+            cmd::BLUR_ON => self.ctx.scene().effects.blur_on(i[0]),
+            cmd::BLUR_OFF => self.ctx.scene().effects.blur_off(i[0]),
+            cmd::BLUR_SWAP => self.ctx.scene().effects.blur_swap(i[0]),
             // The sky's blur is not ported.
             cmd::SKY_BLUR_ON => {}
             _ => return false,

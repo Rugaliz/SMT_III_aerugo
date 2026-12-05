@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::cut_files::{CutDistortion, CutFilter, CutFog, CutKey, CutLight, CutScript, CutStage};
+use crate::cut_files::{CutBlur, CutDistortion, CutFilter, CutFog, CutKey, CutLight, CutScript, CutStage};
 use crate::effects::Effect;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::scene;
@@ -22,6 +22,7 @@ const LIGHT_LINK: u16 = 9;
 const SCENE_LIGHT: u16 = 10;
 const FOG: u16 = 11;
 const SKY: u16 = 12;
+const BLUR: u16 = 13;
 const DISTORTION: u16 = 15;
 const FILTER: u16 = 16;
 const BED_EFFECT: u16 = 18;
@@ -47,8 +48,21 @@ fn span(kind: u16) -> Span {
 }
 
 /// Kinds of keys the port acts on.
-const PORTED: [u16; 12] =
-    [UNIT, CAMERA, SOUND, FADE, LIGHT_LINK, SCENE_LIGHT, FOG, SKY, MUSIC, DISTORTION, FILTER, BED_EFFECT];
+const PORTED: [u16; 13] = [
+    UNIT,
+    CAMERA,
+    SOUND,
+    FADE,
+    LIGHT_LINK,
+    SCENE_LIGHT,
+    FOG,
+    SKY,
+    MUSIC,
+    BLUR,
+    DISTORTION,
+    FILTER,
+    BED_EFFECT,
+];
 
 /// The scene's light and fog before the first key, and the softness of shading.
 const DEFAULT_LIGHT: CutLight =
@@ -69,9 +83,12 @@ const DEFAULT_DISTORTION: CutDistortion = CutDistortion {
     area: 0x100,
     width: 0x88,
 };
+/// The blur before the first key (alpha blending, turning 0.02 a frame, shrinking a little, just off the middle).
+const DEFAULT_BLUR: CutBlur =
+    CutBlur { color: [0x80, 0x80, 0x80, 0], blend: 0x44, rotate: 0.02, scale: 0.986, center: [-6, 26] };
 const DEFAULT_FILTER: CutFilter =
     CutFilter { color: [0x80, 0x80, 0x80, 0], blend: 0x48, corners: [[0, 0]; 2] };
-/// The lowest alpha bytes at which a distortion and a filter show.
+/// The lowest alpha bytes at which a blur or distortion, and a filter, show.
 const DISTORTION_SHOWN: u8 = 3;
 const FILTER_SHOWN: u8 = 2;
 /// Frames of motion per second while posing.
@@ -318,6 +335,7 @@ fn act<C: ScriptProcessHost>(
             }
         }
         SCENE_LIGHT => scene_light(ctx, cut, f, next, now),
+        BLUR => blur(ctx, cut, f, next, now),
         DISTORTION => distortion(ctx, cut, f, next, now),
         BED_EFFECT => effect(ctx, cut, i, f, now),
         FILTER => filter(ctx, cut, f, next, now),
@@ -423,13 +441,8 @@ fn distortion<C: ScriptProcessHost>(ctx: &mut C, cut: &Cut, f: &CutKey, next: Op
     let effects = &mut ctx.scene().effects;
     let blend = Blend::from_distortion_code(a.blend);
     effects.set_cut_distortion(width, mix(a.speed, b.speed), mix(a.distortion, b.distortion), blend);
-    effects.set_distortion_area(mix(a.area as f32, b.area as f32) as i32, center);
-    effects.set_distortion_color(color);
-    if color[3] >= DISTORTION_SHOWN {
-        effects.distortion_on(0);
-    } else {
-        effects.distortion_off(0);
-    }
+    effects.set_cut_distortion_area(mix(a.area as f32, b.area as f32) as i32, center);
+    effects.show_distortion(color, color[3] >= DISTORTION_SHOWN);
 }
 
 fn filter<C: ScriptProcessHost>(ctx: &mut C, cut: &Cut, f: &CutKey, next: Option<&CutKey>, now: i32) {
@@ -437,13 +450,7 @@ fn filter<C: ScriptProcessHost>(ctx: &mut C, cut: &Cut, f: &CutKey, next: Option
     let (a, b) = (a.unwrap_or(DEFAULT_FILTER), b.unwrap_or(DEFAULT_FILTER));
     let color = mix_color(a.color, b.color, r);
     let effects = &mut ctx.scene().effects;
-    effects.set_cut_filter(Blend::from_filter_code(a.blend));
-    effects.set_filter_color(color);
-    if color[3] >= FILTER_SHOWN {
-        effects.filter_on(0);
-    } else {
-        effects.filter_off(0);
-    }
+    effects.show_filter(Blend::from_filter_code(a.blend), color, color[3] >= FILTER_SHOWN);
 }
 
 /// The kind of effect file in a cut's effect table.
@@ -497,4 +504,15 @@ fn effect<C: ScriptProcessHost>(ctx: &mut C, cut: &mut Cut, i: usize, f: &CutKey
     }
     let id = ctx.scene().add_effect(e);
     cut.placed.insert(i, id);
+}
+
+fn blur<C: ScriptProcessHost>(ctx: &mut C, cut: &Cut, f: &CutKey, next: Option<&CutKey>, now: i32) {
+    let (a, b, r) = table_keys(cut, &cut.script.blurs, f, next, now);
+    let (a, b) = (a.unwrap_or(DEFAULT_BLUR), b.unwrap_or(DEFAULT_BLUR));
+    let mix = |x: f32, y: f32| x * (1.0 - r) + y * r;
+    let color = mix_color(a.color, b.color, r);
+    let center = std::array::from_fn(|i| mix(a.center[i] as f32, b.center[i] as f32) as i32);
+    let effects = &mut ctx.scene().effects;
+    let on = color[3] >= DISTORTION_SHOWN;
+    effects.show_blur(color, a.blend, mix(a.rotate, b.rotate), mix(a.scale, b.scale), center, on);
 }
