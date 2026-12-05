@@ -131,6 +131,18 @@ vec4 character() {
 }
 
 void main() {
+    if (s.mode.x == 4.0) {
+        // Added particles: twice their colour times the tint and the picture.
+        vec4 c = 2.0 * v_color * s.main_color * texture(t_main, v_uv);
+        o_color = vec4(clamp(c.rgb, 0.0, 1.0), clamp(c.a, 0.0, 1.0));
+        return;
+    }
+    if (s.mode.x == 5.0) {
+        // Multiplied particles: grey where clear, the doubled product where solid.
+        vec4 c = texture(t_main, v_uv) * v_color;
+        o_color = clamp(c.a * (c * vec4(2.0, 2.0, 2.0, 1.0) - 0.5) + 0.5, 0.0, 1.0);
+        return;
+    }
     if (s.mode.x == 3.0) {
         // Effect sprites: their picture times their colours.
         o_color = clamp(texture(t_main, v_uv) * v_color, 0.0, 1.0);

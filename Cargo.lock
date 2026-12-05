@@ -74,6 +74,7 @@ dependencies = [
 name = "aerugo-sim"
 version = "0.1.0"
 dependencies = [
+ "aerugo-unity",
  "anyhow",
  "log",
 ]

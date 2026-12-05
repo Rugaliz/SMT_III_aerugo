@@ -106,8 +106,9 @@ struct Builder<'a> {
     /// For surfaces drawn flat over the others (the overview's).
     over: Option<Mat4>,
     camera: [f32; 3],
-    /// The camera's rotation as drawn.
+    /// The camera's rotation as drawn, and its field of view (radians).
     camera_rot: [f32; 4],
+    fovy: f32,
     shadow: Option<(Shadow, Mat4)>,
     scene: &'a SceneState,
 }
@@ -330,6 +331,7 @@ impl SceneScreen {
             over,
             camera: pos,
             camera_rot,
+            fovy,
             shadow,
             scene,
         };
@@ -354,7 +356,8 @@ impl SceneScreen {
                         let size = k.size.last + (k.size.now - k.size.last) * alpha;
                         (place(p), quat_euler([k.lean, 0.0, 0.0], 0), [size; 3])
                     }
-                    None => (place(p), quat_mul(turn(r), quat_y(180.0)), u.place.scale),
+                    None if u.half_turn => (place(p), quat_mul(turn(r), quat_y(180.0)), u.place.scale),
+                    None => (place(p), turn(r), u.place.scale),
                 });
                 let t = scene::unit_light(&m.prefab).unwrap_or(scene::UnitLight {
                     ramp: 0.0,
@@ -437,6 +440,11 @@ impl SceneScreen {
     ) {
         let world = m.world();
         let model = m.model.clone();
+        // See-through alphas reach the objects below (parents come first).
+        let mut see_through: Vec<Option<f32>> = vec![None; model.nodes.len()];
+        for (i, n) in model.nodes.iter().enumerate() {
+            see_through[i] = m.node_alpha[i].or_else(|| n.parent.and_then(|p| see_through[p]));
+        }
         // Vertices of each drawn object, once.
         let mut placed: HashMap<usize, (u32, [f32; 3])> = HashMap::new();
         let mut skinned = Vec::new();
@@ -502,6 +510,15 @@ impl SceneScreen {
                 params.alpha[1] = a;
                 params.alpha[2] = 0.0;
             }
+            // A see-through part of the field: materials without a mode of their own blend by alpha, without depth
+            // writes; every material's alpha power is the part's alpha.
+            if let Some(a) = see_through[s.node] {
+                if float("_ModeOp", 0.0) == 0.0 {
+                    (state.op, state.src, state.dst, state.depth_write) = (0, 5, 10, false);
+                    queue = BLENDED_QUEUE;
+                }
+                params.alpha[1] = a;
+            }
             // A picture sequence replaces the main texture.
             let images = &node.flip_images;
             let sequence = flip.filter(|&t| t > 0 && images.len() > 1);
@@ -527,8 +544,98 @@ impl SceneScreen {
                     .then_some(Caster { see_through: material.see_through, front_only: material.cut_out }),
             });
         }
+        self.add_particles(gfx, b, m, &world);
+    }
+
+    /// The particles of an instance's particle systems: quads facing the view, turned by their rotation, in their
+    /// size (held below the system's share of the view's height), coloured by their colour and the shader's tint.
+    fn add_particles(&mut self, gfx: &mut Gfx, b: &mut Builder, m: &ModelInstance, world: &[Mat4]) {
+        let right = rotate(b.camera_rot, [1.0, 0.0, 0.0]);
+        let up = rotate(b.camera_rot, [0.0, 1.0, 0.0]);
+        for (i, node) in m.model.nodes.iter().enumerate() {
+            let (Some(system), Some(Some(state))) = (&node.particles, m.particles.get(i)) else { continue };
+            if !m.node_active[i] || state.particles.is_empty() {
+                continue;
+            }
+            let material = &m.materials[system.material];
+            let Some(&(_, mode, src, dst)) = PARTICLE_SHADERS.iter().find(|s| s.0 == material.shader) else {
+                log::warn!("particle shader {:?} is not ported", material.shader);
+                continue;
+            };
+            let Some(texture) =
+                material.textures.get("_MainTex").and_then(|t| self.texture(gfx, &t.0.clone()))
+            else {
+                continue;
+            };
+            let base = b.frame.vertices.len() as u32;
+            let mut indices = Vec::new();
+            let mut centre = [0.0; 3];
+            let count = state.particles.len() as f32;
+            for (k, p) in state.drawn(system).enumerate() {
+                let at = world[i].point(p.pos);
+                let depth = -b.view.point(at)[2];
+                let limit = system.max_size * 2.0 * depth.max(0.0) * (b.fovy * 0.5).tan();
+                let half = p.size.min(limit) * 0.5;
+                let (s, c) = p.rotation.sin_cos();
+                let corners = [
+                    ([-1.0, -1.0], [0.0, 0.0]),
+                    ([1.0, -1.0], [1.0, 0.0]),
+                    ([1.0, 1.0], [1.0, 1.0]),
+                    ([-1.0, 1.0], [0.0, 1.0]),
+                ];
+                for (sign, uv) in corners {
+                    let (x, y) = (sign[0] * half, sign[1] * half);
+                    let (x, y) = (c * x - s * y, s * x + c * y);
+                    let pos = std::array::from_fn(|a| at[a] + right[a] * x + up[a] * y);
+                    b.frame.vertices.push(SceneVertex {
+                        pos,
+                        normal: [0.0, 1.0, 0.0],
+                        uv0: uv,
+                        uv1: uv,
+                        color: p.color,
+                    });
+                }
+                (0..3).for_each(|a| centre[a] += at[a] / count);
+                let q = 4 * k as u32;
+                indices.extend([q, q + 1, q + 2, q, q + 2, q + 3]);
+            }
+            let distance = (0..3).map(|a| (centre[a] - b.camera[a]).powi(2)).sum::<f32>();
+            let state = SurfaceState {
+                cull: 0,
+                mirrored: false,
+                src,
+                dst,
+                op: 0,
+                depth_write: false,
+                shadowed: false,
+            };
+            let st = material.textures.get("_MainTex").map_or([1.0, 1.0, 0.0, 0.0], |t| t.1);
+            let params = SurfaceParams {
+                view_proj: b.view_proj.c,
+                mode: [mode, 0.0, 0.0, 0.0],
+                main_color: material.color("_TintColor").unwrap_or([0.5; 4]),
+                main_st: st,
+                ..Default::default()
+            };
+            b.order.push((material.queue, -distance, b.frame.draws.len()));
+            b.frame.draws.push(SurfaceDraw {
+                base_vertex: base,
+                indices,
+                params,
+                state,
+                textures: [Some(texture), None, None],
+                caster: None,
+            });
+        }
     }
 }
+
+/// The particle shaders drawn: name, the shader's mode for them (doubled tint times colour and picture; a doubled
+/// product around grey), and their blend source and destination.
+const PARTICLE_SHADERS: [(&str, f32, i32, i32); 2] = [
+    ("Legacy Shaders/Particles/Additive", 4.0, 5, 1),
+    ("Legacy Shaders/Particles/Multiply (Double)", 5.0, 2, 3),
+];
 
 /// The materials effect meshes use, by number: blend source, destination and operation, depth writes, queue. Both
 /// sides drawn; 0 to 3 vertex colours only, 4 to 7 the same with a texture.
@@ -854,7 +961,10 @@ fn screen_blur(scene: &SceneState, (w, h): (u32, u32)) -> ScreenBlur {
         distortion: e.distortion.strength,
         distortion_color: e.distortion.color,
         distortion_area: e.distortion.area,
-        distortion_center: e.distortion.center,
+        distortion_center: {
+            let (c, o) = (e.distortion.center, e.distortion.offset);
+            [c[0] + o[0] / w as f32, c[1] - o[1] / h as f32]
+        },
         haze_rotation: e.distortion.haze_rotation,
         haze_alpha: e.distortion.haze_alpha,
         haze_color: e.distortion.haze_color,
@@ -892,6 +1002,14 @@ impl SceneView for SceneScreen {
         }
     }
 
+    fn field_part_alpha(&mut self, name: &str, alpha: Option<f32>) {
+        let Some(f) = &mut self.field else { return };
+        match part_node(f, name) {
+            Some(i) => f.node_alpha[i] = alpha,
+            None => log::warn!("the field has no part {name}"),
+        }
+    }
+
     fn add_unit(&mut self, unit: &Unit) {
         match self.load(&unit.bundle, &unit.dir, &unit.prefab) {
             Ok(instance) => {
@@ -917,6 +1035,22 @@ impl SceneView for SceneScreen {
             }
             if a.has_state(0, &name) {
                 a.cross_fade(0, &name, blend);
+            }
+        }
+    }
+
+    fn set_motion_parameter(&mut self, id: i32, value: i32) {
+        if let Some(u) = self.units.get_mut(&id) {
+            for (_, a) in &mut u.instance.animators {
+                a.set_motion(value);
+            }
+        }
+    }
+
+    fn set_unit_float(&mut self, id: i32, name: &str, value: f32) {
+        if let Some(u) = self.units.get_mut(&id) {
+            for m in &mut u.instance.materials {
+                m.set_float(name, value);
             }
         }
     }

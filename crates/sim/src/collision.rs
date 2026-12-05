@@ -89,6 +89,8 @@ pub struct Face {
     /// Bounds in the two other axes.
     min: [f32; 2],
     max: [f32; 2],
+    /// The block of the person it stands around (0 or less: none; set people bits leave it out).
+    person: i32,
 }
 
 impl Face {
@@ -145,6 +147,7 @@ impl Face {
             edges: edges.collect(),
             min: [bound(0, f32::min), bound(1, f32::min)],
             max: [bound(0, f32::max), bound(1, f32::max)],
+            person: 0,
             corners: c.clone(),
         }
     }
@@ -238,7 +241,13 @@ impl Body {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Collision {
     faces: Vec<Face>,
+    /// People's blocks whose bit is set: their faces are left out.
+    pub hidden_people: Vec<i32>,
 }
+
+/// The faces of the walls set around a person or box: corners (by index of the eight) and their attributes.
+const PRISM_FACES: [[usize; 4]; 4] = [[0, 1, 5, 4], [1, 3, 7, 5], [3, 2, 6, 7], [2, 0, 4, 6]];
+const PRISM_ATTRIBUTES: u32 = 0x80;
 
 impl Collision {
     pub fn new(objects: &[Vec<FieldFace>]) -> Self {
@@ -249,7 +258,34 @@ impl Collision {
                 faces.extend(all.iter().filter(|f| f.group() == Some(g)).cloned());
             }
         }
-        Self { faces }
+        Self { faces, hidden_people: Vec::new() }
+    }
+
+    /// Set walls around `at`, `half` out each way and `height` up from it (y down), for a person of block `person` (0 or
+    /// less: none).
+    pub fn add_prism(&mut self, at: Vec3, half: f32, height: f32, person: i32) {
+        let [x, y, z] = at;
+        let corner = |i: usize| {
+            let cx = if i & 1 == 0 { x - half } else { x + half };
+            let cy = if i & 4 == 0 { y - height } else { y };
+            let cz = if i & 2 == 0 { z + half } else { z - half };
+            [cx, cy, cz]
+        };
+        let faces: Vec<Face> = PRISM_FACES
+            .iter()
+            .map(|f| {
+                let corners = f.iter().map(|&i| corner(i)).collect();
+                let face = FieldFace { attributes: PRISM_ATTRIBUTES, corners, ..FieldFace::default() };
+                Face { person, ..Face::new(&face) }
+            })
+            .collect();
+        for g in 0..5 {
+            self.faces.extend(faces.iter().filter(|f| f.group() == Some(g)).cloned());
+        }
+    }
+
+    fn left_out(&self, f: &Face) -> bool {
+        f.person > 0 && self.hidden_people.contains(&f.person)
     }
 
     /// Move a body to `to` (the feet). Where it ends up when it touches something.
@@ -267,7 +303,7 @@ impl Collision {
         let mut standing = false;
         for pass in [false, true] {
             for (i, f) in self.faces.iter().enumerate() {
-                if (f.axis == last) != pass {
+                if (f.axis == last) != pass || self.left_out(f) {
                     continue;
                 }
                 let height = f.plane.height(pos);
@@ -326,7 +362,7 @@ impl Collision {
         let mut hit = false;
         for pass in [false, true] {
             for f in &self.faces {
-                if (f.axis == last) != pass {
+                if (f.axis == last) != pass || self.left_out(f) {
                     continue;
                 }
                 let height = f.plane.height(pos);

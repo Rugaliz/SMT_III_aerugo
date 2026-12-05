@@ -2,11 +2,13 @@
 
 use std::rc::Rc;
 
+use crate::blocks;
 use crate::collision::Collision;
+use crate::demon_search::{self, Search};
 use crate::event::{self, EventHost};
 use crate::field_files::{
     self, DOOR_AFTER_EVENT, Door, LEADS_TO_EVENT, LEADS_TO_FIELD, LEADS_TO_LIFT, Lift, Look, LookExtra,
-    LookView, MESSAGE_LINES, Sky,
+    LookPack, LookView, MESSAGE_LINES, Sky,
 };
 use crate::field_music::{self, Special};
 use crate::global::{MOON_MOVES, MOON_SHOWN};
@@ -14,6 +16,7 @@ use crate::ground::{self, Area, Touch};
 use crate::input::Check;
 use crate::lift::{self, Ride, RideEnd, Sway};
 use crate::overview::Overview;
+use crate::people::{self, Person, PersonKind};
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::save::Place;
 use crate::scene::{self, FieldModel, OwnLight};
@@ -22,8 +25,10 @@ use crate::script::Script;
 use crate::script_process::{self, ScriptProcessHost};
 use crate::sequence::{self, CallData, SequenceHooks};
 use crate::sky;
+use crate::talk::{self, Talk};
 use crate::title::color_tag;
-use crate::walk::{MotionChange, Walk, WalkInput};
+use crate::treasure::{self, ItemBox, TreasureBox};
+use crate::walk::{self, MotionChange, Walk, WalkInput};
 
 /// Sequence number of the field.
 pub const SEQUENCE: i32 = 7;
@@ -63,6 +68,8 @@ const OVERVIEWS: std::ops::RangeInclusive<i16> = 1..=9;
 /// The script of things to look at; their lines from this number on have messages, this "line" is a door, and
 /// the prompt number of none.
 const LOOK_SCRIPT: &str = "npctalk_label";
+/// No record found by name yet.
+const NO_LOOK_RECORD: i32 = -1;
 const FIRST_MESSAGE: usize = 10;
 const LOOK_DOOR: i32 = 100;
 const NO_PROMPT: i32 = 199;
@@ -178,7 +185,7 @@ pub struct FieldState {
     /// The player may move; enemies may appear; the panels' mode.
     pub pad: bool,
     /// Areas on the ground; the one of the door being touched.
-    areas: Vec<Area>,
+    pub(crate) areas: Vec<Area>,
     touched_door: Option<usize>,
     doors: Vec<Door>,
     /// Door leaves that opened.
@@ -190,6 +197,9 @@ pub struct FieldState {
     sway: Option<Sway>,
     /// The things to look at; the one being looked at, its area, and whether it leads on through a door.
     looks: Vec<Look>,
+    look_packs: Vec<LookPack>,
+    /// The record last found by name (-1: none yet; kept from field to field, as the finding depends on it).
+    pub look_record: i32,
     look_views: Vec<LookView>,
     look_extras: Vec<LookExtra>,
     look: Option<usize>,
@@ -201,7 +211,7 @@ pub struct FieldState {
     /// Walking around, in the area entered.
     pub walk: Walk,
     /// The mark, when the field is the overview.
-    overview: Option<Overview>,
+    pub(crate) overview: Option<Overview>,
     /// The next overview entered starts with the mark growing.
     arriving: bool,
     after: After,
@@ -229,6 +239,15 @@ pub struct FieldState {
     old_field: i32,
     /// Spells whose wearing off is still to be told (field flags).
     spells_ended: u32,
+    /// The demons' treasure search (kept from field to field).
+    pub search: Search,
+    /// Talking to people and opening boxes.
+    pub talk: Talk,
+    /// The area's models that scripts show, hide and fade.
+    models: Vec<AreaModel>,
+    /// The area's treasure boxes and people.
+    pub boxes: Vec<TreasureBox>,
+    pub people: Vec<Person>,
 }
 
 impl Default for FieldState {
@@ -258,6 +277,8 @@ impl Default for FieldState {
             ride: None,
             sway: None,
             looks: Vec::new(),
+            look_packs: Vec::new(),
+            look_record: NO_LOOK_RECORD,
             look_views: Vec::new(),
             look_extras: Vec::new(),
             look: None,
@@ -284,6 +305,11 @@ impl Default for FieldState {
             starting: false,
             old_field: 0,
             spells_ended: 0,
+            search: Search::default(),
+            talk: Talk::default(),
+            models: Vec::new(),
+            boxes: Vec::new(),
+            people: Vec::new(),
         }
     }
 }
@@ -351,6 +377,15 @@ pub trait FieldHost {
     fn walk_input(&self) -> WalkInput;
     /// The field terminal `terminal` is in; small terminals are numbered apart.
     fn terminal_field(&mut self, small: bool, terminal: i32) -> Option<i32>;
+    /// What treasure number `n` holds.
+    fn item_box(&mut self, n: u32) -> Option<ItemBox>;
+    /// A kind of person, and the person a place sets for the point named `name` of an area.
+    fn person_kind(&mut self, n: u32) -> Option<PersonKind>;
+    fn person_here(&mut self, field: i32, area: i32, name: &str) -> Option<PersonKind>;
+    /// The text of message id `id` (with angle brackets).
+    fn localized(&self, id: &str) -> String;
+    /// Downloadable content `n` is installed.
+    fn has_content(&self, n: i32) -> bool;
     /// The number of the text language.
     fn text_language(&self) -> usize;
     /// The lengths of the names of a bank's places and areas, by number (0 when it has none).
@@ -587,11 +622,25 @@ pub fn leave_by<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, n: i32)
     }
 }
 
+/// Message variable kinds: an item's name and a magatama's.
+const VARIABLE_ITEM: i32 = 3;
+const VARIABLE_MAGATAMA: i32 = 9;
+/// Items of downloadable content 10, named as another item without it.
+const CONTENT_ITEMS: [i32; 5] = [0x59, 0x5A, 0x5B, 0x5C, 0x5D];
+const ITEMS_CONTENT: i32 = 10;
+const STAND_IN_ITEM: i32 = 0x5E;
+
 /// The text of a message variable of kind `kind` with value `n`.
 pub fn variable_text<C: ScriptProcessHost>(ctx: &mut C, kind: i32, n: i32) -> Option<String> {
     match kind {
         0 => Some(n.to_string()),
+        VARIABLE_ITEM => {
+            let content_item = CONTENT_ITEMS.contains(&n) && !ctx.has_content(ITEMS_CONTENT);
+            let n = if content_item { STAND_IN_ITEM } else { n };
+            Some(ctx.localized(&format!("<ITEM_L{n:04}>")))
+        }
         4 => Some(lift::floor_name(n, ctx.text_language())),
+        VARIABLE_MAGATAMA => Some(ctx.localized(&format!("<HEARTS_L{n:04}>"))),
         _ => {
             log::warn!("message variables of kind {kind} are not ported");
             None
@@ -641,8 +690,9 @@ pub fn fix_camera<C: ScriptProcessHost>(ctx: &mut C, id: i32) {
 
 /// Begin at a terminal, in a game that was loaded.
 pub fn call_terminal<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, small: bool, terminal: i32) {
-    let loaded = ctx.field().loaded;
-    *ctx.field() = FieldState { loaded, ..FieldState::default() };
+    let f = ctx.field();
+    let (loaded, search, look_record, talk) = (f.loaded, f.search, f.look_record, f.talk.entering());
+    *f = FieldState { loaded, search, look_record, talk, ..FieldState::default() };
     let Some(field) = ctx.terminal_field(small, terminal).filter(|&f| f != 0) else {
         return log::error!("no field has terminal {terminal} (small: {small})");
     };
@@ -665,8 +715,9 @@ pub fn call_terminal<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, small: boo
 
 /// Go on where a game was suspended.
 pub fn call_place<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, at: &Place) {
-    let loaded = ctx.field().loaded;
-    *ctx.field() = FieldState { loaded, ..FieldState::default() };
+    let f = ctx.field();
+    let (loaded, search, look_record, talk) = (f.loaded, f.search, f.look_record, f.talk.entering());
+    *f = FieldState { loaded, search, look_record, talk, ..FieldState::default() };
     if at.music != 0 {
         ctx.field().music = at.music;
     }
@@ -740,13 +791,21 @@ fn check_ground<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) {
     }
     let mut door = None;
     let mut look = None;
+    let (field, area) = (f.field, f.area);
     for i in 0..f.areas.len() {
+        // A hidden person's talk area does nothing.
+        if let Some(b) = ctx.field().areas[i].person
+            && ctx.global().blocks.get(field, (field, area), blocks::Kind::PersonOff, b)
+        {
+            continue;
+        }
         let a = &mut ctx.field().areas[i];
         let touch = a.touch(old, pos);
         let (name, script) = (a.name.clone(), a.script.clone());
-        if let Some(l) = find_look(ctx, &name) {
+        // Standing in a ball, it is a person's record that is sought; else an area's.
+        let what = if a.is_ball() && touch == Touch::Inside { LookFor::Person } else { LookFor::Area };
+        if find_look(ctx.field(), &name, what).is_some() {
             if matches!(touch, Touch::Inside | Touch::Through) {
-                ctx.field().look = Some(l);
                 look = Some(i);
             }
             continue;
@@ -783,9 +842,14 @@ fn check_ground<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) {
         })
     };
     if let Some(i) = look {
+        // The script goes by the record found for the area's name, of either kind.
+        let name = ctx.field().areas[i].name.clone();
+        let f = ctx.field();
+        f.look = find_look(f, &name, LookFor::Either);
         if let Some(id) = start_script(ctx, s, LOOK_SCRIPT) {
             let f = ctx.field();
             f.areas[i].process = Some(id);
+            talk::started(f, i);
             (f.touched_look, f.look_exit) = (Some(i), false);
         }
         return;
@@ -805,10 +869,51 @@ fn check_ground<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) {
     }
 }
 
-/// What is to be looked at at the area named `name`.
-fn find_look<C: ScriptProcessHost>(ctx: &mut C, name: &str) -> Option<usize> {
-    let f = ctx.field();
-    f.looks.iter().position(|l| l.area == f.area && l.name == name)
+/// Which records a search by name finds: an area's, a person's, either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LookFor {
+    Area,
+    Person,
+    Either,
+}
+
+/// The record (by number) of what is to be looked at at the area named `name`: first by the packs of names, then by
+/// the records' own names. The record found is kept; the packs follow the original's way of checking the kind of the
+/// record last found rather than of the pack's own (the person search first takes the pack's when none was found
+/// yet).
+fn find_look(f: &mut FieldState, name: &str, what: LookFor) -> Option<usize> {
+    use field_files::{LOOK_AT_AREA, LOOK_AT_PERSON};
+    let kind_of =
+        |f: &FieldState, n: i32| usize::try_from(n).ok().and_then(|n| f.looks.get(n)).map(|l| l.kind);
+    let packs = f.look_packs.clone();
+    for p in packs.iter().filter(|p| p.record != 0) {
+        for _ in p.names.iter().filter(|(area, n)| *area == f.area && n == name) {
+            let found = match what {
+                LookFor::Either => true,
+                LookFor::Area => {
+                    f.look_record != NO_LOOK_RECORD && kind_of(f, f.look_record) == Some(LOOK_AT_AREA)
+                }
+                LookFor::Person => {
+                    if f.look_record == NO_LOOK_RECORD {
+                        f.look_record = p.record;
+                    }
+                    kind_of(f, f.look_record) == Some(LOOK_AT_PERSON)
+                }
+            };
+            if found {
+                f.look_record = p.record;
+                return usize::try_from(p.record).ok();
+            }
+        }
+    }
+    let wanted = |k: i16| match what {
+        LookFor::Area => k == LOOK_AT_AREA,
+        LookFor::Person => k == LOOK_AT_PERSON,
+        LookFor::Either => k == LOOK_AT_AREA || k == LOOK_AT_PERSON,
+    };
+    let n = f.looks.iter().position(|l| wanted(l.kind) && l.area == f.area && l.name == name)?;
+    f.look_record = n as i32;
+    Some(n)
 }
 
 /// Where line `line` of what is looked at goes on: after a message, by answer.
@@ -966,7 +1071,9 @@ pub fn look_door<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>) {
 
 fn start_area_script<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, area: usize, script: &str) {
     if let Some(id) = start_script(ctx, s, script) {
-        ctx.field().areas[area].process = Some(id);
+        let f = ctx.field();
+        f.areas[area].process = Some(id);
+        talk::started(f, area);
     }
 }
 
@@ -1099,6 +1206,155 @@ fn move_leaves<C: ScriptProcessHost>(ctx: &mut C, door: &Door) {
     }
 }
 
+/// How an area's model is shown (the original's modes): opaque, shown, see-through, fading in by 4 or 2, fading out
+/// by 4 or 2, switched on or off, and moved to or away from its place.
+const MODE_OPAQUE: u32 = 0;
+const MODE_SHOWN: u32 = 1;
+const MODE_CLEAR: u32 = 2;
+const MODE_FADE_IN: u32 = 5;
+const MODE_FADE_OUT: u32 = 6;
+const MODE_SLOW_FADE_IN: u32 = 7;
+const MODE_SLOW_FADE_OUT: u32 = 8;
+const MODE_ON: u32 = 9;
+const MODE_OFF: u32 = 10;
+const MODE_PLACED: u32 = 11;
+const MODE_AWAY: u32 = 12;
+/// The modes scripts pick by speed (0 to 4) to show and to hide a block's models.
+pub const SHOW_MODES: [u32; 5] = [MODE_SHOWN, MODE_FADE_IN, MODE_SLOW_FADE_IN, MODE_ON, MODE_PLACED];
+pub const HIDE_MODES: [u32; 5] = [MODE_CLEAR, MODE_FADE_OUT, MODE_SLOW_FADE_OUT, MODE_OFF, MODE_AWAY];
+/// A model's colour alpha when opaque.
+const MODEL_OPAQUE: u8 = 0x80;
+/// Models a hidden block leaves at entry: see-through, but switched off in field 8, field 18 areas 1, 2 and 7, and
+/// field 28 areas 6, 9 and 10.
+const OFF_AT_ENTRY: [(i32, &[i32]); 3] = [(8, &[]), (18, &[1, 2, 7]), (28, &[6, 9, 10])];
+/// The blocks whose models may be hidden or moved at entry (`md_hoji_NN`, along `path_hoji_NN`).
+const ENTRY_BLOCKS: std::ops::Range<i32> = 1..blocks::BLOCKS;
+
+/// A model of the area: its name, block, mode, colour alpha, and whether it was switched on or off.
+#[derive(Clone, Debug, PartialEq)]
+struct AreaModel {
+    name: String,
+    block: i32,
+    mode: u32,
+    alpha: u8,
+    on: Option<bool>,
+    /// The see-through alpha last given to the view (None: as its materials say).
+    drawn: Option<f32>,
+}
+
+impl AreaModel {
+    fn new(name: String) -> Self {
+        Self {
+            block: blocks::block_of(&name),
+            name,
+            mode: MODE_OPAQUE,
+            alpha: MODEL_OPAQUE,
+            on: None,
+            drawn: None,
+        }
+    }
+}
+
+/// Put a model in a mode; the modes that show it whole (or switch it) first give its materials back.
+fn set_model_mode<C: ScriptProcessHost>(ctx: &mut C, i: usize, mode: u32) {
+    let m = &mut ctx.field().models[i];
+    let restores = mode < MODE_CLEAR || (MODE_ON..=MODE_AWAY).contains(&mode);
+    if m.mode != mode && restores && m.drawn.is_some() {
+        m.drawn = None;
+        let name = m.name.clone();
+        ctx.scene_view().1.field_part_alpha(&name, None);
+    }
+    ctx.field().models[i].mode = mode;
+}
+
+/// Put the current area's models of `block` in `mode`.
+pub fn set_block_mode<C: ScriptProcessHost>(ctx: &mut C, block: i32, mode: u32) {
+    for i in 0..ctx.field().models.len() {
+        if ctx.field().models[i].block == block {
+            set_model_mode(ctx, i, mode);
+        }
+    }
+}
+
+/// At entry: blocks left at their path's end are moved there, and hidden blocks' models are hidden.
+fn set_up_models<C: ScriptProcessHost>(ctx: &mut C, field: i32, area: i32) {
+    for block in ENTRY_BLOCKS {
+        let place = (field, area);
+        if ctx.global().blocks.get(field, place, blocks::Kind::AtPathEnd, block) {
+            let path = format!("path_hoji_{block:02}");
+            if let Some(at) = ctx.scene().path_end(&path) {
+                ctx.scene().place_part(&format!("md_hoji_{block:02}"), at);
+            } else {
+                log::warn!("field {field} area {area}: no path {path}");
+            }
+        }
+        if ctx.global().blocks.get(field, place, blocks::Kind::ModelOff, block) {
+            let off = OFF_AT_ENTRY
+                .iter()
+                .any(|&(f, areas)| f == field && (areas.is_empty() || areas.contains(&area)));
+            let mode = if off { MODE_OFF } else { MODE_CLEAR };
+            let name = format!("md_hoji_{block:02}");
+            match ctx.field().models.iter().position(|m| m.name == name) {
+                Some(i) => set_model_mode(ctx, i, mode),
+                None => log::warn!("field {field} area {area}: no model {name}"),
+            }
+        }
+    }
+}
+
+/// One tick of the area's models in their modes.
+fn tick_models<C: ScriptProcessHost>(ctx: &mut C) {
+    for i in 0..ctx.field().models.len() {
+        let m = ctx.field().models[i].clone();
+        let alpha = |v: i32| v as u8;
+        let (see_through, switch) = match m.mode {
+            MODE_OPAQUE => {
+                ctx.field().models[i].alpha = MODEL_OPAQUE;
+                (false, None)
+            }
+            MODE_SHOWN => (true, Some(true)),
+            MODE_CLEAR => {
+                ctx.field().models[i].alpha = 0;
+                (true, None)
+            }
+            MODE_FADE_IN | MODE_SLOW_FADE_IN => {
+                let step = if m.mode == MODE_FADE_IN { 4 } else { 2 };
+                let cur = i32::from(m.alpha);
+                let v = if cur > 0x7F { cur } else { cur + step };
+                ctx.field().models[i].alpha = alpha(v.min(i32::from(MODEL_OPAQUE)));
+                (true, None)
+            }
+            MODE_FADE_OUT | MODE_SLOW_FADE_OUT => {
+                let step = if m.mode == MODE_FADE_OUT { 4 } else { 2 };
+                let cur = i32::from(m.alpha);
+                ctx.field().models[i].alpha = alpha(if cur == 0 { 0 } else { cur - step });
+                (true, None)
+            }
+            MODE_ON => (false, Some(true)),
+            MODE_OFF => (false, Some(false)),
+            k => {
+                log::warn!("model {}: mode {k} is not ported", m.name);
+                ctx.field().models[i].mode = MODE_OPAQUE;
+                (false, None)
+            }
+        };
+        if let Some(on) = switch
+            && m.on != Some(on)
+        {
+            ctx.field().models[i].on = Some(on);
+            ctx.scene_view().1.show_field_part(&m.name, on);
+        }
+        if see_through {
+            let a = f32::from(ctx.field().models[i].alpha) / f32::from(MODEL_OPAQUE);
+            let drawn = (a < 1.0).then_some(a);
+            if drawn != ctx.field().models[i].drawn {
+                ctx.field().models[i].drawn = drawn;
+                ctx.scene_view().1.field_part_alpha(&m.name, drawn);
+            }
+        }
+    }
+}
+
 /// One tick of the leaves that open.
 fn tick_leaves<C: ScriptProcessHost>(ctx: &mut C) {
     let mut leaves = std::mem::take(&mut ctx.field().leaves);
@@ -1146,7 +1402,24 @@ fn picture_darkens<C: ScriptProcessHost>(ctx: &mut C) -> bool {
     ctx.field().picture_darkens
 }
 
+/// The place of person `person` among the area's people and boxes, in the order of their points.
+pub fn person_slot(f: &FieldState, person: usize) -> Option<usize> {
+    let point = f.people.get(person)?.point;
+    let before = f.people.iter().filter(|p| p.point < point).count();
+    Some(before + f.boxes.iter().filter(|b| b.point < point).count())
+}
+
 impl FieldState {
+    /// Add a ground area (a treasure box's).
+    pub fn add_area(&mut self, a: ground::Area) {
+        self.areas.push(a);
+    }
+
+    /// The treasure number of the box whose script process `id` runs.
+    pub fn treasure_of(&self, id: ProcessId) -> Option<u32> {
+        self.areas.iter().find(|a| a.process == Some(id)).and_then(|a| a.treasure)
+    }
+
     /// The last picture loaded is the one that does not darken the sky (or not).
     pub fn set_plain_picture(&mut self, plain: bool) {
         self.plain_picture = plain;
@@ -1366,6 +1639,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
     if ctx.field().phase > 1 {
         tick_ride(ctx);
         tick_leaves(ctx);
+        tick_models(ctx);
     }
     let phase = ctx.field().phase;
     match phase {
@@ -1410,12 +1684,19 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
             if ctx.field().pad && leave_again(ctx, s) {
                 return None;
             }
+            talk::hold_player(ctx);
             count_steps(ctx, s);
             walk(ctx);
             if ctx.field().pad {
                 check_ground(ctx, s);
             }
+            if !talk::quiet(s) {
+                talk::tick(ctx);
+                let running = ctx.field().pad;
+                treasure::tick(ctx, running);
+            }
             camera(ctx);
+            talk::draw(ctx);
             return None;
         }
         _ => {}
@@ -1546,21 +1827,29 @@ fn camera<C: ScriptProcessHost>(ctx: &mut C) {
     }
     place_player(ctx);
     let input = ctx.walk_input();
+    // Off the overview, someone being talked to has the camera.
+    let talking = if ctx.field().overview.is_none() { talk::camera(ctx) } else { None };
     let f = ctx.field();
     let control = f.pad;
-    let (eye, target) = match &mut f.overview {
-        Some(o) => {
+    let (eye, target, fovy) = match (&mut f.overview, talking) {
+        (Some(o), _) => {
             o.tick_camera();
-            o.eye_and_target()
+            let (eye, target) = o.eye_and_target();
+            (eye, target, None)
         }
-        None => {
+        (None, Some(view)) => (view.0, view.1, Some(view.2)),
+        (None, None) => {
             f.walk.tick_camera(&input, control);
-            f.walk.eye_and_target()
+            let (eye, target) = f.walk.eye_and_target();
+            (eye, target, Some(walk::FOVY))
         }
     };
     if let Some(c) = &mut ctx.scene().follow {
         c.eye.to(eye);
         c.target.to(target);
+        if let Some(fovy) = fovy {
+            c.fovy = fovy.to_radians();
+        }
     }
 }
 
@@ -1655,6 +1944,15 @@ fn enter<C: EventHost>(ctx: &mut C) {
         }
         None => 0,
     };
+    let models = file(ctx, field, &format!("{name}.f1")).map(|d| field_files::area_models(&d));
+    ctx.field().models = match models {
+        Some(Ok(m)) => m.into_iter().map(AreaModel::new).collect(),
+        Some(Err(e)) => {
+            log::error!("models of area {name}: {e:#}");
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
     let scene = ctx.scene();
     scene.begin_area((field, area));
     scene.set_light_color(0, DEFAULT_LIGHT);
@@ -1664,6 +1962,7 @@ fn enter<C: EventHost>(ctx: &mut C) {
     scene.set_fog(0, DEFAULT_FOG);
     let model = FieldModel { bundle: k.clone(), dir: format!("field/f/{k}"), prefab: name };
     scene::place_area(ctx, objects, model);
+    set_up_models(ctx, field, area);
     let first = ctx.global().flag(FIRST_LOOK_FLAG);
     let overview = is_overview(field);
     let prefab = match field {
@@ -1684,9 +1983,10 @@ fn enter<C: EventHost>(ctx: &mut C) {
     let doors = load_doors(ctx, field);
     let looks = file(ctx, field, &format!("{k}.inf")).map(|d| {
         let (views, extras) = field_files::parse_views(&d)?;
-        Ok::<_, anyhow::Error>((field_files::parse_looks(&d)?, views, extras))
+        let looks = (field_files::parse_looks(&d)?, field_files::parse_look_packs(&d)?);
+        Ok::<_, anyhow::Error>((looks, views, extras))
     });
-    let (looks, views, extras) = match looks {
+    let ((looks, packs), views, extras) = match looks {
         Some(Ok(l)) => l,
         Some(Err(e)) => {
             log::error!("things to look at of field {field}: {e:#}");
@@ -1695,14 +1995,33 @@ fn enter<C: EventHost>(ctx: &mut C) {
         None => Default::default(),
     };
     let areas = ground::areas(ctx.scene().objects());
+    let (boxes, people): (Vec<_>, Vec<_>) = {
+        let o = ctx.scene().objects();
+        let point = |p: usize| o.points.get(p).cloned();
+        (
+            o.boxes.iter().filter_map(|&(p, n)| Some((point(p)?, n, p))).collect(),
+            o.people.iter().filter_map(|(p, k, s)| Some((point(*p)?, *k, s.clone(), *p))).collect(),
+        )
+    };
     let lifts = load_lifts(ctx, field);
     let f = ctx.field();
     (f.doors, f.areas, f.door, f.touched_door) = (doors, areas, None, None);
+    let area = f.area;
+    let mut walls = Vec::new();
+    treasure::place_boxes(ctx, field, area, &boxes, &mut walls);
+    people::place_people(ctx, (field, area), &people, &mut walls);
+    let f = ctx.field();
     (f.lifts, f.ride, f.sway) = (lifts, None, None);
     (f.look_views, f.look_extras) = (views, extras);
     f.leaves.clear();
-    (f.looks, f.look, f.touched_look, f.look_exit) = (looks, None, None, false);
-    let collision = Collision::new(ctx.scene().collision());
+    (f.looks, f.look_packs, f.look, f.touched_look, f.look_exit) = (looks, packs, None, None, false);
+    // A new area: nobody is talked to and its camera is the door's.
+    f.talk = f.talk.entering();
+    let mut collision = Collision::new(ctx.scene().collision());
+    for (at, half, height, block) in walls {
+        collision.add_prism(at, half, height, block);
+    }
+    collision.hidden_people = hidden_people(ctx);
     log::debug!("{} collision faces", collision.face_count());
     let scene = ctx.scene();
     let Some((pos, heading)) = scene.player_unit().map(|u| (u.place.pos, u.heading())) else { return };
@@ -1885,7 +2204,7 @@ const PANELS_SLIDE_IN: i32 = 3;
 /// steps (fields below this) count this many times.
 const SHORT_STEP: f32 = 0.2;
 const UNCOUNTED_TICKS: i32 = 4;
-const OVERVIEW_FIELDS: i32 = 10;
+pub const OVERVIEW_FIELDS: i32 = 10;
 const OVERVIEW_STEP: f32 = 4.0;
 
 /// Fields that are not the Vortex World: these, and the ones between.
@@ -1969,7 +2288,49 @@ fn count_steps<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>) {
     if ctx.field().spells_ended != 0 {
         script_control(ctx, false);
         start_script(ctx, s, SPELL_ENDED_SCRIPT);
+        return;
     }
+    // On the overview, with no ground event's script running, a change of the moon may let a demon find treasure.
+    let moon = ctx.global().moon;
+    if ctx.field().field < OVERVIEW_FIELDS
+        && !ground_script_running(ctx, s)
+        && ctx.field().search.last_age != moon.age
+        && moon.treasure == 0
+    {
+        let mut rng = ctx.scene().random;
+        let finder = demon_search::finder(ctx.global(), &mut rng);
+        ctx.scene().random = rng;
+        ctx.field().search.finder = finder;
+        if finder != 0 {
+            script_control(ctx, false);
+            start_script(ctx, s, demon_search::SCRIPT);
+            ctx.field().search.last_age = moon.age;
+            return;
+        }
+    }
+    ctx.field().search.last_age = moon.age;
+}
+
+/// The blocks of the area's people their bits hide.
+fn hidden_people<C: ScriptProcessHost>(ctx: &mut C) -> Vec<i32> {
+    let (field, area) = (ctx.field().field, ctx.field().area);
+    let blocks: Vec<i32> = ctx.field().people.iter().map(|p| p.block).filter(|&b| b > 0).collect();
+    blocks
+        .into_iter()
+        .filter(|&b| ctx.global().blocks.get(field, (field, area), blocks::Kind::PersonOff, b))
+        .collect()
+}
+
+/// Show and hide the area's people by their bits (their walls too).
+pub fn refresh_people<C: ScriptProcessHost>(ctx: &mut C) {
+    people::refresh(ctx);
+    let hidden = hidden_people(ctx);
+    ctx.field().walk.collision_mut().hidden_people = hidden;
+}
+
+/// Whether a script a ground event started still runs.
+fn ground_script_running<C: ScriptProcessHost>(ctx: &mut C, s: &Scheduler<C>) -> bool {
+    ctx.field().areas.iter().any(|a| a.process.is_some_and(|id| s.exists(id)))
 }
 
 /// The script telling that a spell wore off.
@@ -2135,4 +2496,43 @@ fn event_sky<C: ScriptProcessHost>(ctx: &mut C, _: &mut Scheduler<C>, _: Process
     let picture = picture_darkens(ctx);
     ctx.scene().event_sky(picture);
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use field_files::{LOOK_AT_AREA, LOOK_AT_PERSON};
+
+    fn record(kind: i16, area: i32, name: &str) -> Look {
+        Look { kind, area, name: name.into(), ..Look::default() }
+    }
+
+    #[test]
+    fn people_and_areas_are_found_by_their_own_kind() {
+        let mut f = FieldState { area: 1, ..FieldState::default() };
+        f.looks =
+            vec![record(-1, 0, ""), record(LOOK_AT_AREA, 1, "01d_08"), record(LOOK_AT_PERSON, 1, "01npc_02")];
+        assert_eq!(find_look(&mut f, "01npc_02", LookFor::Area), None);
+        assert_eq!(find_look(&mut f, "01npc_02", LookFor::Person), Some(2));
+        assert_eq!(find_look(&mut f, "01d_08", LookFor::Either), Some(1));
+        assert_eq!(f.look_record, 1);
+        // Another area's record is not found.
+        f.area = 2;
+        assert_eq!(find_look(&mut f, "01d_08", LookFor::Either), None);
+    }
+
+    #[test]
+    fn packs_go_by_the_kind_of_the_record_last_found() {
+        let mut f = FieldState { area: 5, ..FieldState::default() };
+        f.looks = vec![record(-1, 0, ""), record(LOOK_AT_AREA, 9, "x"), record(LOOK_AT_PERSON, 9, "y")];
+        f.look_packs = vec![LookPack { record: 2, names: vec![(5, "01npc_03".into())] }];
+        // Nothing found yet: an area search finds nothing by pack; a person search takes the pack's record first.
+        assert_eq!(find_look(&mut f, "01npc_03", LookFor::Area), None);
+        assert_eq!(find_look(&mut f, "01npc_03", LookFor::Person), Some(2));
+        // After an area's record, the person search finds nothing by pack, the area search does.
+        f.look_record = 1;
+        assert_eq!(find_look(&mut f, "01npc_03", LookFor::Person), None);
+        assert_eq!(find_look(&mut f, "01npc_03", LookFor::Area), Some(2));
+        assert_eq!(find_look(&mut f, "01npc_03", LookFor::Either), Some(2));
+    }
 }

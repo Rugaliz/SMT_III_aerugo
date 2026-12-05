@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::effects::{normalized_xyz, sin, turn_about};
+use crate::effects::{cos, normalized_xyz, sin, turn_about};
 use crate::rng::Rng;
 
 /// The particle files' header, and the kind of effect ported: particles drawn as sprites of their own.
@@ -20,7 +20,10 @@ const D_FRAME: usize = 164;
 const ROT: usize = 176;
 /// Particle kinds ported.
 const SMOKE: u32 = 1;
+const SPARK: u32 = 2;
 const SPHERE_SPIRAL: u32 = 4;
+/// Spark particles of this type fly out from a circle (the others are not ported).
+const SPARK_CIRCLE: u8 = 0;
 /// A particle waiting to start (again).
 const WAITING: i32 = -0xFFF_FFFF;
 const DEGREE: f32 = 0.017_453_292;
@@ -186,6 +189,19 @@ enum Kind {
         up_r: f32,
         amplitude_r: f32,
     },
+    /// Sparks: from a circle of `radius` (evenly, or at random spots), flying out by `spread` and up at `speed`,
+    /// speeding up by `accele` percent a frame and falling by `gravity` hundredths.
+    Spark {
+        repeat: bool,
+        timing: u32,
+        random: bool,
+        radius: f32,
+        spread: f32,
+        gravity: f32,
+        speed: f32,
+        accele: f32,
+        speed_r: f32,
+    },
     SphereSpiral {
         axis_random: bool,
         repeat: bool,
@@ -201,7 +217,9 @@ enum Kind {
 impl Kind {
     fn repeats(&self) -> bool {
         match *self {
-            Self::Smoke { repeat, .. } | Self::SphereSpiral { repeat, .. } => repeat,
+            Self::Smoke { repeat, .. } | Self::Spark { repeat, .. } | Self::SphereSpiral { repeat, .. } => {
+                repeat
+            }
         }
     }
 }
@@ -256,7 +274,6 @@ pub struct ParticleEffect {
     rot: M4,
     abgr: u32,
     running: bool,
-    finished: usize,
     particles: Vec<Particle>,
 }
 
@@ -295,6 +312,21 @@ impl ParticleEffect {
                 up_r: f(6)?,
                 amplitude_r: f(7)?,
             },
+            SPARK => {
+                let kind = byte_at(d, s)?;
+                ensure!(kind == SPARK_CIRCLE, "spark particles of type {kind} are not ported");
+                Kind::Spark {
+                    repeat: byte_at(d, s + 1)? != 0,
+                    timing: u32_at(d, s + 4)?,
+                    random: byte_at(d, s + 8)? != 0,
+                    radius: f32_at(d, s + 12)?,
+                    spread: f32_at(d, s + 16)?,
+                    gravity: f32_at(d, s + 20)?,
+                    speed: f32_at(d, s + 24)?,
+                    accele: f32_at(d, s + 28)?,
+                    speed_r: f32_at(d, s + 32)?,
+                }
+            }
             SPHERE_SPIRAL => Kind::SphereSpiral {
                 axis_random: byte_at(d, s)? == 1,
                 repeat: byte_at(d, s + 1)? != 0,
@@ -331,7 +363,6 @@ impl ParticleEffect {
             file_rot,
             abgr: SPRITE_COLOR,
             running: true,
-            finished: 0,
             particles: vec![Particle { frame: WAITING, ..Default::default() }; number],
         })
     }
@@ -345,6 +376,7 @@ impl ParticleEffect {
     fn start(&mut self, n: usize, rng: &mut Rng, order: &mut Rng) {
         let (base, rot) = (self.pos, self.rot);
         let (scale, scl_r, rot_r, life) = (self.scale[0], self.scl_r, self.rot_r, self.frame);
+        let count = self.particles.len();
         let p = &mut self.particles[n];
         match self.kind {
             Kind::Smoke { radius, up, amplitude, up_r, amplitude_r, timing, .. } => {
@@ -361,6 +393,31 @@ impl ParticleEffect {
                 p.val = [a, 0.0, 0.0, up * spread(rng, up_r)];
                 p.color = 0;
                 p.frame = -((order.next_u32() % (timing + 1)) as i32);
+            }
+            Kind::Spark { random, radius, spread: out, gravity, speed, speed_r, timing, .. } => {
+                let fall = gravity / 100.0;
+                let (at, dir, fall) = if random {
+                    let x = plus_minus(rng);
+                    let z = plus_minus(rng);
+                    let v = normalized_xyz([x, 0.0, z]);
+                    let at = [v[0] * radius, 0.0, v[2] * radius];
+                    let x = plus_minus(order) * out;
+                    let z = plus_minus(order) * out;
+                    let v = normalized_xyz([x, -(1.0 - out), z]);
+                    let k = speed * spread(rng, speed_r);
+                    (at, v.map(|c| c * k), spread(rng, 0.5) * fall)
+                } else {
+                    let a = TURN / count as f32 * n as f32;
+                    let (c, s) = (cos(a), sin(a));
+                    let dir = [c * out * speed, (1.0 - out) * -speed, s * out * speed];
+                    ([c * radius, 0.0, s * radius], dir, fall)
+                };
+                let at = apply(&rot, [at[0], at[1], at[2], 0.0]);
+                p.pos = std::array::from_fn(|i| at[i] + base[i]);
+                p.dir = dir;
+                p.val[2] = fall;
+                p.frame = -((order.next_u32() % (timing + 1)) as i32);
+                p.color = 0;
             }
             Kind::SphereSpiral { axis_random, radius, radius_r, radius_e, radius_e_r, timing, .. } => {
                 p.color = 0;
@@ -383,9 +440,11 @@ impl ParticleEffect {
         p.rot = if rot_r != 0.0 { spread(rng, rot_r) * TURN } else { 0.0 };
     }
 
-    /// One frame of the particles' own motion.
+    /// One frame of the particles' own motion. A particle past its life starts again if the effect repeats, else stays
+    /// done; the effect stops on a frame that finds every particle done.
     fn step(&mut self, rng: &mut Rng, order: &mut Rng) {
         let (life, repeat) = (self.frame, self.kind.repeats());
+        let mut done = 0;
         for n in 0..self.particles.len() {
             if self.particles[n].frame == WAITING {
                 self.start(n, rng, order);
@@ -406,6 +465,13 @@ impl ParticleEffect {
                         (0..3).for_each(|i| p.pos[i] += m[i]);
                         p.val[3] = (accele / 100.0 + 1.0) * up;
                     }
+                    Kind::Spark { accele, .. } => {
+                        let k = accele / 100.0 + 1.0;
+                        p.dir = p.dir.map(|v| v * k);
+                        p.dir[1] += p.val[2];
+                        let m = apply(&rot, [p.dir[0], p.dir[1], p.dir[2], 0.0]);
+                        (0..3).for_each(|i| p.pos[i] += m[i]);
+                    }
                     Kind::SphereSpiral { roll, .. } => {
                         let r = p.val[3] + length(p.dir);
                         p.dir = normalized_xyz(p.dir).map(|v| v * r);
@@ -417,13 +483,14 @@ impl ParticleEffect {
             }
             let mut next = p.frame + 1;
             if next >= life {
-                if !repeat {
-                    self.finished += 1;
-                    if self.finished >= self.particles.len() {
+                if repeat {
+                    next = WAITING;
+                } else {
+                    done += 1;
+                    if done >= self.particles.len() {
                         self.running = false;
                     }
                 }
-                next = WAITING;
             }
             self.particles[n].frame = next;
         }
@@ -488,6 +555,47 @@ mod tests {
         assert_eq!(c.at(50), 0x2000_0000 | 0x64_2300);
         assert_eq!(c.at(98), 0x1000_0000 | 0x64_2300);
         assert_eq!(c.at(101), 0);
+    }
+
+    /// A particle file of sparks: four from a circle of radius 10, living 3 frames, not repeating.
+    fn sparks() -> Vec<u8> {
+        let mut d = vec![0u8; 32 + 336 + 40];
+        let put = |d: &mut Vec<u8>, o: usize, v: u32| d[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        put(&mut d, 0, PARTICLES);
+        put(&mut d, 4, SPARK);
+        put(&mut d, HEADER, OWN_SPRITES);
+        let b = BLOCK;
+        put(&mut d, b + 16, 1.0f32.to_bits());
+        put(&mut d, b + 32, 4);
+        put(&mut d, b + 36, 3);
+        put(&mut d, b + COLOR_ANIM, 1);
+        put(&mut d, b + COLOR_ANIM + 4, 0x8080_8080);
+        put(&mut d, b + STRUCT_SIZE, 336);
+        for i in 0..4 {
+            put(&mut d, b + ROT + 4 * (5 * i), 1.0f32.to_bits());
+        }
+        let s = b + 336;
+        for (o, v) in [(12, 10.0f32), (16, 0.5), (24, 2.0)] {
+            put(&mut d, s + o, v.to_bits());
+        }
+        d
+    }
+
+    #[test]
+    fn sparks_leave_a_circle_and_stop_after_their_life() {
+        let mut e = ParticleEffect::parse(&sparks()).unwrap();
+        e.place([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
+        let (mut rng, mut order) = (Rng::seeded(1), Rng::seeded(2));
+        e.draw(&mut rng, &mut order).unwrap();
+        // Evenly around the circle, then one step out (spread 0.5) and up (y down) at speed 2.
+        let p = e.particles[1];
+        assert!((p.pos[0] - 0.0).abs() < 1e-3 && (p.pos[2] - 11.0).abs() < 1e-3, "{:?}", p.pos);
+        assert!((p.pos[1] + 1.0).abs() < 1e-3, "{:?}", p.pos);
+        e.draw(&mut rng, &mut order).unwrap();
+        e.draw(&mut rng, &mut order).unwrap();
+        // Not repeating: every particle is done after its life, and the effect stops.
+        assert!(e.particles.iter().all(|p| p.frame >= 3));
+        assert_eq!(e.draw(&mut rng, &mut order), None);
     }
 
     #[test]

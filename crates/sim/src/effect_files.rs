@@ -13,6 +13,8 @@ const CUT_COUNT: usize = 2;
 /// Part kinds: skipped, and a copy of another entry (its offset, modulo the entries, names it).
 const SKIPPED: u16 = 0xFFFE;
 const COPY: u16 = 0xFFFF;
+/// Particle parts start a frame later than their timing says.
+pub const PARTICLE_PART: u16 = 0;
 /// The bytes of a procedural part's header and of one of its records.
 const PROCEDURE_HEADER: usize = 16;
 const PROCEDURE_RECORD: usize = 16;
@@ -89,6 +91,9 @@ impl EffectFile {
                     let from = entries[p.offset as usize % PART_ENTRIES];
                     (p.kind, p.offset) = (from.kind, from.offset);
                 }
+                if p.kind == PARTICLE_PART {
+                    p.timing += 1;
+                }
                 if p.kind != SKIPPED {
                     cut.push(p);
                 }
@@ -98,10 +103,12 @@ impl EffectFile {
     }
 }
 
-/// A procedural part's header: its kind and its records (size, offset from the header, type).
+/// A procedural part's header: its kind, the entry of the kind's built-in settings it uses when it has no records, and
+/// its records (size, offset from the header, type).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Procedure {
     pub kind: u32,
+    pub param: u32,
     pub records: Vec<[u32; 3]>,
 }
 
@@ -114,7 +121,7 @@ impl Procedure {
                 Ok([u32_at(d, r)?, u32_at(d, r + 4)?, u32_at(d, r + 8)?])
             })
             .collect::<Result<_>>()?;
-        Ok(Self { kind: u32_at(d, at)?, records })
+        Ok(Self { kind: u32_at(d, at)?, param: u32_at(d, at + 4)?, records })
     }
 }
 

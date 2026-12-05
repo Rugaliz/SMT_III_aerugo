@@ -47,7 +47,7 @@ use crate::title_view::TitleScreens;
 const BOOT_SEED: u32 = 0x1234_5678;
 /// The setting holding the difficulty.
 const DIFFICULTY_NUMBER: u32 = 9;
-/// Where terminals are.
+/// Where terminals, treasure boxes and people are.
 const TERMINALS_BUNDLE: &str = "f_bin";
 /// The names of fields.
 const FIELD_NAMES: &str = "dds3data/fld/f/bin/fldnamedata_ja.asset";
@@ -270,6 +270,7 @@ impl Game {
     /// Start the system processes, seed the random generator and enter the first sequence.
     pub fn boot(&mut self, kernel: &mut Kernel<Game>) {
         let s = &mut kernel.scheduler;
+        aerugo_sim::quake::start_process(s);
         aerugo_sim::fade::start_draw_process(s);
         self.screens.load_talk_windows();
         self.message_manager.init_windows(&mut self.screens, self.language as usize);
@@ -358,6 +359,58 @@ impl FieldHost for Game {
         let list = &data[if small { "_fldSaveSml" } else { "_fldSaveNml" }];
         let field = list.get(usize::try_from(terminal).ok()?)?["_fld"].as_i64()?;
         i32::try_from(field).ok()
+    }
+    fn person_kind(&mut self, n: u32) -> Option<aerugo_sim::people::PersonKind> {
+        let data = self.assets.borrow_mut().object(TERMINALS_BUNDLE, TERMINALS);
+        let data = data.inspect_err(|e| log::error!("people: {e:#}")).ok()?;
+        let k = data["_fldNpcTable"].get(usize::try_from(n).ok()?)?;
+        let int = |f: &str| k[f].as_i64().and_then(|v| i32::try_from(v).ok()).unwrap_or(0);
+        Some(aerugo_sim::people::PersonKind {
+            body: int("_type"),
+            model_kind: int("_model_id1"),
+            model: int("_model_id2"),
+            motion: int("_model_mot"),
+            size: int("_hit_size"),
+            camera: int("_camera"),
+            flag: int("_flag"),
+        })
+    }
+    fn person_here(&mut self, field: i32, area: i32, name: &str) -> Option<aerugo_sim::people::PersonKind> {
+        let data = self.assets.borrow_mut().object(TERMINALS_BUNDLE, TERMINALS);
+        let data = data.inspect_err(|e| log::error!("people: {e:#}")).ok()?;
+        let int =
+            |k: &serde_json::Value, f: &str| k[f].as_i64().and_then(|v| i32::try_from(v).ok()).unwrap_or(0);
+        let k = data["_fldNpcUp"].as_array()?.iter().find(|k| {
+            int(k, "_field") == field && int(k, "_area") == area && k["_name"].as_str() == Some(name)
+        })?;
+        Some(aerugo_sim::people::PersonKind {
+            body: 0,
+            model_kind: int(k, "_model_id1"),
+            model: int(k, "_model_id2"),
+            motion: int(k, "_model_mot"),
+            size: int(k, "_hit_size"),
+            camera: int(k, "_camera"),
+            flag: int(k, "_flag"),
+        })
+    }
+    fn localized(&self, id: &str) -> String {
+        self.messages.text(id)
+    }
+    fn has_content(&self, n: i32) -> bool {
+        self.assets.borrow().downloaded(n)
+    }
+    fn item_box(&mut self, n: u32) -> Option<aerugo_sim::treasure::ItemBox> {
+        let data = self.assets.borrow_mut().object(TERMINALS_BUNDLE, TERMINALS);
+        let data = data.inspect_err(|e| log::error!("treasure boxes: {e:#}")).ok()?;
+        let b = data["_fldItemBoxTbl"].get(usize::try_from(n).ok()?)?;
+        let int = |k: &str| b[k].as_i64().and_then(|v| i32::try_from(v).ok()).unwrap_or(0);
+        Some(aerugo_sim::treasure::ItemBox {
+            kind: int("_Type"),
+            item: int("_ItemID"),
+            count: int("_ItemNum"),
+            trap: int("_Trap"),
+            param: int("_Param"),
+        })
     }
     fn name_lengths(&mut self, bank: i32) -> (Vec<usize>, Vec<usize>) {
         let names = self.assets.borrow_mut().object(TERMINALS_BUNDLE, FIELD_NAMES);
@@ -924,11 +977,11 @@ impl MovieHost for Game {
     }
 }
 
-/// The scene, its effects' random numbers seeded from the local clock as the original does.
+/// The scene, its effects' and default random numbers seeded from the local clock as the original does.
 fn seeded_scene() -> SceneState {
     let mut s = SceneState::default();
     if let Some([year, month, day, hour, minute, second]) = aerugo_platform::local_time() {
-        s.seed_effects(&aerugo_sim::LocalTime { year, month, day, hour, minute, second });
+        s.seed_random(&aerugo_sim::LocalTime { year, month, day, hour, minute, second });
     }
     s
 }

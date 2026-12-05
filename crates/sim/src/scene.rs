@@ -2,12 +2,13 @@
 //!
 //! Positions are in the original's units (a hundred to one of the models', y down).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::effects::{Effect, EffectMesh};
 use crate::event_models::event_model;
 use crate::lips::{LipEvent, Lips, Mouth, Speech, parse_times};
 use crate::particles::{ParticleEffect, SpriteBatch};
+use crate::quake::Quake;
 use crate::rng::{LocalTime, Rng};
 use crate::scene_files::{
     EventPack, FieldCamera, FieldFace, FieldLight, FieldObjects, FieldPath, LIST_FIELD, LIST_LIPS, ListEntry,
@@ -34,6 +35,9 @@ const UNIT_AMBIENT: f32 = 48.0 / 128.0;
 /// The light of people in fields: how far aside of the way they face it shines, how much down, its color and the
 /// ambient color.
 const PERSON_LIGHT_SIDE: f32 = 70.0;
+/// The same for treasure boxes.
+const BOX_LIGHT_SIDE: f32 = 80.0;
+const BOX_LIGHT_DOWN: f32 = 0.5;
 const PERSON_LIGHT_DOWN: f32 = 0.6;
 const PERSON_LIGHT: f32 = 110.0 / 128.0;
 const PERSON_AMBIENT: f32 = 50.0 / 128.0;
@@ -592,6 +596,8 @@ pub struct Unit {
     pub id: i32,
     pub place: Placement,
     pub shown: bool,
+    /// The model is turned half around (all units but treasure boxes).
+    pub half_turn: bool,
     /// Alpha (0..1) while the unit is drawn transparent.
     pub transparency: Option<f32>,
     alpha: f32,
@@ -734,6 +740,13 @@ pub trait SceneView {
     fn hide_field(&mut self);
     /// Show or hide the part of the field's model named `name`.
     fn show_field_part(&mut self, name: &str, shown: bool);
+    /// Set a unit's motion parameter (its animator's states follow it).
+    fn set_motion_parameter(&mut self, id: i32, value: i32);
+    /// Set a value of every material of a unit's model.
+    fn set_unit_float(&mut self, id: i32, name: &str, value: f32);
+    /// Draw the part of the field's model named `name` (and what hangs from it) see-through with `alpha` (None: as its
+    /// materials say).
+    fn field_part_alpha(&mut self, name: &str, alpha: Option<f32>);
     fn add_unit(&mut self, unit: &Unit);
     fn remove_unit(&mut self, id: i32);
     /// Hold a unit's animation, or let it run.
@@ -828,11 +841,18 @@ pub struct SceneState {
     effect_count: u32,
     /// Particle effects by number, the random numbers that time their particles, and their sprites this tick.
     particles: Vec<(i32, ParticleEffect)>,
+    /// Effect files scripts placed (their numbers shared with the particle effects').
+    script_effects: Vec<(i32, ScriptEffect)>,
     particle_count: i32,
+    /// Kinds of effect parts reported as not ported.
+    unported_parts: HashSet<u32>,
     particle_rng: Rng,
     pub sprite_batches: Vec<SpriteBatch>,
     effect_rng: Rng,
     pub effect_meshes: Vec<EffectMesh>,
+    /// The game's default random numbers (seeded from the clock at start) and the screen shake they move.
+    pub random: Rng,
+    pub quake: Quake,
     /// The state of speech, for this tick.
     pub speech: Speech,
     /// Sounds of the event its units' motions made.
@@ -986,6 +1006,12 @@ impl SceneState {
         m.arrived(self.objects.paths[m.path].last_frame())
     }
 
+    /// Where the path named `name` ends.
+    pub fn path_end(&self, name: &str) -> Option<[f32; 3]> {
+        let p = self.objects.paths.iter().find(|p| p.name == name)?;
+        p.pos.at(p.last_frame())
+    }
+
     /// A part of the field stands `at` (a hundred to one of the models' units, y down).
     pub fn place_part(&mut self, name: &str, at: [f32; 3]) {
         match self.parts.get_mut(name) {
@@ -995,6 +1021,41 @@ impl SceneState {
                 p.to(at);
                 self.parts.insert(name.into(), p);
             }
+        }
+    }
+
+    /// Stand a unit at `pos` turned by `rot`.
+    pub fn place_unit_at(&mut self, unit: i32, pos: [f32; 3], rot: [f32; 4]) {
+        if let Some(u) = self.unit_mut(unit) {
+            (u.place.pos, u.place.rot) = (pos, rot);
+        }
+    }
+
+    /// Light a treasure box: as people, but from further aside and less from above, measured from the box turned half
+    /// around.
+    pub fn light_box(&mut self, unit: i32) {
+        let Some(u) = self.unit_mut(unit) else { return };
+        let [x, y, z, w] = quat_mul([0.0, 1.0, 0.0, 0.0], u.place.rot);
+        let angle = -(2.0 * (x * z - y * w)).atan2(1.0 - 2.0 * (y * y + z * z));
+        let (s, c) = (angle + BOX_LIGHT_SIDE * SHADOW_PI / 180.0).sin_cos();
+        u.light = Some(OwnLight {
+            color: [PERSON_LIGHT; 3],
+            dir: normalized([s, BOX_LIGHT_DOWN, c]),
+            ambient: [PERSON_AMBIENT; 3],
+            ramp: FACE_SOFTEN,
+        });
+    }
+
+    /// Light a unit with its own light as people are lit, from colours (light, ambient; bytes of which 128 is one)
+    /// and the way the light comes from.
+    pub fn light_as_people(&mut self, unit: i32, (light, ambient): (f32, f32), way: [f32; 3]) {
+        if let Some(u) = self.unit_mut(unit) {
+            u.light = Some(OwnLight {
+                color: [light; 3],
+                dir: normalized(way),
+                ambient: [ambient; 3],
+                ramp: FACE_SOFTEN,
+            });
         }
     }
 
@@ -1514,8 +1575,15 @@ impl SceneState {
         self.camera_at(1.0)
     }
 
-    /// The active camera, `t` of the way from the last tick to this one.
+    /// The active camera, `t` of the way from the last tick to this one, moved by the screen shake.
     pub fn camera_at(&self, t: f32) -> Option<CameraView> {
+        let mut c = self.still_camera_at(t)?;
+        let shift = self.quake.camera_shift();
+        c.pos = std::array::from_fn(|i| c.pos[i] + shift[i]);
+        Some(c)
+    }
+
+    fn still_camera_at(&self, t: f32) -> Option<CameraView> {
         if self.following {
             let f = self.follow?;
             let (eye, target) = (mix(f.eye.last, f.eye.now, t), mix(f.target.last, f.target.now, t));
@@ -1572,6 +1640,8 @@ impl SceneState {
             event,
             effect_rng: self.effect_rng,
             particle_rng: self.particle_rng,
+            random: self.random,
+            quake: self.quake,
             effects,
             sky,
             sky_move: self.sky_move,
@@ -1694,10 +1764,16 @@ impl SceneState {
         self.draw_effects();
     }
 
-    /// Seed the effects' random numbers (the original seeds them from the clock at start).
-    pub fn seed_effects(&mut self, t: &LocalTime) {
+    /// The random numbers effects draw.
+    pub fn effect_rng(&mut self) -> &mut Rng {
+        &mut self.effect_rng
+    }
+
+    /// Seed the effects' and the default random numbers (the original seeds them from the clock at start).
+    pub fn seed_random(&mut self, t: &LocalTime) {
         self.effect_rng.seed_from_time(t);
         self.particle_rng.seed_from_time(t);
+        self.random.seed_from_time(t);
     }
 
     /// Start the particle effect of item `id` of `event`'s pack; returns its number (0 when it cannot).
@@ -1723,16 +1799,53 @@ impl SceneState {
         }
     }
 
-    /// Put particle effect `n` at a point of the stage.
+    /// The bytes of item `id` of `event`'s pack.
+    pub fn pack_item(&self, event: i32, id: i32) -> Option<Vec<u8>> {
+        let (pack, _) = self.packs.get(&event)?;
+        pack.item_by_id(id as u32).and_then(|i| pack.bytes(i)).map(<[u8]>::to_vec)
+    }
+
+    /// Put particle effect or script effect `n` at a point of the stage.
     pub fn place_particles(&mut self, n: i32, point: i32) {
         let Some(&Object::Point(p)) = self.object(point) else {
-            log::warn!("particles {n}: {point} is not a point");
+            log::warn!("effect {n}: {point} is not a point");
             return;
         };
         let place = &self.objects.points[p];
         if let Some((_, e)) = self.particles.iter_mut().find(|(k, _)| *k == n) {
             e.place(place.pos, place.rot);
         }
+        if let Some((_, e)) = self.script_effects.iter_mut().find(|(k, _)| *k == n) {
+            (e.centre, e.rot) = (place.pos, place.rot);
+        }
+    }
+
+    /// Place effect file `data` for a script, at the origin turned by `rot`; returns its number.
+    pub fn add_script_effect(&mut self, name: &str, data: Vec<u8>, rot: [f32; 4]) -> i32 {
+        self.particle_count += 1;
+        let e = ScriptEffect { name: name.to_owned(), data, centre: [0.0; 3], rot, effect: None };
+        self.script_effects.push((self.particle_count, e));
+        self.particle_count
+    }
+
+    /// Start cut `cut` of script effect `n` (a cut already running starts over); `alpha` as for [`Effect::new`].
+    pub fn start_script_effect(&mut self, n: i32, cut: u8, alpha: f32) {
+        let Some((_, e)) = self.script_effects.iter_mut().find(|(k, _)| *k == n) else { return };
+        let mut unported = HashSet::new();
+        let place = (e.centre, e.rot);
+        e.effect =
+            Some(Effect::new(&e.name, &e.data, cut, place, alpha, &mut self.effect_rng, &mut unported));
+        for k in unported {
+            if self.unported_parts.insert(k) {
+                crate::effects::log_unported(k);
+            }
+        }
+    }
+
+    /// Remove particle effect or script effect `n`.
+    pub fn remove_effect_object(&mut self, n: i32) {
+        self.particles.retain(|(k, _)| *k != n);
+        self.script_effects.retain(|(k, _)| *k != n);
     }
 
     /// Place an effect; returns its number.
@@ -1757,7 +1870,7 @@ impl SceneState {
             self.sprite_batches.extend(p.draw(&mut self.effect_rng, &mut self.particle_rng));
         }
         self.effect_meshes.clear();
-        if self.effects_placed.is_empty() {
+        if self.effects_placed.is_empty() && self.script_effects.is_empty() {
             return;
         }
         // From the camera to what it looks at: its forward way as drawn (the view turns by (x, -y, z, w), `turned`
@@ -1766,10 +1879,28 @@ impl SceneState {
             let f = turned([-c.rot[0], c.rot[1], -c.rot[2], c.rot[3]], [0.0, 0.0, 1.0]);
             [f[0], -f[1], f[2]]
         });
+        let rngs = (&mut self.effect_rng, &mut self.particle_rng);
         for (_, e) in &mut self.effects_placed {
-            e.draw(&mut self.effect_rng, way, &mut self.effect_meshes);
+            e.draw((&mut *rngs.0, &mut *rngs.1), way, &mut self.effect_meshes, &mut self.sprite_batches);
+        }
+        // A script effect follows its place each tick.
+        for (_, s) in &mut self.script_effects {
+            if let Some(e) = &mut s.effect {
+                e.place_at(s.centre, s.rot);
+                e.draw((&mut *rngs.0, &mut *rngs.1), way, &mut self.effect_meshes, &mut self.sprite_batches);
+            }
         }
     }
+}
+
+/// An effect file a script placed: its data, where it stands, and the cut it runs once started.
+#[derive(Clone, Debug, PartialEq)]
+struct ScriptEffect {
+    name: String,
+    data: Vec<u8>,
+    centre: [f32; 3],
+    rot: [f32; 4],
+    effect: Option<Effect>,
 }
 
 impl Unit {
@@ -2204,6 +2335,7 @@ fn place_model(
         id: script_id,
         place: Placement { name: prefab.clone(), pos: [0.0; 3], rot: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3] },
         shown: true,
+        half_turn: true,
         transparency: None,
         alpha: 1.0,
         alpha_move: None,
@@ -2267,6 +2399,38 @@ pub fn add_player<C: SceneHost + ?Sized>(
     }
 }
 
+/// Add a unit of model kind `kind`, number `number` (the model tables') at the origin; its unit number.
+pub fn add_model_unit<C: SceneHost + ?Sized>(ctx: &mut C, kind: i32, number: i32) -> Option<i32> {
+    let (bundle, dir, prefab) = unit_model(kind, number)?;
+    let (scene, view) = ctx.scene_view();
+    Some(place_model(scene, view, bundle, dir, prefab))
+}
+
+/// Add a unit with the model `prefab` of `dir` in `bundle` at the origin; its unit number.
+pub fn add_unit_model<C: SceneHost + ?Sized>(ctx: &mut C, bundle: &str, dir: &str, prefab: &str) -> i32 {
+    let (scene, view) = ctx.scene_view();
+    place_model(scene, view, bundle.into(), dir.into(), prefab.into())
+}
+
+/// Add a treasure box's model at `pos` turned by `rot` (as its point; boxes are not turned half around as other units
+/// are), lit as boxes are; returns its unit number.
+pub fn add_box<C: SceneHost + ?Sized>(
+    ctx: &mut C,
+    bundle: &str,
+    dir: &str,
+    prefab: &str,
+    pos: [f32; 3],
+    rot: [f32; 4],
+) -> i32 {
+    let (scene, view) = ctx.scene_view();
+    let id = place_model(scene, view, bundle.into(), dir.into(), prefab.into());
+    if let Some(u) = scene.unit_mut(id) {
+        (u.place.pos, u.place.rot, u.half_turn) = (pos, rot, false);
+    }
+    scene.light_box(id);
+    id
+}
+
 /// Remove a unit.
 pub fn remove_unit<C: SceneHost + ?Sized>(ctx: &mut C, id: i32) {
     let (scene, view) = ctx.scene_view();
@@ -2300,6 +2464,9 @@ mod tests {
         fn show_field(&mut self, _: &FieldModel) {}
         fn hide_field(&mut self) {}
         fn show_field_part(&mut self, _: &str, _: bool) {}
+        fn set_motion_parameter(&mut self, _: i32, _: i32) {}
+        fn set_unit_float(&mut self, _: i32, _: &str, _: f32) {}
+        fn field_part_alpha(&mut self, _: &str, _: Option<f32>) {}
         fn pose_motion(&mut self, _: i32, _: f32) {}
         fn add_unit(&mut self, _: &Unit) {}
         fn remove_unit(&mut self, _: i32) {}
@@ -2356,6 +2523,7 @@ mod tests {
             id,
             place: place("unit", 0.0),
             shown: true,
+            half_turn: true,
             transparency: None,
             alpha: 1.0,
             alpha_move: None,

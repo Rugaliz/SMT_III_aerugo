@@ -193,6 +193,8 @@ pub struct Distortion {
     pub color: [f32; 4],
     pub area: [f32; 2],
     pub center: [f32; 2],
+    /// Moves the centre by screen pixels (y up).
+    pub offset: [f32; 2],
     pub haze_rotation: f32,
     pub haze_alpha: f32,
     pub haze_color: [f32; 3],
@@ -352,6 +354,27 @@ impl ScreenBlur {
     }
 }
 
+/// A distortion the field draws itself for a tick, its own way: faster, wider and fainter than cuts'.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FieldDistortion {
+    pub speed: f32,
+    pub width: i32,
+    pub distortion: f32,
+    pub blend: Blend,
+    /// Alpha, blue, green and red bytes (128 is one).
+    pub color: u32,
+    /// Screen pixels from the middle (y up).
+    pub center: [i32; 2],
+    pub area: [f32; 2],
+    pub haze_alpha: f32,
+}
+
+/// How the field's distortion is drawn: speed, width and alpha scales, the alpha's cap, and its time step.
+const FIELD_SPEED: f32 = 10.0;
+const FIELD_WIDTH: f32 = 150.0;
+const FIELD_ALPHA: f32 = 0.6;
+const FIELD_TIME_STEP: f32 = 0.01;
+
 /// The screen effects' state.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScreenEffects {
@@ -384,6 +407,8 @@ pub struct ScreenEffects {
     extra_phase: f32,
     distortion_time: f32,
     haze_rotation: f32,
+    /// The field's distortion for the coming tick.
+    field_distortion: Option<FieldDistortion>,
     drawn: Drawn,
 }
 
@@ -567,6 +592,11 @@ impl ScreenEffects {
         (self.multi.ramp, self.distortion.ramp) = (Ramp::default(), Ramp::default());
     }
 
+    /// Draw the field's distortion on the coming tick (in place of a cut's).
+    pub fn field_distortion(&mut self, d: FieldDistortion) {
+        self.field_distortion = Some(d);
+    }
+
     /// The effects as drawn since the last tick.
     pub fn drawn(&self) -> &Drawn {
         &self.drawn
@@ -606,8 +636,11 @@ impl ScreenEffects {
         let filter = self.draw_filter();
         // The filter drawn last tick is what the disc looks at.
         let multi = if self.multi.on { self.draw_multi(opening, first) } else { Layer::default() };
-        let distortion =
-            if self.distortion.on { self.draw_distortion(opening, first) } else { Distortion::default() };
+        let distortion = match self.field_distortion.take() {
+            Some(d) => self.draw_field_distortion(&d),
+            None if self.distortion.on => self.draw_distortion(opening, first),
+            None => Distortion::default(),
+        };
         let blur = if self.blur.on {
             self.draw_blur()
         } else if opening && camera.is_some() && !first {
@@ -668,6 +701,7 @@ impl ScreenEffects {
             color: [c[0], c[1], c[2], alpha],
             area: [area; 2],
             center: centre(p.pos),
+            offset: [0.0; 2],
             haze_rotation: 0.0,
             haze_alpha: 0.0,
             haze_color: [1.0; 3],
@@ -699,6 +733,38 @@ impl ScreenEffects {
         d.time = self.distortion_time * p.speed * 4.0;
         self.haze_rotation -= haze_speed;
         d.haze_rotation = self.haze_rotation - haze_speed;
+        d
+    }
+
+    fn draw_field_distortion(&mut self, p: &FieldDistortion) -> Distortion {
+        let [r, g, b, a] = p.color.to_le_bytes().map(|v| f32::from(v) / 128.0);
+        let mut c = [r, g, b];
+        let most = r.max(g).max(b);
+        if most > 1.0 {
+            c = c.map(|v| v / most);
+        }
+        let alpha = (a * FIELD_ALPHA).min(1.0);
+        let mut d = Distortion {
+            blend: p.blend,
+            time: 0.0,
+            strength: [p.width as f32 / FIELD_WIDTH, p.distortion * 0.5],
+            color: [c[0], c[1], c[2], alpha],
+            area: p.area,
+            center: [0.5; 2],
+            offset: p.center.map(|v| v as f32),
+            haze_rotation: 0.0,
+            haze_alpha: p.haze_alpha,
+            haze_color: [1.0; 3],
+            haze_size: 1.0,
+        };
+        // Weak distortion also moves less.
+        if alpha < 0.2 {
+            d.strength = d.strength.map(|s| s * alpha * 5.0);
+        }
+        self.distortion_time += FIELD_TIME_STEP;
+        d.time = self.distortion_time * p.speed * FIELD_SPEED;
+        self.haze_rotation -= HAZE_SPEED;
+        d.haze_rotation = self.haze_rotation - HAZE_SPEED;
         d
     }
 

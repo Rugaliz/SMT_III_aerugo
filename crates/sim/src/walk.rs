@@ -36,7 +36,7 @@ const SIDE_TURN: f32 = 88.0;
 const DISTANCE: f32 = 500.0;
 const TARGET_Y: f32 = -150.0;
 const CAMERA_Y: f32 = -170.0;
-const FOVY: f32 = 43.0;
+pub(crate) const FOVY: f32 = 43.0;
 /// Distance ahead of the player a reset camera first looks at.
 const TARGET_AHEAD: f32 = 80.0;
 /// Greatest distance to what is in the way, and the part of it used.
@@ -205,6 +205,11 @@ fn tilt_factor(t: f32) -> f32 {
 }
 
 impl Walk {
+    /// The collision walked against (people's walls come and go with their bits).
+    pub fn collision_mut(&mut self) -> &mut Collision {
+        &mut self.collision
+    }
+
     pub fn new(collision: Collision, pos: Vec3, heading: f32) -> Self {
         let mut w = Self {
             collision,
@@ -265,6 +270,15 @@ impl Walk {
         }
         (self.motion, self.changed) = (to, to);
         Some((to, if to == motion::HELD { 0.25 } else { 0.2 }))
+    }
+
+    /// Turn to the nearest of eight ways from the way being turned to (while someone is talked to); `snap_camera`: the
+    /// follow camera then catches up at once. Returns the heading.
+    pub fn face_nearest_way(&mut self, snap_camera: bool) -> f32 {
+        let h = snapped(self.heading_goal, 8);
+        (self.heading, self.heading_goal) = (h, h);
+        self.snap |= snap_camera;
+        h
     }
 
     /// Keep the camera at `eye`, looking at the player.

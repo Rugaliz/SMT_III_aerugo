@@ -11,5 +11,8 @@ publish.workspace = true
 anyhow.workspace = true
 log.workspace = true
 
+[dev-dependencies]
+aerugo-unity.workspace = true
+
 [lints]
 workspace = true

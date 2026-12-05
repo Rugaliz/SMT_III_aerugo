@@ -1,5 +1,6 @@
 //! The game's global work: script variables, event flags and names.
 
+use crate::blocks::Blocks;
 use crate::names::Names;
 use crate::script::GLOBAL_VARIABLES;
 
@@ -30,6 +31,58 @@ pub struct GlobalWork {
     /// Macca, and the spells in effect (Estoma, Riberama, Liftoma, Lightoma: bits 1, 2, 4, 8).
     pub macca: i32,
     pub spells: u32,
+    /// The units of the party's stock (the hero and demons).
+    pub party: Vec<Unit>,
+    /// What scripts switched on and off in each area of each field.
+    pub blocks: Blocks,
+    /// Treasures taken: a bit per treasure number, below 0x100 and from 0x100 on.
+    pub treasure: [u8; TREASURE_BYTES],
+    pub treasure_high: [u8; TREASURE_HIGH_BYTES],
+}
+
+/// Bytes of treasure bits, the first number of the second set, and the treasures whose taking also sets an event flag
+/// (the flag is the number plus `TREASURE_FLAGS_BASE`).
+pub const TREASURE_BYTES: usize = 32;
+pub const TREASURE_HIGH_BYTES: usize = 12;
+const TREASURE_HIGH: u32 = 0x100;
+const FLAGGED_TREASURES: std::ops::Range<u32> = 0xF0..0x100;
+const TREASURE_FLAGS_BASE: i32 = 0x610;
+
+impl GlobalWork {
+    /// The byte and bit of treasure `n` (None past the bits).
+    fn treasure_bit(&mut self, n: u32) -> Option<(&mut u8, u8)> {
+        let (bits, n) = if n < TREASURE_HIGH {
+            (&mut self.treasure[..], n)
+        } else {
+            (&mut self.treasure_high[..], n - TREASURE_HIGH)
+        };
+        bits.get_mut((n >> 3) as usize).map(|b| (b, 1u8 << (n & 7)))
+    }
+
+    /// Whether treasure `n` was taken.
+    pub fn treasure_taken(&mut self, n: u32) -> bool {
+        self.treasure_bit(n).is_some_and(|(b, bit)| *b & bit != 0)
+    }
+
+    /// Mark treasure `n` taken.
+    pub fn take_treasure(&mut self, n: u32) {
+        if let Some((b, bit)) = self.treasure_bit(n) {
+            *b |= bit;
+        }
+        if FLAGGED_TREASURES.contains(&n) {
+            self.set_flag(n as i32 + TREASURE_FLAGS_BASE);
+        }
+    }
+}
+
+/// A unit of the party's stock: its state bits (1 in use, 2 summoned), demon number, stats (strength, ..., luck) and
+/// the skills it knows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unit {
+    pub flag: u32,
+    pub id: u16,
+    pub stats: [i8; 6],
+    pub skills: Vec<i32>,
 }
 
 /// The most macca the party carries.
@@ -115,6 +168,10 @@ impl Default for GlobalWork {
             moon: Moon::default(),
             macca: 0,
             spells: 0,
+            party: Vec::new(),
+            blocks: Blocks::default(),
+            treasure: [0; TREASURE_BYTES],
+            treasure_high: [0; TREASURE_HIGH_BYTES],
         }
     }
 }

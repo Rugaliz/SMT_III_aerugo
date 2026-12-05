@@ -1,0 +1,582 @@
+//! Flash polygons of effects: rings, pipes and growing rings of strips around a point. Each strip is five points
+//! that live a while, fading in and out, and may start again after a random wait.
+
+use anyhow::{Context, Result};
+
+use crate::effects::{
+    EffectMesh, V3, add, color_blend, color_multiply, cos, cross, normalized, scaled, sin, sub,
+};
+use crate::rng::Rng;
+
+/// Procedure kinds: ring, pipe and growing ring.
+pub const RING: u32 = 16;
+pub const PIPE: u32 = 17;
+pub const GROWING_RING: u32 = 19;
+/// A strip's colour when it starts, and the shape's own colour and scale when made.
+const STRIP_COLOR: u32 = 0x8080_8080;
+const SHAPE_COLOR: u32 = 0x8080_8080;
+const SHAPE_SCALE: f32 = 1.0;
+/// Points per strip, and the triangles of a strip in the two point orders the shapes use.
+const POINTS: usize = 5;
+const FAN: [u32; 9] = [0, 3, 2, 0, 1, 3, 1, 4, 3];
+const COLUMN: [u32; 12] = [0, 2, 1, 0, 3, 2, 4, 1, 2, 4, 2, 3];
+/// Where the first strip stands on the circle.
+const FIRST_TURN: f32 = -std::f32::consts::FRAC_PI_2;
+const FULL_TURN: f32 = 6.283_185_5;
+/// A pipe strip's random length (a share of the full one) and width.
+const PIPE_LENGTH: [f32; 2] = [0.5, 0.5];
+const PIPE_WIDTH: [f32; 2] = [0.7, 0.3];
+/// Colours of a ring strip's middle points: dark with alpha, and the inner colour with alpha, alternating by strip.
+const DARK_EVEN: u32 = 0xFF00_0000;
+const INNER_EVEN: u32 = 0x4000_0000;
+const DARK_ODD: u32 = 0x8000_0000;
+const INNER_ODD: u32 = 0xFF00_0000;
+/// The alpha a pipe strip's outer and inner colours get.
+const PIPE_ALPHA: u32 = 0x8000_0000;
+const RGB: u32 = 0xFF_FFFF;
+
+/// Reads a shape's parameters field by field.
+struct Fields<'a> {
+    d: &'a [u8],
+    at: usize,
+}
+
+impl Fields<'_> {
+    fn u32(&mut self) -> Result<u32> {
+        let b = self.d.get(self.at..self.at + 4).context("effect data too short")?;
+        self.at += 4;
+        Ok(u32::from_le_bytes(b.try_into()?))
+    }
+    fn i32(&mut self) -> Result<i32> {
+        Ok(self.u32()? as i32)
+    }
+    fn f32(&mut self) -> Result<f32> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+    /// A byte in a four-byte slot.
+    fn byte(&mut self) -> Result<u8> {
+        Ok(self.u32()? as u8)
+    }
+    fn pos(&mut self) -> Result<V3> {
+        let p = [self.f32()?, self.f32()?, self.f32()?];
+        self.f32()?;
+        Ok(p)
+    }
+}
+
+/// The settings every shape shares: strips, whether they start again, their life and the wait before they do.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Strips {
+    number: u32,
+    repeat: bool,
+    life: i32,
+    interval: u32,
+}
+
+/// A ring: strips standing on a circle, leaning out by `spread`, growing to `length` over `grow_time` ticks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RingParams {
+    strips: Strips,
+    grow_time: i32,
+    color_in: u32,
+    color_out: u32,
+    width_in: f32,
+    width_out: f32,
+    radius: f32,
+    length: f32,
+    spread: f32,
+    turn: f32,
+    blend: u32,
+}
+
+impl RingParams {
+    pub fn parse(d: &[u8], at: usize) -> Result<Self> {
+        let mut f = Fields { d, at };
+        f.pos()?;
+        let (number, repeat, life) = (f.u32()?, f.byte()? != 0, f.i32()?);
+        let grow_time = f.i32()?;
+        let interval = f.u32()?;
+        Ok(Self {
+            strips: Strips { number, repeat, life, interval },
+            grow_time,
+            color_in: f.u32()?,
+            color_out: f.u32()?,
+            width_in: f.f32()?,
+            width_out: f.f32()?,
+            radius: f.f32()?,
+            length: f.f32()?,
+            spread: f.f32()?,
+            turn: f.f32()?,
+            blend: f.u32()?,
+        })
+    }
+}
+
+/// When a pipe or growing ring strip fades in and out (ticks; 0: not at all).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Fades {
+    fade_in: i32,
+    fade_out: i32,
+}
+
+/// A pipe: strips around a circle that rise by `rise` each tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PipeParams {
+    strips: Strips,
+    fades: Fades,
+    color_in: u32,
+    color_out: u32,
+    width_in: f32,
+    width_out: f32,
+    radius: f32,
+    length: f32,
+    spread: f32,
+    turn: f32,
+    rise: f32,
+    blend: u32,
+}
+
+impl PipeParams {
+    pub fn parse(d: &[u8], at: usize) -> Result<Self> {
+        let mut f = Fields { d, at };
+        f.pos()?;
+        let (number, repeat, life, interval) = (f.u32()?, f.byte()? != 0, f.i32()?, f.u32()?);
+        Ok(Self {
+            strips: Strips { number, repeat, life, interval },
+            fades: Fades { fade_in: f.i32()?, fade_out: f.i32()? },
+            color_in: f.u32()?,
+            color_out: f.u32()?,
+            width_in: f.f32()?,
+            width_out: f.f32()?,
+            radius: f.f32()?,
+            length: f.f32()?,
+            spread: f.f32()?,
+            turn: f.f32()?,
+            rise: f.f32()?,
+            blend: f.u32()?,
+        })
+    }
+}
+
+/// A growing ring: radius, widths, length and spread change from start to end over the strips' life.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GrowingRingParams {
+    strips: Strips,
+    fades: Fades,
+    color_in: u32,
+    color_out: u32,
+    width_in: f32,
+    width_out: f32,
+    radius: [f32; 2],
+    length: [f32; 2],
+    spread: [f32; 2],
+    turn: f32,
+    blend: u32,
+}
+
+impl GrowingRingParams {
+    pub fn parse(d: &[u8], at: usize) -> Result<Self> {
+        let mut f = Fields { d, at };
+        f.pos()?;
+        let (number, repeat, life, interval) = (f.u32()?, f.byte()? != 0, f.i32()?, f.u32()?);
+        Ok(Self {
+            strips: Strips { number, repeat, life, interval },
+            fades: Fades { fade_in: f.i32()?, fade_out: f.i32()? },
+            color_in: f.u32()?,
+            color_out: f.u32()?,
+            width_in: f.f32()?,
+            width_out: f.f32()?,
+            radius: [f.f32()?, f.f32()?],
+            length: [f.f32()?, f.f32()?],
+            spread: [f.f32()?, f.f32()?],
+            turn: f.f32()?,
+            blend: f.u32()?,
+        })
+    }
+}
+
+/// One strip: its colour, age (negative while it waits), turn on the circle and its own sizes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Strip {
+    color: u32,
+    frame: i32,
+    turn: f32,
+    length: f32,
+    length_max: f32,
+    width_in: f32,
+    width_out: f32,
+    rise: f32,
+    spread: f32,
+}
+
+/// Strips spread evenly on the circle, each waiting a random part of the interval (0 counts as 1).
+fn new_strips(s: &mut Strips, rng: &mut Rng) -> Vec<Strip> {
+    s.interval = s.interval.max(1);
+    let step = FULL_TURN / s.number as f32;
+    let mut turn = FIRST_TURN;
+    (0..s.number)
+        .map(|_| {
+            let frame = (rng.next_u32() % s.interval).wrapping_neg() as i32;
+            let strip = Strip { frame, turn, ..Strip::default() };
+            turn += step;
+            strip
+        })
+        .collect()
+}
+
+/// A strip past its life starts again after a random wait, if the shape repeats.
+fn restart(strip: &mut Strip, s: &Strips, rng: &mut Rng) {
+    if s.repeat {
+        strip.frame = -1 - (rng.next_u32() % s.interval) as i32;
+    }
+}
+
+/// How much of a strip shows at its age: rising over `fade_in` ticks, falling over the last `fade_out`.
+fn fade_rate(frame: i32, life: i32, f: Fades) -> f32 {
+    if frame < f.fade_in && f.fade_in != 0 {
+        frame as f32 / f.fade_in as f32
+    } else if f.fade_out < life - frame || f.fade_out == 0 {
+        1.0
+    } else {
+        (life - frame) as f32 / f.fade_out as f32
+    }
+}
+
+/// The way out from the centre at `turn`, and the way a strip leans out by `spread`.
+fn ways(turn: f32, spread: f32) -> (V3, V3) {
+    let c = [cos(turn), 0.0, sin(turn)];
+    (c, normalized([c[0] * spread, spread - 1.0, c[2] * spread]))
+}
+
+/// The colours of a ring strip's five points.
+fn ring_colors(number: usize, color: u32, color_in: u32, color_out: u32) -> [u32; POINTS] {
+    let (out, inner) = (color_out & RGB, color_in & RGB);
+    let (dark, inner) =
+        if number & 1 == 0 { (DARK_EVEN, inner | INNER_EVEN) } else { (DARK_ODD, inner | INNER_ODD) };
+    let m = |c| color_multiply(c, color);
+    [m(out), m(out), m(dark), m(inner), m(dark)]
+}
+
+/// The points and colours drawn this tick, made into a mesh at `pos` scaled by `scale`.
+#[derive(Default)]
+struct Points {
+    positions: Vec<V3>,
+    colors: Vec<u32>,
+}
+
+impl Points {
+    fn mesh(self, pos: V3, scale: f32, blend: u32, order: &[u32]) -> Option<EffectMesh> {
+        if self.positions.is_empty() {
+            return None;
+        }
+        let strips = self.positions.len() / POINTS;
+        let tint = channels(SHAPE_COLOR).map(|c| c / 128.0);
+        Some(EffectMesh {
+            material: blend as u16,
+            positions: self.positions.iter().map(|p| add(scaled(*p, scale), pos)).collect(),
+            colors: self
+                .colors
+                .iter()
+                .map(|&c| {
+                    let c = channels(c);
+                    [
+                        c[0] / 255.0 * tint[0],
+                        c[1] / 255.0 * tint[1],
+                        c[2] / 255.0 * tint[2],
+                        c[3] / 128.0 * tint[3],
+                    ]
+                })
+                .collect(),
+            indices: (0..strips as u32)
+                .flat_map(|s| order.iter().map(move |i| s * POINTS as u32 + i))
+                .collect(),
+        })
+    }
+}
+
+fn channels(c: u32) -> [f32; 4] {
+    std::array::from_fn(|i| (c >> (8 * i) & 0xFF) as f32)
+}
+
+/// A shape of flash polygons.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Flash {
+    Ring(RingParams),
+    Pipe(PipeParams),
+    GrowingRing { p: GrowingRingParams, frame: i32 },
+}
+
+/// A shape with its strips, placed at `pos`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlashShape {
+    shape: Flash,
+    strips: Vec<Strip>,
+    pub pos: V3,
+    pub color: u32,
+    scale: f32,
+}
+
+impl FlashShape {
+    pub fn new(mut shape: Flash, rng: &mut Rng) -> Self {
+        let s = match &mut shape {
+            Flash::Ring(p) => &mut p.strips,
+            Flash::Pipe(p) => &mut p.strips,
+            Flash::GrowingRing { p, .. } => &mut p.strips,
+        };
+        let strips = new_strips(s, rng);
+        Self { shape, strips, pos: [0.0; 3], color: SHAPE_COLOR, scale: SHAPE_SCALE }
+    }
+
+    /// One tick: the strips age, and those alive are drawn.
+    pub fn draw(&mut self, rng: &mut Rng) -> Option<EffectMesh> {
+        match self.shape.clone() {
+            Flash::Ring(p) => self.draw_ring(&p, rng),
+            Flash::Pipe(p) => self.draw_pipe(&p, rng),
+            Flash::GrowingRing { p, frame } => self.draw_growing_ring(&p, frame, rng),
+        }
+    }
+
+    fn draw_ring(&mut self, p: &RingParams, rng: &mut Rng) -> Option<EffectMesh> {
+        let s = &p.strips;
+        let mut out = Points::default();
+        for (n, strip) in self.strips.iter_mut().enumerate() {
+            let frame = strip.frame;
+            if frame == 0 {
+                strip.length_max = p.length;
+                strip.length = if p.grow_time == 0 { p.length } else { 0.0 };
+                strip.color = STRIP_COLOR;
+            } else if frame < s.life {
+                if frame > 0 {
+                    let grown = frame as f32 * p.length / p.grow_time as f32;
+                    strip.length = if p.grow_time == 0 || p.length < grown { p.length } else { grown };
+                    strip.turn += p.turn;
+                    let (c, lean) = ways(strip.turn, p.spread);
+                    let side = normalized(cross(c, lean));
+                    let share = strip.length / strip.length_max;
+                    let (inner, outer) =
+                        (scaled(side, p.width_in * share), scaled(side, p.width_out * share));
+                    let base = scaled(c, p.radius);
+                    let end = add(base, scaled(lean, strip.length));
+                    out.positions.extend([
+                        add(end, outer),
+                        sub(end, outer),
+                        add(base, inner),
+                        base,
+                        sub(base, inner),
+                    ]);
+                    let half = s.life >> 1;
+                    let t = if half <= frame { s.life - frame } else { frame };
+                    let color = color_blend(0, strip.color, t as f32 / half as f32);
+                    let color = color_multiply(color, self.color);
+                    out.colors.extend(ring_colors(n, color, p.color_in, p.color_out));
+                }
+            } else {
+                restart(strip, s, rng);
+            }
+            strip.frame += 1;
+        }
+        out.mesh(self.pos, self.scale, p.blend, &FAN)
+    }
+
+    fn draw_pipe(&mut self, p: &PipeParams, rng: &mut Rng) -> Option<EffectMesh> {
+        let s = &p.strips;
+        let mut out = Points::default();
+        for strip in &mut self.strips {
+            let frame = strip.frame;
+            if frame == 0 {
+                strip.color = STRIP_COLOR;
+                strip.length = (rng.next_f32() * PIPE_LENGTH[0] + PIPE_LENGTH[1]) * p.length;
+                let k = rng.next_f32() * PIPE_WIDTH[0] + PIPE_WIDTH[1];
+                (strip.width_in, strip.width_out, strip.rise) = (k * p.width_in, k * p.width_out, 0.0);
+            } else if frame < s.life {
+                if frame > 0 {
+                    strip.turn += p.turn;
+                    let (c, lean) = ways(strip.turn, p.spread);
+                    let side = normalized(cross(c, lean));
+                    let width = scaled(side, strip.width_in);
+                    let base = scaled(c, p.radius);
+                    let middle = add(base, scaled(lean, strip.rise));
+                    out.positions.extend([
+                        add(base, scaled(lean, strip.length + strip.rise)),
+                        add(middle, width),
+                        middle,
+                        sub(middle, width),
+                        add(base, scaled(lean, strip.rise - strip.length)),
+                    ]);
+                    strip.rise += p.rise;
+                    let color = color_blend(0, strip.color, fade_rate(strip.frame, s.life, p.fades));
+                    let color = color_multiply(color, self.color);
+                    let (outer, inner) = (p.color_out & RGB, p.color_in & RGB);
+                    let m = |c| color_multiply(c, color);
+                    let edge = m(outer | PIPE_ALPHA);
+                    out.colors.extend([edge, m(outer), m(inner | PIPE_ALPHA), m(outer), edge]);
+                }
+            } else {
+                restart(strip, s, rng);
+            }
+            strip.frame += 1;
+        }
+        out.mesh(self.pos, self.scale, p.blend, &COLUMN)
+    }
+
+    fn draw_growing_ring(&mut self, p: &GrowingRingParams, frame: i32, rng: &mut Rng) -> Option<EffectMesh> {
+        let s = &p.strips;
+        let t = if s.life < 1 { 1.0 } else { frame as f32 / s.life as f32 };
+        let lerp = |v: [f32; 2]| (v[1] - v[0]) * t + v[0];
+        let radius = lerp(p.radius);
+        let k = if p.radius[0] > 0.0 { p.radius[1] / p.radius[0] } else { p.radius[1] };
+        let width_in = (p.width_in * k - p.width_in) * t + p.width_in;
+        let width_out = (p.width_out * k - p.width_out) * t + p.width_out;
+        let length = lerp(p.length);
+        let mut out = Points::default();
+        for (n, strip) in self.strips.iter_mut().enumerate() {
+            let age = strip.frame;
+            if age == 0 {
+                strip.spread = p.spread[0];
+                strip.color = STRIP_COLOR;
+            } else if age < s.life {
+                if age > 0 {
+                    strip.spread = age as f32 / s.life as f32 * (p.spread[1] - p.spread[0]) + p.spread[0];
+                    strip.turn += p.turn;
+                    let (c, lean) = ways(strip.turn, strip.spread);
+                    let side = normalized(cross(c, lean));
+                    let (inner, outer) = (scaled(side, width_in), scaled(side, width_out));
+                    let base = scaled(c, radius);
+                    let end = add(base, scaled(lean, length));
+                    out.positions.extend([
+                        add(end, outer),
+                        sub(end, outer),
+                        add(base, inner),
+                        base,
+                        sub(base, inner),
+                    ]);
+                    let color = color_blend(0, strip.color, fade_rate(age, s.life, p.fades));
+                    let color = color_multiply(color, self.color);
+                    out.colors.extend(ring_colors(n, color, p.color_in, p.color_out));
+                }
+            } else {
+                restart(strip, s, rng);
+            }
+            strip.frame += 1;
+        }
+        // The shape's own age starts again when it reaches the strips' life.
+        let next = if frame != s.life { frame + 1 } else { 0 };
+        self.shape = Flash::GrowingRing { p: *p, frame: next };
+        out.mesh(self.pos, self.scale, p.blend, &FAN)
+    }
+}
+
+/// The shape of procedure `kind` whose parameters start at `at`, if it is one of the flash shapes.
+pub fn parse(kind: u32, d: &[u8], at: usize) -> Option<Result<Flash>> {
+    Some(match kind {
+        RING => RingParams::parse(d, at).map(Flash::Ring),
+        PIPE => PipeParams::parse(d, at).map(Flash::Pipe),
+        GROWING_RING => GrowingRingParams::parse(d, at).map(|p| Flash::GrowingRing { p, frame: 0 }),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ring() -> RingParams {
+        RingParams {
+            strips: Strips { number: 4, repeat: false, life: 10, interval: 0 },
+            grow_time: 0,
+            color_in: 0x802A_3632,
+            color_out: 0x8000_0000,
+            width_in: 0.0,
+            width_out: 100.0,
+            radius: 0.0,
+            length: 130.0,
+            spread: 0.99,
+            turn: 0.0,
+            blend: 3,
+        }
+    }
+
+    #[test]
+    fn rings_start_waiting_and_draw_strips_of_five_points() {
+        // Interval 0 counts as 1: every strip starts at once.
+        let mut shape = FlashShape::new(Flash::Ring(ring()), &mut Rng::seeded(1));
+        assert!(shape.strips.iter().all(|s| s.frame == 0));
+        assert!((shape.strips[1].turn - (FIRST_TURN + FULL_TURN / 4.0)).abs() < 1e-6);
+        let mut rng = Rng::seeded(2);
+        assert_eq!(shape.draw(&mut rng), None);
+        shape.pos = [10.0, 20.0, 30.0];
+        let m = shape.draw(&mut rng).unwrap();
+        assert_eq!((m.positions.len(), m.indices.len(), m.material), (20, 36, 3));
+        // The base point of the first strip (turned to -z) stands at the centre; the strip reaches out and up.
+        assert_eq!(m.positions[3], [10.0, 20.0, 30.0]);
+        assert!(m.positions[0][1] < 20.0);
+        // Faded in by 1 of half the life (alpha 0x80 / 5), then times the inner point's own alpha 0x40.
+        let faded = color_multiply(color_blend(0, STRIP_COLOR, 0.2), SHAPE_COLOR);
+        let inner = color_multiply(0x2A_3632 | INNER_EVEN, faded);
+        assert_eq!(faded >> 24, 25);
+        assert!((m.colors[3][3] - (inner >> 24) as f32 / 128.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn strips_past_life_stop_unless_they_repeat() {
+        let mut p = ring();
+        p.strips.life = 2;
+        let mut shape = FlashShape::new(Flash::Ring(p), &mut Rng::seeded(1));
+        let mut rng = Rng::seeded(3);
+        shape.draw(&mut rng);
+        assert!(shape.draw(&mut rng).is_some());
+        assert_eq!(shape.draw(&mut rng), None);
+        assert_eq!(shape.draw(&mut rng), None);
+    }
+
+    #[test]
+    fn pipes_rise_and_growing_rings_grow() {
+        let pipe = PipeParams {
+            strips: Strips { number: 2, repeat: false, life: 15, interval: 0 },
+            fades: Fades { fade_in: 5, fade_out: 5 },
+            color_in: 0x8028_0A0A,
+            color_out: 0x8007_0003,
+            width_in: 130.0,
+            width_out: 100.0,
+            radius: 80.0,
+            length: 500.0,
+            spread: 0.0,
+            turn: 0.0,
+            rise: -45.0,
+            blend: 2,
+        };
+        let mut shape = FlashShape::new(Flash::Pipe(pipe), &mut Rng::seeded(1));
+        let mut rng = Rng::seeded(4);
+        shape.draw(&mut rng);
+        let a = shape.draw(&mut rng).unwrap();
+        let b = shape.draw(&mut rng).unwrap();
+        // Spread 0 leans straight up (y down): the middle point rises by the rise each tick.
+        assert!(
+            (a.positions[2][1] - b.positions[2][1] + 45.0).abs() < 1e-3,
+            "{:?}",
+            (a.positions[2], b.positions[2])
+        );
+        assert_eq!(a.indices.len(), 24);
+
+        let grow = GrowingRingParams {
+            strips: Strips { number: 3, repeat: false, life: 20, interval: 0 },
+            fades: Fades { fade_in: 0, fade_out: 20 },
+            color_in: 0x8028_0A08,
+            color_out: 0x8007_0008,
+            width_in: 60.0,
+            width_out: 80.0,
+            radius: [70.0, 120.0],
+            length: [150.0, 300.0],
+            spread: [0.01, 0.75],
+            turn: 0.1,
+            blend: 2,
+        };
+        let mut shape = FlashShape::new(Flash::GrowingRing { p: grow, frame: 0 }, &mut Rng::seeded(1));
+        for _ in 0..21 {
+            shape.draw(&mut rng);
+        }
+        // The shape's age goes back to 0 once it reaches the life.
+        let Flash::GrowingRing { frame, .. } = shape.shape else { unreachable!() };
+        assert_eq!(frame, 0);
+    }
+}

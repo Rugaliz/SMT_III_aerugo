@@ -31,9 +31,45 @@ pub struct Area {
     /// The script procedure it starts, and the process running it.
     pub script: Option<String>,
     pub process: Option<ProcessId>,
+    /// The treasure number of a treasure box's area.
+    pub treasure: Option<u32>,
+    /// The block of the person a talk area stands around (its bit set: the area does nothing).
+    pub person: Option<i32>,
     /// The way a wall was last walked through.
     crossed: i32,
     shape: Shape,
+}
+
+impl Area {
+    /// A ball-shaped area around `centre` that starts `script` (a treasure box's).
+    pub fn ball(name: &str, centre: Vec3, radius: f32, script: &str, treasure: u32) -> Self {
+        Self {
+            name: name.into(),
+            script: Some(script.into()),
+            process: None,
+            treasure: Some(treasure),
+            person: None,
+            crossed: 0,
+            shape: Shape::Ball(centre, radius),
+        }
+    }
+
+    pub fn is_ball(&self) -> bool {
+        matches!(self.shape, Shape::Ball(..))
+    }
+
+    /// The ball-shaped area around a person that starts their talk `script`.
+    pub fn person(name: &str, centre: Vec3, radius: f32, script: &str, block: i32) -> Self {
+        Self {
+            name: name.into(),
+            script: Some(script.into()),
+            process: None,
+            treasure: None,
+            person: Some(block),
+            crossed: 0,
+            shape: Shape::Ball(centre, radius),
+        }
+    }
 }
 
 /// What the player's step did at an area.
@@ -79,6 +115,8 @@ pub fn areas(objects: &FieldObjects) -> Vec<Area> {
             name: point.name.clone(),
             script: a.script.clone(),
             process: None,
+            treasure: None,
+            person: None,
             crossed: 0,
             shape: make(point, a.shape),
         })

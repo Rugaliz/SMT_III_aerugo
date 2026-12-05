@@ -4,7 +4,8 @@ pub mod cipher;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::global::{EVENT_FLAG_WORDS, GlobalWork, ITEMS, MAGATAMA, Moon};
+use crate::blocks::{self, Block, Blocks};
+use crate::global::{self, EVENT_FLAG_WORDS, GlobalWork, ITEMS, MAGATAMA, Moon, Unit};
 use crate::names::PEOPLE;
 use crate::script::GLOBAL_VARIABLES;
 
@@ -47,6 +48,10 @@ mod at {
     pub const ITEMS: usize = 7082;
     pub const MOON: usize = 2662;
     pub const MACCA: usize = 2682;
+    pub const UNITS: usize = 2694;
+    pub const BLOCKS: usize = 8026;
+    pub const TREASURE: usize = 50266;
+    pub const TREASURE_HIGH: usize = 50306;
     pub const SPELLS: usize = 2686;
     pub const DIGGING: usize = 50302;
     pub const MAGATAMA_WORN: usize = 7644;
@@ -58,6 +63,18 @@ mod at {
     pub const NICKNAME_COUNTS: usize = 8022;
     pub const SAVED_KIND: usize = 50298;
     pub const SAVED_TERMINAL: usize = 50300;
+}
+
+/// The party's stock: units and their bytes, and where a unit keeps its fields.
+const UNITS: usize = 16;
+const UNIT_BYTES: usize = 270;
+mod unit {
+    pub const FLAG: usize = 0;
+    pub const ID: usize = 4;
+    pub const STATS: usize = 22;
+    pub const SKILL_COUNT: usize = 48;
+    pub const SKILLS: usize = 52;
+    pub const SKILL_SLOTS: usize = 24;
 }
 
 /// Items a slot has counts of, and UTF-16 units a person's names and nickname have.
@@ -274,6 +291,35 @@ impl Slot {
             digging: i32_at(d, at::DIGGING),
         };
         (g.macca, g.spells) = (i32_at(d, at::MACCA), u32_at(d, at::SPELLS));
+        g.blocks = Blocks(
+            (0..blocks::FIELDS * blocks::AREAS)
+                .map(|i| Block::parse(&d[at::BLOCKS + i * blocks::BLOCK_BYTES..]))
+                .collect(),
+        );
+        g.treasure.copy_from_slice(&d[at::TREASURE..at::TREASURE + global::TREASURE_BYTES]);
+        g.treasure_high
+            .copy_from_slice(&d[at::TREASURE_HIGH..at::TREASURE_HIGH + global::TREASURE_HIGH_BYTES]);
+        g.party = (0..UNITS)
+            .map(|n| {
+                let u = at::UNITS + n * UNIT_BYTES;
+                let count =
+                    usize::try_from(i32_at(d, u + unit::SKILL_COUNT)).unwrap_or(0).min(unit::SKILL_SLOTS);
+                Unit {
+                    flag: u32_at(d, u + unit::FLAG),
+                    id: u16::from_le_bytes([d[u + unit::ID], d[u + unit::ID + 1]]),
+                    stats: std::array::from_fn(|i| d[u + unit::STATS + i] as i8),
+                    skills: (0..count).map(|i| i32_at(d, u + unit::SKILLS + 4 * i)).collect(),
+                }
+            })
+            .collect();
+        log::debug!(
+            "party: {:?}",
+            g.party
+                .iter()
+                .filter(|u| u.flag & 1 != 0)
+                .map(|u| (u.flag, u.id, u.stats, &u.skills))
+                .collect::<Vec<_>>()
+        );
         for who in 0..PEOPLE {
             let counts = [0, 1].map(|i| usize::from(d[at::NAME_COUNTS + who * 2 + i]));
             let units = units_at(d, at::NAMES + who * NAME_UNITS * 2, NAME_UNITS);

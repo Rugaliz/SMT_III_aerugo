@@ -7,6 +7,7 @@ pub mod generated;
 pub mod math;
 pub mod mesh;
 pub mod model;
+pub mod particles;
 
 pub use animator::Animator;
 pub use math::{Mat4, Quat, Vec3};

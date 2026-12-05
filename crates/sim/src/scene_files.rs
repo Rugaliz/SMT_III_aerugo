@@ -270,6 +270,10 @@ pub struct FieldObjects {
     /// The collision objects' faces, and the objects' names.
     pub collision: Vec<Vec<FieldFace>>,
     pub collision_names: Vec<String>,
+    /// Treasure boxes: the number of their point and their treasure number.
+    pub boxes: Vec<(usize, u32)>,
+    /// People: the number of their point, their kind and the script procedure talking to them starts.
+    pub people: Vec<(usize, u32, Option<String>)>,
 }
 
 const TABLE_COLLISION: u32 = 3;
@@ -279,8 +283,10 @@ const TABLE_PATHS: u32 = 9;
 const TABLE_POINTS: u32 = 10;
 const TABLE_LIGHTS: u32 = 12;
 const RECORD: usize = 0x24;
-/// Kinds of points: one with an area.
+/// Kinds of points: one with an area, and a treasure box.
 const POINT_AREA: u32 = 1;
+const POINT_BOX: u32 = 3;
+const POINT_PERSON: u32 = 2;
 const COLLISION_FACES: u32 = 0;
 const FACE: usize = 0x24;
 const FACE_CORNERS: usize = 0x0C;
@@ -363,6 +369,7 @@ impl FieldObjects {
         let mut out = Self { start_script, ..Self::default() };
         let mut events = Vec::new();
         let mut areas = Vec::new();
+        let mut people = Vec::new();
         for t in 0..tables {
             let o = at + 12 * t;
             let (kind, count, start) =
@@ -387,12 +394,24 @@ impl FieldObjects {
                         if let Some(a) = Self::area(d, r)? {
                             areas.push((out.points.len(), a));
                         }
+                        if let Some(b) = Self::treasure_box(d, r)? {
+                            out.boxes.push((out.points.len(), b));
+                        }
+                        if let Some((kind, event)) = Self::person(d, r)? {
+                            people.push((out.points.len(), kind, event));
+                        }
                         out.points.push(Self::placement(d, r)?);
                     }
                     k => log::debug!("field object table {k} is not ported"),
                 }
             }
         }
+        out.people = people
+            .into_iter()
+            .map(|(point, kind, event): (usize, u32, i32)| {
+                (point, kind, usize::try_from(event).ok().and_then(|e| events.get(e)).cloned())
+            })
+            .collect();
         out.areas = areas
             .into_iter()
             .map(|(point, (event, shape))| {
@@ -423,6 +442,24 @@ impl FieldObjects {
             }
         };
         Ok(Some((event, shape)))
+    }
+
+    /// The kind and event number of a point that places a person.
+    fn person(d: &[u8], r: usize) -> Result<Option<(u32, i32)>> {
+        let data = u32_at(d, r + 0x20)? as usize;
+        if data == 0 || u32_at(d, data)? != POINT_PERSON {
+            return Ok(None);
+        }
+        Ok(Some((u32_at(d, u32_at(d, data + 12)? as usize)?, u32_at(d, data + 4)? as i32)))
+    }
+
+    /// The treasure number of a point that places a box.
+    fn treasure_box(d: &[u8], r: usize) -> Result<Option<u32>> {
+        let data = u32_at(d, r + 0x20)? as usize;
+        if data == 0 || u32_at(d, data)? != POINT_BOX {
+            return Ok(None);
+        }
+        Ok(Some(u32_at(d, u32_at(d, data + 12)? as usize)?))
     }
 
     fn placement(d: &[u8], r: usize) -> Result<Placement> {

@@ -136,8 +136,14 @@ const LOOK_NAME: usize = 12;
 /// Lines with a flag, and lines with a message.
 pub const FLAG_LINES: usize = 4;
 pub const MESSAGE_LINES: usize = 20;
-/// Records for areas on the ground.
-const LOOK_AT_AREA: i16 = 1;
+/// Kinds of record: about a person (by the name of their point), about an area on the ground.
+pub const LOOK_AT_PERSON: i16 = 0;
+pub const LOOK_AT_AREA: i16 = 1;
+/// Packs of names that share a record: their number, and the names of each.
+const PACKS: usize = 8;
+const PACK_MEMBERS: usize = 5;
+const PACK_BYTES: usize = 4 + PACK_MEMBERS * PACK_MEMBER_BYTES;
+const PACK_MEMBER_BYTES: usize = 16;
 
 /// A line that branches on an event flag (0: none): where to go when it is clear and set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -161,6 +167,8 @@ pub struct MessageLine {
 /// What is said and done at a place of a field.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Look {
+    /// Its kind (a person's, an area's; others are unused).
+    pub kind: i16,
     pub area: i32,
     pub action: u8,
     /// The area on the ground it is about.
@@ -200,11 +208,29 @@ pub fn parse_views(d: &[u8]) -> Result<(Vec<LookView>, Vec<LookExtra>)> {
     Ok((views, extras.map(|r| std::array::from_fn(|i| int(r, i))).collect()))
 }
 
-/// The things to look at of a field that are areas on the ground.
+/// More names (with their area) that a record (by number, 0: none) is about.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LookPack {
+    pub record: i32,
+    pub names: Vec<(i32, String)>,
+}
+
+/// The packs of names of a field's things to look at.
+pub fn parse_look_packs(d: &[u8]) -> Result<Vec<LookPack>> {
+    ensure!(d.len() >= PACKS * PACK_BYTES, "look file too short");
+    let pack = |r: &[u8]| LookPack {
+        record: i32::from_le_bytes([r[0], r[1], r[2], r[3]]),
+        names: r[4..].chunks_exact(PACK_MEMBER_BYTES).map(|m| (i32::from(m[0]), name(&m[1..]))).collect(),
+    };
+    Ok(d.chunks_exact(PACK_BYTES).take(PACKS).map(pack).collect())
+}
+
+/// The things to look at of a field, by record number.
 pub fn parse_looks(d: &[u8]) -> Result<Vec<Look>> {
     ensure!(d.len() >= LOOKS_START + LOOKS * LOOK_BYTES, "look file too short");
     let records = d[LOOKS_START..].chunks_exact(LOOK_BYTES).take(LOOKS);
     let look = |r: &[u8]| Look {
+        kind: i16_at(r, 0),
         area: i32::from(r[2]),
         action: r[3],
         name: name(&r[4..4 + LOOK_NAME]),
@@ -224,7 +250,7 @@ pub fn parse_looks(d: &[u8]) -> Result<Vec<Look>> {
             }
         }),
     };
-    Ok(records.filter(|r| i16_at(r, 0) == LOOK_AT_AREA).map(look).collect())
+    Ok(records.map(look).collect())
 }
 
 /// A record of a field's sky table: the sky filter, the fog and the lights.
@@ -288,6 +314,34 @@ pub fn area_sky(f1: &[u8]) -> Result<i32> {
     int(int(0x1C)? as usize + 4)
 }
 
+/// The table of an area file holding its models, and the bytes of a record (its name's place at 8).
+const MODEL_TABLE: u32 = 2;
+const RECORD: usize = 0x24;
+
+/// The names of an area's models (`.f1`), in order.
+pub fn area_models(f1: &[u8]) -> Result<Vec<String>> {
+    let word = |o: usize| -> Result<u32> {
+        let b: [u8; 4] = f1.get(o..o + 4).context("area file too short")?.try_into()?;
+        Ok(u32::from_le_bytes(b))
+    };
+    let (tables, at) = (word(0x14)? as usize, word(0x18)? as usize);
+    let mut out = Vec::new();
+    for t in 0..tables {
+        let o = at + 12 * t;
+        if word(o)? != MODEL_TABLE {
+            continue;
+        }
+        let (count, start) = (word(o + 4)? as usize, word(o + 8)? as usize);
+        for i in 0..count {
+            let n = word(start + RECORD * i + 8)? as usize;
+            let s = f1.get(n..).context("model name out of range")?;
+            let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+            out.push(String::from_utf8_lossy(&s[..end]).into_owned());
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,15 +373,21 @@ mod tests {
         r[20..24].copy_from_slice(&[7, 0, 10, 11]);
         r[LOOK_BYTES - 14..LOOK_BYTES].copy_from_slice(&[1, 0, 5, 0, 1, 2, 3, 4, 8, 0, 9, 0, 6, 7]);
         let looks = parse_looks(&d).unwrap();
-        assert_eq!(looks.len(), 1);
-        let l = &looks[0];
-        assert_eq!((l.area, l.action, l.name.as_str()), (2, 3, "01d_06"));
+        assert_eq!(looks.len(), LOOKS);
+        let l = &looks[1];
+        assert_eq!((l.kind, l.area, l.action, l.name.as_str()), (LOOK_AT_AREA, 2, 3, "01d_06"));
         assert_eq!(l.flags[1], FlagLine { flag: 7, go: [10, 11] });
         assert_eq!(
             l.messages[MESSAGE_LINES - 1],
             MessageLine { kind: 1, message: 5, go: [1, 2, 3, 4], flags: [8, 9], view: 6, extra: 7 }
         );
         assert!(parse_looks(&d[1..]).is_err());
+        // A pack of names for record 6.
+        d[PACK_BYTES..PACK_BYTES + 4].copy_from_slice(&[6, 0, 0, 0]);
+        d[PACK_BYTES + 4..PACK_BYTES + 13].copy_from_slice(b"\x0501npc_01");
+        let packs = parse_look_packs(&d).unwrap();
+        assert_eq!(packs.len(), PACKS);
+        assert_eq!((packs[1].record, &packs[1].names[0]), (6, &(5, "01npc_01".to_string())));
     }
 
     #[test]

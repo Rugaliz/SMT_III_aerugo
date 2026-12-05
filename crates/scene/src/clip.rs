@@ -250,6 +250,16 @@ impl FloatCurve {
         let (first, last) = (self.keys.first()?, self.keys.last()?);
         let len = last[0] - first[0];
         let t = if len > 0.0 { first[0] + elapsed.rem_euclid(len) } else { first[0] };
+        self.between(t)
+    }
+
+    /// The value at `t`, held at the ends rather than looping.
+    pub fn clamped(&self, t: f32) -> Option<f32> {
+        let (first, last) = (self.keys.first()?, self.keys.last()?);
+        self.between(t.clamp(first[0], last[0]))
+    }
+
+    fn between(&self, t: f32) -> Option<f32> {
         let i = self.keys.partition_point(|k| k[0] <= t).saturating_sub(1);
         let a = &self.keys[i];
         let Some(b) = self.keys.get(i + 1) else { return Some(a[1]) };

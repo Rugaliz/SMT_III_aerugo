@@ -11,6 +11,7 @@ use crate::animator::{Animator, Controller, Target};
 use crate::clip::{Clip, FloatCurve, crc32};
 use crate::math::{Mat4, Quat, Vec3};
 use crate::mesh::Mesh;
+use crate::particles::{ParticleState, ParticleSystem};
 
 /// A texture asset: the serialized file holding it and its id there.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -21,6 +22,8 @@ pub struct TextureRef {
 
 /// Render queue of materials that do not set one.
 const GEOMETRY_QUEUE: i32 = 2000;
+/// Shader queue tags and their numbers.
+const QUEUES: [(&str, i32); 2] = [("Geometry", GEOMETRY_QUEUE), ("Transparent", 3000)];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Material {
@@ -34,6 +37,8 @@ pub struct Material {
     colors: HashMap<String, [f32; 4]>,
     /// Texture, scale and offset by property.
     pub textures: HashMap<String, (TextureRef, [f32; 4])>,
+    /// The shader's name (read for particle materials only).
+    pub shader: String,
 }
 
 /// The kind of surface a material says it is, when it is not its shader's.
@@ -87,6 +92,8 @@ pub struct Node {
     pub layer: u32,
     /// Textures shown one after another.
     pub flip_images: Vec<TextureRef>,
+    /// A particle system it runs.
+    pub particles: Option<Rc<ParticleSystem>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -253,6 +260,7 @@ impl Loader<'_> {
             material_curves: Vec::new(),
             layer: go["m_Layer"].as_u64().unwrap_or(0) as u32,
             flip_images: Vec::new(),
+            particles: None,
         });
         let mesh_id = components
             .iter()
@@ -269,6 +277,10 @@ impl Loader<'_> {
                 }
                 _ => {}
             }
+        }
+        let component = |name: &str| components.iter().find(|(_, (c, _))| c == name).map(|(_, (_, v))| v);
+        if let (Some(ps), Some(r)) = (component("ParticleSystem"), component("ParticleSystemRenderer")) {
+            self.particles(at, ps, r)?;
         }
         for c in list(&t["m_Children"]) {
             let Some(child) = local(c) else { continue };
@@ -307,6 +319,45 @@ impl Loader<'_> {
         let shape_weights =
             list(&v["m_BlendShapeWeights"]).iter().map(|w| w.as_f64().unwrap_or(0.0) as f32).collect();
         self.model.nodes[at].renderer = Some(Renderer { mesh, materials, bones: Vec::new(), shape_weights });
+        Ok(())
+    }
+
+    /// A particle system and its renderer (those that use what is not supported are left out, with a warning).
+    fn particles(&mut self, at: usize, ps: &Value, renderer: &Value) -> Result<()> {
+        if !(renderer["m_Enabled"].as_bool().unwrap_or(false) || renderer["m_Enabled"].as_u64() == Some(1)) {
+            return Ok(());
+        }
+        let name = self.model.nodes[at].name.clone();
+        let mut system = match ParticleSystem::load(ps, renderer) {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("particle system {name}: {e:#} is not supported");
+                return Ok(());
+            }
+        };
+        let Some(m) = list(&renderer["m_Materials"]).first() else { return Ok(()) };
+        system.material = self.material(m)?;
+        if let Some(id) = local(m) {
+            let (_, mv) = self.read(id)?;
+            if let Some(sid) = local(&mv["m_Shader"]) {
+                let (_, sv) = self.read(sid)?;
+                let form = &sv["m_ParsedForm"];
+                let shader = form["m_Name"].as_str().unwrap_or("").to_string();
+                let material = &mut self.model.materials[system.material];
+                material.shader = shader;
+                // A material without a queue of its own takes its shader's.
+                if mv["m_CustomRenderQueue"].as_i64().unwrap_or(-1) < 0 {
+                    let pass = &form["m_SubShaders"][0]["m_Passes"][0]["m_State"]["m_Tags"]["tags"];
+                    let tags = list(pass).iter().chain(list(&form["m_SubShaders"][0]["m_Tags"]["tags"]));
+                    let queue = tags.filter(|t| t["first"] == "QUEUE").find_map(|t| t["second"].as_str());
+                    match queue.and_then(|q| QUEUES.iter().find(|n| n.0 == q)) {
+                        Some(&(_, q)) => material.queue = q,
+                        None => log::warn!("particle shader queue {queue:?} is not supported"),
+                    }
+                }
+            }
+        }
+        self.model.nodes[at].particles = Some(Rc::new(system));
         Ok(())
     }
 
@@ -424,6 +475,8 @@ pub struct ModelInstance {
     /// Object transforms (position, rotation, scale) and activity.
     pub locals: Vec<(Vec3, Quat, Vec3)>,
     pub node_active: Vec<bool>,
+    /// Objects drawn see-through with an alpha (and what hangs from them).
+    pub node_alpha: Vec<Option<f32>>,
     pub materials: Vec<Material>,
     /// Blend shape weights per object.
     pub shapes: Vec<Vec<f32>>,
@@ -434,6 +487,8 @@ pub struct ModelInstance {
     shown_for: f32,
     /// Placement of the whole instance; its root object's own transform when not set.
     pub root: Option<(Vec3, Quat, Vec3)>,
+    /// The particles of each object that runs a particle system.
+    pub particles: Vec<Option<ParticleState>>,
 }
 
 impl ModelInstance {
@@ -452,6 +507,7 @@ impl ModelInstance {
             active: true,
             locals: model.nodes.iter().map(|n| (n.position, n.rotation, n.scale)).collect(),
             node_active: model.nodes.iter().map(|n| n.active).collect(),
+            node_alpha: vec![None; model.nodes.len()],
             materials: model.materials.clone(),
             shapes: model
                 .nodes
@@ -467,6 +523,11 @@ impl ModelInstance {
             paths,
             shown_for: 0.0,
             root: None,
+            particles: model
+                .nodes
+                .iter()
+                .map(|n| n.particles.as_ref().map(|_| ParticleState::default()))
+                .collect(),
             model,
         }
     }
@@ -486,6 +547,13 @@ impl ModelInstance {
         }
         self.animators = animators;
         let model = self.model.clone();
+        for (i, n) in model.nodes.iter().enumerate() {
+            if let (Some(s), Some(state)) = (&n.particles, &mut self.particles[i])
+                && self.node_active[i]
+            {
+                state.step(s, dt);
+            }
+        }
         for n in &model.nodes {
             let Some(r) = &n.renderer else { continue };
             for (name, curve) in &n.material_curves {

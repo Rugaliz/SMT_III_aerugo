@@ -4,7 +4,10 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use crate::blocks;
 use crate::cut;
+use crate::demon_search;
+use crate::effects;
 use crate::fade::FadeHost;
 use crate::field::{self, FieldHost};
 use crate::global::{GlobalHost, MOON_MOVES};
@@ -60,8 +63,6 @@ mod cmd {
     pub const RESET_CAMERA: u16 = 164;
     pub const WAIT_UNIT: u16 = 73;
     pub const PLAYER: u16 = 104;
-    pub const SHOW_PART: u16 = 259;
-    pub const HIDE_PART: u16 = 260;
     pub const PAD_OFF: u16 = 96;
     pub const PAD_ON: u16 = 97;
     pub const ENCOUNTERS_ON: u16 = 110;
@@ -95,6 +96,27 @@ mod cmd {
     pub const PLACE_TITLE: u16 = 496;
     pub const PLACE_TITLE_NOW: u16 = 538;
     pub const FIELD_SOUND: u16 = 532;
+    pub const DEMON_SEARCH: u16 = 543;
+    pub const PERSON_CAMERA: u16 = 501;
+    pub const EVERYONE_TALKS: u16 = 536;
+    pub const TREASURE: u16 = 276;
+    pub const TAKE_TREASURE: u16 = 277;
+    pub const TREASURE_TAKEN: u16 = 278;
+    pub const TREASURE_CHANCE: u16 = 498;
+    pub const MODEL_ON: u16 = 259;
+    pub const MODEL_OFF: u16 = 260;
+    pub const ANIMATION_ON: u16 = 261;
+    pub const ANIMATION_OFF: u16 = 262;
+    pub const COLLISION_ON: u16 = 263;
+    pub const COLLISION_OFF: u16 = 264;
+    pub const EFFECTS_ON: u16 = 265;
+    pub const EFFECTS_OFF: u16 = 266;
+    pub const EFFECT_ANIMATION_ON: u16 = 267;
+    pub const EFFECT_ANIMATION_OFF: u16 = 268;
+    pub const EFFECT_ANIMATION: u16 = 269;
+    pub const PEOPLE_ON: u16 = 270;
+    pub const PEOPLE_OFF: u16 = 271;
+    pub const PATH_END: u16 = 272;
     pub const FIELD_SOUND_STOP: u16 = 533;
     pub const WAIT: u16 = 14;
     pub const FADE_IN: u16 = 15;
@@ -105,6 +127,8 @@ mod cmd {
     pub const SELECT_CAMERA: u16 = 18;
     pub const MOVE_CAMERA: u16 = 19;
     pub const SET_SKY: u16 = 20;
+    pub const QUAKE_ON: u16 = 171;
+    pub const QUAKE_OFF: u16 = 172;
     pub const REMOVE_UNIT: u16 = 22;
     pub const BLURS_OFF: u16 = 67;
     pub const SCREEN_BLUR: u16 = 189;
@@ -176,6 +200,10 @@ mod cmd {
     pub const PARTICLES: u16 = 203;
     pub const PARTICLES_AT: u16 = 157;
     pub const PARTICLES_ON: u16 = 158;
+    pub const EFFECT_REMOVE: u16 = 155;
+    pub const EFFECT_FILE: u16 = 205;
+    pub const EFFECT_FILE_START: u16 = 206;
+    pub const EFFECT_FILE_OF_PACK: u16 = 208;
     pub const FLAG_CLEAR: u16 = 9;
     pub const PLAY_MUSIC_NUMBER: u16 = 12;
     pub const RUMBLE: u16 = 26;
@@ -222,6 +250,13 @@ mod cmd {
 const FADED_IN_MUSIC: i32 = 0x46_0002;
 const MUSIC_FADE_IN: f32 = 2.0;
 /// The flag-check command reads a configuration bit instead of an event flag for this flag number.
+/// Effect files scripts load by path: their bundle and the folder their paths start in.
+const EFFECT_FILES_BUNDLE: &str = "f_bin";
+const EFFECT_FILES_FOLDER: &str = "dds3data";
+/// An effect file placed by path is not turned.
+const IDENTITY: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+/// The last cut an effect file can start.
+const LAST_EFFECT_CUT: i32 = 2;
 const CONFIG_FLAG: i32 = 0xAF2;
 /// That configuration bit.
 const CONFIG_FLAG_BIT: u32 = 9;
@@ -338,6 +373,13 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
         v
     }
 
+    /// The field and area a block command names (0: the current ones; areas from 1).
+    fn block_place(&mut self, work: &mut ScriptWork) -> (i32, i32) {
+        let (field, area) = (work.int_arg(self, 0), work.int_arg(self, 1));
+        let f = self.ctx.field();
+        (if field == 0 { f.field } else { field }, if area == 0 { f.area } else { area })
+    }
+
     /// Commands of the 3D scene. False when `index` is none of them.
     fn scene_command(&mut self, index: u16, work: &mut ScriptWork) -> bool {
         let mut i = [0; 6];
@@ -427,6 +469,9 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
                 let gradual = self.ctx.field().gradual_sky();
                 self.ctx.scene().set_sky(i[0], i[1], i[2], gradual);
             }
+            // Ticks (0: until stopped), range (0: stop).
+            cmd::QUAKE_ON => self.ctx.scene().quake.set(i[0], i[1]),
+            cmd::QUAKE_OFF => self.ctx.scene().quake.stop(),
             // Ticks, alpha (at most a byte either way).
             cmd::SKY_ALPHA => {
                 let downloaded = self.ctx.global().downloaded_story();
@@ -570,6 +615,51 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
             }
             // Particle effects run from the start; turning their loop on changes nothing.
             cmd::PARTICLES_ON => true,
+            cmd::EFFECT_REMOVE => {
+                let n = work.int_arg(self, 0);
+                self.ctx.scene().remove_effect_object(n);
+                true
+            }
+            // A path under the game's data, in the field files' bundle.
+            cmd::EFFECT_FILE => {
+                let path = String::from_utf8_lossy(work.str_arg(0)).trim_end_matches('\0').to_string();
+                let data =
+                    self.ctx.scene_file(EFFECT_FILES_BUNDLE, &format!("{EFFECT_FILES_FOLDER}{path}.bytes"));
+                let n = match data {
+                    Some(d) => self.ctx.scene().add_script_effect(&path, d, IDENTITY),
+                    None => {
+                        log::warn!("effect file {path} not found");
+                        0
+                    }
+                };
+                work.set_return(n);
+                true
+            }
+            // Event, item of its pack. (The original also sets up the pack's sprite pictures, and the sprites' alpha
+            // for two items of event 0x2D3; sprite parts are not ported.)
+            cmd::EFFECT_FILE_OF_PACK => {
+                let (event, id) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                let n = match self.ctx.scene().pack_item(event, id) {
+                    Some(d) => self.ctx.scene().add_script_effect(&format!("{event}/{id}"), d, [0.0; 4]),
+                    None => {
+                        log::warn!("event {event} has no item {id} for an effect file");
+                        0
+                    }
+                };
+                work.set_return(n);
+                true
+            }
+            // Effect, cut (0 to 2).
+            cmd::EFFECT_FILE_START => {
+                let (n, cut) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                if !(0..=LAST_EFFECT_CUT).contains(&cut) {
+                    log::warn!("effect {n}: no cut {cut}");
+                    return true;
+                }
+                let alpha = effects::band_alpha(self.ctx.global().flag(effects::OPAQUE_BANDS));
+                self.ctx.scene().start_script_effect(n, cut as u8, alpha);
+                true
+            }
             cmd::IGNORE_CONFIG => {
                 if handle >= 0 {
                     let on = work.int_arg(self, 0) != 0;
@@ -840,7 +930,18 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 true
             }
             cmd::RESET_CAMERA => {
+                self.ctx.field().talk.person_camera = None;
                 field::reset_camera(self.ctx);
+                true
+            }
+            cmd::PERSON_CAMERA => {
+                let name = String::from_utf8_lossy(work.str_arg(0)).trim_end_matches('\0').to_string();
+                self.ctx.field().talk.person_camera = Some(name);
+                true
+            }
+            cmd::EVERYONE_TALKS => {
+                let on = work.int_arg(self, 0) != 0;
+                self.ctx.field().talk.forced = on;
                 true
             }
             cmd::PLACE_TITLE => {
@@ -863,17 +964,6 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
             cmd::WAIT_UNIT => {
                 let unit = work.int_arg(self, 0);
                 self.ctx.scene().unit_rests(unit)
-            }
-            cmd::SHOW_PART | cmd::HIDE_PART => {
-                let name = String::from_utf8_lossy(work.str_arg(2)).trim_end_matches('\0').to_string();
-                let (field, area) = (work.int_arg(self, 0), work.int_arg(self, 1));
-                if field != 0 || area != 0 {
-                    log::warn!("parts of other areas are not ported");
-                } else {
-                    let (_, view) = self.ctx.scene_view();
-                    view.show_field_part(&name, index == cmd::SHOW_PART);
-                }
-                true
             }
             cmd::PAD_OFF | cmd::PAD_ON => {
                 field::script_control(self.ctx, index == cmd::PAD_ON);
@@ -961,6 +1051,148 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
             cmd::FIELD_SKY => {
                 let (sky, ticks) = (work.int_arg(self, 0), work.int_arg(self, 1));
                 field::set_sky(self.ctx, sky, ticks);
+                true
+            }
+            // Field, area (0: the current ones), a model's name (none: every block) and, for models, a speed.
+            cmd::MODEL_ON
+            | cmd::MODEL_OFF
+            | cmd::ANIMATION_ON
+            | cmd::ANIMATION_OFF
+            | cmd::COLLISION_ON
+            | cmd::COLLISION_OFF
+            | cmd::PEOPLE_ON
+            | cmd::PEOPLE_OFF => {
+                use crate::blocks::Kind;
+                let (kind, off) = match index {
+                    cmd::MODEL_ON | cmd::MODEL_OFF => (Kind::ModelOff, index == cmd::MODEL_OFF),
+                    cmd::ANIMATION_ON | cmd::ANIMATION_OFF => {
+                        (Kind::AnimationOff, index == cmd::ANIMATION_OFF)
+                    }
+                    cmd::COLLISION_ON | cmd::COLLISION_OFF => {
+                        (Kind::CollisionOff, index == cmd::COLLISION_OFF)
+                    }
+                    _ => (Kind::PersonOff, index == cmd::PEOPLE_OFF),
+                };
+                let place = self.block_place(work);
+                let name = String::from_utf8_lossy(work.str_arg(2)).trim_end_matches('\0').to_string();
+                let current = self.ctx.field().field;
+                let blocks = if name.is_empty() {
+                    0..blocks::BLOCKS
+                } else {
+                    let b = blocks::block_of(&name);
+                    b..b + 1
+                };
+                // Without a name the block left for what follows is one past the last.
+                let block = if name.is_empty() { blocks::BLOCKS } else { blocks.start };
+                for b in blocks {
+                    self.ctx.global().blocks.set(current, place, kind, b, off);
+                }
+                let here = place == (current, self.ctx.field().area);
+                match kind {
+                    Kind::ModelOff if here => {
+                        let modes = if off { field::HIDE_MODES } else { field::SHOW_MODES };
+                        let speed = work.int_arg(self, 3);
+                        if let Some(&mode) = usize::try_from(speed).ok().and_then(|s| modes.get(s)) {
+                            field::set_block_mode(self.ctx, block, mode);
+                        }
+                    }
+                    Kind::AnimationOff if here => log::warn!("animations of field models are not ported"),
+                    Kind::PersonOff if here => field::refresh_people(self.ctx),
+                    _ => {}
+                }
+                true
+            }
+            // Field, area (0: the current ones), effect group (0: none).
+            cmd::EFFECTS_ON | cmd::EFFECTS_OFF | cmd::EFFECT_ANIMATION_ON | cmd::EFFECT_ANIMATION_OFF => {
+                use crate::blocks::Kind;
+                let place = self.block_place(work);
+                let group = work.int_arg(self, 2);
+                if group != 0 {
+                    let kind = match index {
+                        cmd::EFFECTS_ON | cmd::EFFECTS_OFF => Kind::EffectOff,
+                        _ => Kind::EffectAnimationOff,
+                    };
+                    let off = matches!(index, cmd::EFFECTS_OFF | cmd::EFFECT_ANIMATION_OFF);
+                    let current = self.ctx.field().field;
+                    self.ctx.global().blocks.set(current, place, kind, group, off);
+                }
+                true
+            }
+            // Field, area, effect group (0: none), animation number.
+            cmd::EFFECT_ANIMATION => {
+                let place = self.block_place(work);
+                let group = work.int_arg(self, 2);
+                if group != 0 {
+                    let n = work.int_arg(self, 3);
+                    let current = self.ctx.field().field;
+                    self.ctx.global().blocks.set_effect_animation(current, place, group, n);
+                }
+                true
+            }
+            // Field, area, block (0: all), whether the block's model is left at its path's end.
+            cmd::PATH_END => {
+                let place = self.block_place(work);
+                let (block, at_end) = (work.int_arg(self, 2), work.int_arg(self, 3) != 0);
+                let current = self.ctx.field().field;
+                let blocks = if block == 0 { 0..blocks::BLOCKS } else { block..block + 1 };
+                for b in blocks {
+                    self.ctx.global().blocks.set(current, place, crate::blocks::Kind::AtPathEnd, b, at_end);
+                }
+                true
+            }
+            // What the box whose script this is holds: 0 kind, 1 item, 2 count, 3 trap, 4 number (others: nothing).
+            cmd::TREASURE => {
+                let what = work.int_arg(self, 0);
+                match self.ctx.field().treasure_of(self.me).map(|n| (n, self.ctx.item_box(n))) {
+                    Some((_, Some(b))) => {
+                        if let Some(v) = b.field(what) {
+                            work.set_return(v);
+                        }
+                    }
+                    Some((n, None)) => log::warn!("treasure {n}: no such box"),
+                    None => log::warn!("a treasure command outside a box's script"),
+                }
+                true
+            }
+            cmd::TAKE_TREASURE => {
+                match self.ctx.field().treasure_of(self.me) {
+                    Some(n) => {
+                        self.ctx.global().take_treasure(n);
+                        crate::treasure::open(self.ctx.field(), n);
+                    }
+                    None => log::warn!("a treasure command outside a box's script"),
+                }
+                true
+            }
+            cmd::TREASURE_TAKEN => {
+                let taken = match self.ctx.field().treasure_of(self.me) {
+                    Some(n) => self.ctx.global().treasure_taken(n),
+                    None => {
+                        log::warn!("a treasure command outside a box's script");
+                        false
+                    }
+                };
+                work.set_return(i32::from(taken));
+                true
+            }
+            cmd::TREASURE_CHANCE => {
+                let mut rng = self.ctx.scene().random;
+                let holds = crate::treasure::holds_something(self.ctx.global(), &mut rng);
+                self.ctx.scene().random = rng;
+                work.set_return(i32::from(holds));
+                true
+            }
+            // 0: the demon that found treasure; else the item it found.
+            cmd::DEMON_SEARCH => {
+                let n = if work.int_arg(self, 0) == 0 {
+                    self.ctx.field().search.finder
+                } else {
+                    let mut rng = self.ctx.scene().random;
+                    let item = demon_search::found_item(self.ctx.global(), &mut rng);
+                    self.ctx.scene().random = rng;
+                    item
+                };
+                work.set_return(n);
                 true
             }
             cmd::FIELD_SOUND | cmd::FIELD_SOUND_STOP => {

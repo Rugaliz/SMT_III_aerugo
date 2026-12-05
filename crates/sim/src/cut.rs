@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::cut_files::{CutBlur, CutDistortion, CutFilter, CutFog, CutKey, CutLight, CutScript, CutStage};
-use crate::effects::Effect;
+use crate::effects::{self, Effect};
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::scene;
 use crate::screen_effects::Blend;
@@ -19,6 +19,7 @@ const CAMERA: u16 = 2;
 const EFFECT: u16 = 3;
 const SOUND: u16 = 5;
 const FADE: u16 = 6;
+const QUAKE: u16 = 7;
 const LIGHT_LINK: u16 = 9;
 const SCENE_LIGHT: u16 = 10;
 const FOG: u16 = 11;
@@ -49,11 +50,12 @@ fn span(kind: u16) -> Span {
 }
 
 /// Kinds of keys the port acts on.
-const PORTED: [u16; 13] = [
+const PORTED: [u16; 14] = [
     UNIT,
     CAMERA,
     SOUND,
     FADE,
+    QUAKE,
     LIGHT_LINK,
     SCENE_LIGHT,
     FOG,
@@ -324,6 +326,11 @@ fn act<C: ScriptProcessHost>(
                 _ => {}
             }
         }
+        // Range 0 stops the shake; otherwise it shakes for the key's length.
+        QUAKE if at_frame => match f.half(0) {
+            0 => ctx.scene().quake.stop(),
+            range => ctx.scene().quake.set(f.length.into(), range.into()),
+        },
         LIGHT_LINK if at_frame => {
             let Some(unit) = unit(cut, f.half(0).into()) else { return };
             let Some(light) = cut.script.name(f.name.into()).map(str::to_string) else { return };
@@ -455,9 +462,6 @@ fn filter<C: ScriptProcessHost>(ctx: &mut C, cut: &Cut, f: &CutKey, next: Option
 
 /// The kind of effect file in a cut's effect table.
 const EFFECT_FILE: i32 = 1;
-/// While this event flag is set, effect bands are three times as opaque.
-const OPAQUE_BANDS: i32 = 0xE81;
-const OPAQUE_BANDS_ALPHA: f32 = 3.0;
 
 /// Place an effect at its key's frame (at a point named in its data, cut in its first byte), remove it at the frame in
 /// its first half if that is set.
@@ -490,16 +494,14 @@ fn effect<C: ScriptProcessHost>(ctx: &mut C, cut: &mut Cut, i: usize, f: &CutKey
             ([0.0; 3], [0.0, 0.0, 0.0, 1.0])
         }
     };
-    let alpha = if ctx.global().flag(OPAQUE_BANDS) { OPAQUE_BANDS_ALPHA } else { 0.0 };
+    let alpha = effects::band_alpha(ctx.global().flag(effects::OPAQUE_BANDS));
     let mut unported = HashSet::new();
     let data = cut.stage.data.get(at..).unwrap_or_default();
-    let e = Effect::new(&name, data, f.data[0], centre, rot, alpha, &mut unported);
+    let e =
+        Effect::new(&name, data, f.data[0], (centre, rot), alpha, ctx.scene().effect_rng(), &mut unported);
     for k in unported {
         if cut.unported_parts.insert(k) {
-            match k >> 16 {
-                0 => log::warn!("effect procedures of kind {k} are not ported"),
-                part => log::warn!("effect parts of kind {part} are not ported"),
-            }
+            effects::log_unported(k);
         }
     }
     let id = ctx.scene().add_effect(e);
