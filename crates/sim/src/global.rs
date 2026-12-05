@@ -26,6 +26,50 @@ pub struct GlobalWork {
     pub magatama: [u8; MAGATAMA],
     pub magatama_count: u8,
     pub magatama_worn: u8,
+    pub moon: Moon,
+}
+
+/// The moon over the Vortex World: whether it moves with the player's steps and is shown, its age, how far the
+/// player has walked under it, and what its changes count.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Moon {
+    pub state: i32,
+    pub age: i32,
+    pub treasure: i32,
+    pub public: i32,
+    pub walked: f32,
+    /// A digging count that grows with the moon's changes.
+    pub digging: i32,
+}
+
+/// Moon state bits: it moves with steps; it is shown.
+pub const MOON_MOVES: i32 = 1;
+pub const MOON_SHOWN: i32 = 2;
+/// Ages of a cycle, the distance between ages, and the most the treasure counter reaches.
+const MOON_AGES: i32 = 16;
+const MOON_STEP: f32 = 4500.0;
+const MOON_TREASURE: i32 = 12;
+/// Digging: counted while the first flag is set, kept while the third is, its flag reached at the given count,
+/// counted up to the most, and the counts that end it with and without the second flag.
+const DIGGING_ON: i32 = 0x502;
+const DIGGING_LONG: i32 = 0x504;
+const DIGGING_KEPT: i32 = 0x503;
+const DIGGING_FLAG: i32 = 0x505;
+const DIGGING_FLAG_AT: i32 = 0x30;
+const DIGGING_MOST: i32 = 0xF0;
+const DIGGING_ENDS: [i32; 2] = [0xA0, 0x70];
+
+impl Moon {
+    /// Set the age (of 16); the walk to the next one starts again.
+    pub fn set_age(&mut self, age: i32) {
+        self.age = age % MOON_AGES;
+        self.walked = 0.0;
+    }
+
+    /// The phase shown: 0 (new) up to 8 (full) and back.
+    pub fn phase(&self) -> i32 {
+        if self.age > 8 { 8 - (self.age & 7) } else { self.age }
+    }
 }
 
 /// Room for owned magatama.
@@ -58,6 +102,7 @@ impl Default for GlobalWork {
             magatama: [0; MAGATAMA],
             magatama_count: 0,
             magatama_worn: 0,
+            moon: Moon::default(),
         }
     }
 }
@@ -120,6 +165,42 @@ impl GlobalWork {
         log::info!("magatama taken off: stat changes are not ported yet");
     }
 
+    /// The player walked `distance` under the moon: past each step it ages. Whether it did.
+    pub fn moon_walked(&mut self, distance: f32) -> bool {
+        let m = &mut self.moon;
+        if m.state & MOON_MOVES == 0 {
+            return false;
+        }
+        m.walked += distance;
+        if m.walked <= MOON_STEP {
+            return false;
+        }
+        m.walked = 0.0;
+        m.set_age((m.age + 1) % MOON_AGES);
+        if m.phase() == 0 {
+            log::info!("new moon: the shops' notices are not ported yet");
+        }
+        m.treasure += 1;
+        if m.treasure > MOON_TREASURE {
+            m.treasure = 0;
+        }
+        if self.flag(DIGGING_ON) {
+            if self.moon.digging < DIGGING_MOST {
+                self.moon.digging += 1;
+            }
+            let digging = self.moon.digging;
+            if digging == DIGGING_FLAG_AT {
+                self.set_flag(DIGGING_FLAG);
+            }
+            if digging == DIGGING_ENDS[usize::from(self.flag(DIGGING_LONG))] {
+                log::info!("digging count {digging}: its end is not ported yet");
+            }
+        } else if !self.flag(DIGGING_KEPT) {
+            self.moon.digging = 0;
+        }
+        true
+    }
+
     /// Event flag `n` as stored.
     pub fn stored_flag(&self, n: i32) -> bool {
         let (word, bit) = flag_position(n);
@@ -170,6 +251,24 @@ impl GlobalWork {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_moon_ages_with_steps_while_it_moves() {
+        let mut g = GlobalWork::default();
+        assert!(!g.moon_walked(5000.0));
+        g.moon.state = MOON_MOVES;
+        assert!(!g.moon_walked(4500.0));
+        assert!(g.moon_walked(0.5));
+        assert_eq!((g.moon.age, g.moon.walked, g.moon.treasure), (1, 0.0, 1));
+        g.moon.set_age(15);
+        g.moon.walked = 4600.0;
+        g.moon_walked(0.0);
+        assert_eq!((g.moon.age, g.moon.phase()), (0, 0));
+        g.moon.set_age(9);
+        assert_eq!(g.moon.phase(), 7);
+        g.moon.set_age(8);
+        assert_eq!(g.moon.phase(), 8);
+    }
 
     #[test]
     fn magatama_are_owned_once_and_worn_only_when_some_are_owned() {

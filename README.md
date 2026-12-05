@@ -49,7 +49,7 @@ the confirm button, with its choices and the name entry screen (western language
 station, and walking around it with the camera following. Talking to the
 staff and leaving the station work too, and so does the overview of the town with its places. The event at
 Yoyogi Park plays to its end, and the hospital after it can be played up to its roof, with the pre-animated scene in its basement and its lightning, and the awakening after it
-leads into the changed hospital. Characters cast their shadows in fields and events.
+leads into the changed hospital, where the place's name and the moon show on the screen. Characters cast their shadows in fields and events.
 
 LOAD GAME lists the saved games of the file given with `--save` (the original's `SMT3HDDATA.sav`, which is only
 read) and goes on from the terminal where one was saved, with its event flags, variables, items and names. CONTINUE goes on from

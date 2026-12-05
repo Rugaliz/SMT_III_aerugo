@@ -63,7 +63,7 @@ pub fn areas(objects: &FieldObjects) -> Vec<Area> {
             AreaShape::Wall([height, width]) => {
                 let (w, h) = (width * 0.5, height * 0.5);
                 let corners = [[w, -h, 0.0], [-w, -h, 0.0], [-w, h, 0.0], [w, h, 0.0]].map(at).to_vec();
-                Shape::Wall(Face::new(&FieldFace { attributes: 0, corners }))
+                Shape::Wall(Face::new(&FieldFace { corners, ..FieldFace::default() }))
             }
             AreaShape::Box(size) => {
                 let axis = |i: usize| turned(point.rot, std::array::from_fn(|k| f32::from(k == i)));

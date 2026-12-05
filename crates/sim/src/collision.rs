@@ -1,6 +1,6 @@
 //! The field's collision: faces that stop the player and the follow camera, and areas on the ground.
 
-use crate::scene_files::FieldFace;
+use crate::scene_files::{FaceNames, FieldFace};
 
 type Vec3 = [f32; 3];
 
@@ -8,6 +8,16 @@ type Vec3 = [f32; 3];
 const AREAS: u32 = 0x40 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000;
 /// An area that is a slope.
 const SLOPE: u32 = 0x100;
+/// Areas that name the floor, the place, and the area the player is in.
+const FLOOR_NAME: u32 = 0x40;
+const PLACE_NAME: u32 = 0x1000;
+const AREA_NAME: u32 = 0x800;
+/// Areas checked before the area names and slopes, which they rule out: encounters, footsteps, sky and water,
+/// and a kind with no effect here; and one checked between the area names and the slopes.
+const BEFORE_NAMES: u32 = 0x2000 | 0x200 | 0x8000 | 0x400;
+const BEFORE_SLOPES: u32 = 0x4000;
+/// Names are numbered below this; others are no name.
+const NAMES: u32 = 0x40;
 /// Faces the camera passes through, and those it only makes transparent.
 const CAMERA_FREE: u32 = 0xA01;
 const CAMERA_FADES: u32 = 0x400;
@@ -70,6 +80,7 @@ impl Plane {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Face {
     attributes: u32,
+    names: FaceNames,
     corners: Vec<Vec3>,
     plane: Plane,
     /// The axis the face looks along most.
@@ -128,6 +139,7 @@ impl Face {
         });
         Self {
             attributes: f.attributes,
+            names: f.names,
             plane: Plane { normal: n, distance: dot(n, c[0]) },
             axis,
             edges: edges.collect(),
@@ -192,6 +204,34 @@ pub struct Body {
     /// The floor and the slope it is on.
     pub floor: Option<usize>,
     pub slope: Option<usize>,
+    /// The name of the place it is on (found anew by every check), and of the area it last walked into.
+    pub place: Option<u8>,
+    pub area: Option<u8>,
+}
+
+/// A name's number, if it is one.
+fn name(n: u32) -> Option<u8> {
+    (n < NAMES).then_some(n as u8)
+}
+
+impl Body {
+    /// What an area face it is on tells it. Whether the face was one that names something.
+    fn read_names(&mut self, f: &Face) -> bool {
+        let a = f.attributes;
+        if a & FLOOR_NAME != 0 {
+            let b = u32::from(f.names.floor);
+            self.place = name((b >> 4) + (b & 0xF) * 10);
+        } else if a & PLACE_NAME != 0 {
+            self.place = name(u32::from(f.names.place));
+        } else if a & BEFORE_NAMES == 0 && a & AREA_NAME != 0 {
+            if f.names.area != 0 {
+                self.area = name(u32::from(f.names.area));
+            }
+        } else {
+            return false;
+        }
+        true
+    }
 }
 
 /// The collision of an area.
@@ -214,7 +254,7 @@ impl Collision {
 
     /// Move a body to `to` (the feet). Where it ends up when it touches something.
     pub fn check(&self, body: &mut Body, to: Vec3) -> Option<Vec3> {
-        (body.floor, body.slope) = (None, None);
+        (body.floor, body.slope, body.place) = (None, None, None);
         let mut pos = to;
         pos[1] -= BODY_HEIGHT;
         let way = sub(pos, body.old);
@@ -232,14 +272,17 @@ impl Collision {
                 }
                 let height = f.plane.height(pos);
                 let solid = f.attributes & AREAS == 0;
-                let reach = if solid && f.axis == 1 { FLOOR_REACH } else { REACH };
+                let reach = if f.axis == 1 { FLOOR_REACH } else { REACH };
                 if height.abs() >= reach {
                     continue;
                 }
-                let corner = if f.axis == 1 { FLOOR_REACH } else { reach };
-                let Some(mut near) = f.reach(pos, reach, corner) else { continue };
+                let Some(mut near) = f.reach(pos, reach, reach) else { continue };
                 if !solid {
-                    if f.attributes & SLOPE != 0 {
+                    let a = f.attributes;
+                    if !body.read_names(f)
+                        && a & (BEFORE_NAMES | AREA_NAME | BEFORE_SLOPES) == 0
+                        && a & SLOPE != 0
+                    {
                         body.slope = Some(i);
                     }
                     continue;
@@ -272,6 +315,7 @@ impl Collision {
     /// As [`check`](Self::check) on the overview, where walls are felt from `reach` on and the ground does not
     /// push.
     pub fn check_overview(&self, body: &mut Body, to: Vec3, reach: f32) -> Option<Vec3> {
+        body.place = None;
         let mut pos = to;
         pos[1] -= BODY_HEIGHT;
         let way = sub(pos, body.old);
@@ -282,7 +326,7 @@ impl Collision {
         let mut hit = false;
         for pass in [false, true] {
             for f in &self.faces {
-                if (f.axis == last) != pass || f.attributes & AREAS != 0 {
+                if (f.axis == last) != pass {
                     continue;
                 }
                 let height = f.plane.height(pos);
@@ -291,6 +335,10 @@ impl Collision {
                 }
                 let corner = if f.axis == 1 { FLOOR_REACH } else { reach };
                 let Some(near) = f.reach(pos, reach, corner) else { continue };
+                if f.attributes & AREAS != 0 {
+                    body.read_names(f);
+                    continue;
+                }
                 let n = f.plane.normal;
                 if f.axis == 1 {
                     let y = (f.plane.distance - n[0] * pos[0] - n[2] * pos[2]) / n[1];
@@ -350,7 +398,7 @@ mod tests {
     use super::*;
 
     fn face(corners: [Vec3; 4]) -> FieldFace {
-        FieldFace { attributes: 0, corners: corners.to_vec() }
+        FieldFace { corners: corners.to_vec(), ..FieldFace::default() }
     }
 
     /// A floor at height 0 and a wall at z = -1000 looking towards +z.
@@ -368,6 +416,32 @@ mod tests {
             [2000.0, 0.0, -1000.0],
         ]);
         Collision::new(&[vec![wall, floor]])
+    }
+
+    #[test]
+    fn area_faces_name_the_place_and_the_area() {
+        // Flat areas: one naming an area, one a floor (0x21: units 2 in the high nibble, tens 1 in the low: 12).
+        let at = |y: f32| [[-500.0, y, 500.0], [-500.0, y, -500.0], [500.0, y, -500.0], [500.0, y, 500.0]];
+        let area = FieldFace {
+            attributes: AREA_NAME,
+            names: FaceNames { area: 5, ..FaceNames::default() },
+            ..face(at(-30.0))
+        };
+        let floor = FieldFace {
+            attributes: FLOOR_NAME,
+            names: FaceNames { floor: 0x21, ..FaceNames::default() },
+            ..face(at(-30.0))
+        };
+        let c = Collision::new(&[vec![area]]);
+        let mut b = Body::default();
+        c.check(&mut b, [0.0, 0.0, 0.0]);
+        assert_eq!((b.place, b.area), (None, Some(5)));
+        let c = Collision::new(&[vec![floor]]);
+        c.check(&mut b, [0.0, 0.0, 100.0]);
+        assert_eq!((b.place, b.area), (Some(12), Some(5)));
+        // Standing still: no place, the area stays.
+        c.check(&mut b, [0.0, 0.0, 100.0]);
+        assert_eq!((b.place, b.area), (None, Some(5)));
     }
 
     #[test]

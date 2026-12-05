@@ -29,6 +29,12 @@ const PROMPT: [&str; 3] = ["Canvas_UI", "fieldUI", "fannounce"];
 /// The panel telling where the player is, and its text.
 const LOCATION: [&str; 3] = ["Canvas_UI", "fieldUI", "flocation"];
 const LOCATION_TEXT: &str = "stretch/TextTM";
+/// Where the place panel stands before it slides.
+const LOCATION_AT: [f32; 2] = [1920.0, -46.0];
+/// The moon panel, where it stands before it slides, and its animator's phase.
+const MOON: [&str; 3] = ["Canvas_UI", "fieldUI", "moon"];
+const MOON_AT: [f32; 2] = [40.0, -36.0];
+const MOON_PHASE: &str = "moon";
 const PROMPT_TEXT: &str = "guidetext/TextTM";
 
 fn picture_node(pictures: &[NodeId], picture: i32) -> Option<NodeId> {
@@ -54,7 +60,7 @@ impl FieldView for TitleScreens {
         }
     }
 
-    fn show_location(&mut self, text: Option<&str>) {
+    fn show_location(&mut self, text: Option<&str>, [x, y]: [i32; 2]) {
         if self.location.is_none() && text.is_some() {
             let root = self.instantiate_scene(&LOCATION);
             self.location = root.and_then(|r| self.ui.child(r, LOCATION[2]));
@@ -64,8 +70,26 @@ impl FieldView for TitleScreens {
             self.location_shown = text.is_some();
             self.ui.set_active(p, self.location_shown);
         }
-        if let (Some(text), Some(t)) = (text, self.ui.find(p, LOCATION_TEXT)) {
-            self.ui.set_text(t, text);
+        if let Some(text) = text {
+            let [bx, by] = LOCATION_AT;
+            self.ui.set_local_position(p, [bx + x as f32, by + y as f32, 0.0]);
+            if let Some(t) = self.ui.find(p, LOCATION_TEXT) {
+                self.ui.set_text(t, text);
+            }
+        }
+    }
+
+    fn show_moon(&mut self, at: Option<([i32; 2], i32)>) {
+        if self.moon.is_none() && at.is_some() {
+            let root = self.instantiate_scene(&MOON);
+            self.moon = root.and_then(|r| self.ui.child(r, MOON[2]));
+        }
+        let Some(m) = self.moon else { return };
+        self.ui.set_active(m, at.is_some());
+        if let Some(([x, y], phase)) = at {
+            let [bx, by] = MOON_AT;
+            self.ui.set_local_position(m, [bx + x as f32, by + y as f32, 0.0]);
+            self.ui.set_animator_int(m, MOON_PHASE, phase);
         }
     }
 

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use crate::cut;
 use crate::fade::FadeHost;
 use crate::field::{self, FieldHost};
-use crate::global::GlobalHost;
+use crate::global::{GlobalHost, MOON_MOVES};
 use crate::message::{MessageEnv, MessageHost, MessageManager};
 use crate::movie::{self, MovieHost};
 use crate::name_entry::{self, NameEntryHost};
@@ -67,6 +67,11 @@ mod cmd {
     pub const ENCOUNTERS_OFF: u16 = 111;
     pub const CALL_AREA: u16 = 152;
     pub const PANELS: u16 = 195;
+    pub const MOON_PHASE: u16 = 37;
+    pub const MOON_AGE: u16 = 39;
+    pub const MOON_START: u16 = 99;
+    pub const MOON_STOP: u16 = 100;
+    pub const MOON_SET_AGE: u16 = 101;
     pub const FIELD_SKY: u16 = 257;
     pub const PLACE_TITLE: u16 = 496;
     pub const PLACE_TITLE_NOW: u16 = 538;
@@ -815,7 +820,31 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
             }
             cmd::PANELS => {
                 let mode = work.int_arg(self, 0);
-                self.ctx.field().panels = mode;
+                field::set_panels(self.ctx, mode);
+                true
+            }
+            cmd::MOON_PHASE => {
+                let phase = self.ctx.global().moon.phase();
+                work.set_return(phase);
+                true
+            }
+            cmd::MOON_AGE => {
+                let age = self.ctx.global().moon.age;
+                work.set_return(age);
+                true
+            }
+            cmd::MOON_START | cmd::MOON_STOP => {
+                let m = &mut self.ctx.global().moon;
+                if index == cmd::MOON_START {
+                    m.state |= MOON_MOVES;
+                } else {
+                    m.state &= !MOON_MOVES;
+                }
+                true
+            }
+            cmd::MOON_SET_AGE => {
+                let age = work.int_arg(self, 0);
+                self.ctx.global().moon.set_age(age);
                 true
             }
             cmd::FIELD_SKY => {

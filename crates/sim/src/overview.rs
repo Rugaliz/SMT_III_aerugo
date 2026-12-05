@@ -62,6 +62,11 @@ pub struct Overview {
 }
 
 impl Overview {
+    /// The name of the place the player is on, and of the area they last walked into.
+    pub fn names(&self) -> (Option<u8>, Option<u8>) {
+        (self.body.place, self.body.area)
+    }
+
     /// The mark at `pos`; `arriving`: it grows to its size first.
     pub fn new(collision: Collision, pos: Vec3, arriving: bool) -> Self {
         let mut o = Self { collision, pos, old: pos, shown: pos, size: 1.0, ..Self::default() };

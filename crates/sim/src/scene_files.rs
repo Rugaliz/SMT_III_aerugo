@@ -221,11 +221,20 @@ impl FieldPath {
     }
 }
 
-/// A face of the collision: its attributes and its three or four corners.
-#[derive(Clone, Debug, PartialEq)]
+/// A face of the collision: its attributes, the names it gives the place and its three or four corners.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FieldFace {
     pub attributes: u32,
+    pub names: FaceNames,
     pub corners: Vec<[f32; 3]>,
+}
+
+/// The names an area face gives: a floor (two decimal digits as nibbles, low one tens), a place, and an area.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FaceNames {
+    pub floor: u8,
+    pub place: u16,
+    pub area: u8,
 }
 
 /// The shape of an area on the ground, around its point.
@@ -275,6 +284,10 @@ const POINT_AREA: u32 = 1;
 const COLLISION_FACES: u32 = 0;
 const FACE: usize = 0x24;
 const FACE_CORNERS: usize = 0x0C;
+/// Where a face's floor, place and area names are.
+const FACE_FLOOR: usize = 4;
+const FACE_PLACE: usize = 8;
+const FACE_AREA: usize = 11;
 const TRACK_POS: u32 = 0;
 const TRACK_ROT: u32 = 2;
 const TRACK_FOVY: u32 = 4;
@@ -435,7 +448,12 @@ impl FieldObjects {
             // The triangles come first.
             let corners = if i < triangles { 3 } else { 4 };
             let o = faces + FACE * i;
-            let mut face = FieldFace { attributes: u32_at(d, o)?, corners: Vec::new() };
+            let names = FaceNames {
+                floor: *d.get(o + FACE_FLOOR).context("collision face")?,
+                place: u16_at(d, o + FACE_PLACE)?,
+                area: *d.get(o + FACE_AREA).context("collision face")?,
+            };
+            let mut face = FieldFace { attributes: u32_at(d, o)?, names, corners: Vec::new() };
             for c in 0..corners {
                 let p = vec4_at(d, points + 16 * u32_at(d, o + FACE_CORNERS + 4 * c)? as usize)?;
                 face.corners.push(std::array::from_fn(|k| place.pos[k] + p[k]));

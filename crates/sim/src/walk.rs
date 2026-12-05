@@ -312,6 +312,11 @@ impl Walk {
     }
 
     /// Where the player is drawn.
+    /// The name of the place the player is on, and of the area they last walked into.
+    pub fn names(&self) -> (Option<u8>, Option<u8>) {
+        (self.body.place, self.body.area)
+    }
+
     pub fn shown(&self) -> Vec3 {
         self.shown
     }
@@ -608,7 +613,7 @@ mod tests {
             [9000.0, 0.0, -9000.0],
             [9000.0, 0.0, 9000.0],
         ];
-        Collision::new(&[vec![FieldFace { attributes: 0, corners }]])
+        Collision::new(&[vec![FieldFace { corners, ..FieldFace::default() }]])
     }
 
     fn input() -> WalkInput {

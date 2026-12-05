@@ -4,7 +4,7 @@ pub mod cipher;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::global::{EVENT_FLAG_WORDS, GlobalWork, ITEMS, MAGATAMA};
+use crate::global::{EVENT_FLAG_WORDS, GlobalWork, ITEMS, MAGATAMA, Moon};
 use crate::names::PEOPLE;
 use crate::script::GLOBAL_VARIABLES;
 
@@ -45,6 +45,8 @@ mod at {
     pub const FLOATS: usize = 1126;
     pub const FLAGS: usize = 2150;
     pub const ITEMS: usize = 7082;
+    pub const MOON: usize = 2662;
+    pub const DIGGING: usize = 50302;
     pub const MAGATAMA_WORN: usize = 7644;
     pub const MAGATAMA: usize = 7645;
     pub const MAGATAMA_COUNT: usize = 7773;
@@ -260,6 +262,15 @@ impl Slot {
         g.items[..SAVED_ITEMS].copy_from_slice(&d[at::ITEMS..at::ITEMS + SAVED_ITEMS]);
         g.magatama.copy_from_slice(&d[at::MAGATAMA..at::MAGATAMA + MAGATAMA]);
         (g.magatama_count, g.magatama_worn) = (d[at::MAGATAMA_COUNT], d[at::MAGATAMA_WORN]);
+        let moon = |i: usize| i32_at(d, at::MOON + 4 * i);
+        g.moon = Moon {
+            state: moon(0),
+            age: moon(1),
+            treasure: moon(2),
+            public: moon(3),
+            walked: f32::from_bits(u32_at(d, at::MOON + 16)),
+            digging: i32_at(d, at::DIGGING),
+        };
         for who in 0..PEOPLE {
             let counts = [0, 1].map(|i| usize::from(d[at::NAME_COUNTS + who * 2 + i]));
             let units = units_at(d, at::NAMES + who * NAME_UNITS * 2, NAME_UNITS);

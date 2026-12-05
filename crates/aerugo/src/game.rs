@@ -4,7 +4,7 @@ use aerugo_sim::config::{self, Config, ConfigHost, ConfigView};
 use aerugo_sim::credits::{self, Credits, CreditsHost, CreditsView};
 use aerugo_sim::event::{self, EventHost, EventState};
 use aerugo_sim::field::{self, FieldHost, FieldState, FieldView};
-use aerugo_sim::global::{GlobalHost, GlobalWork};
+use aerugo_sim::global::{GlobalHost, GlobalWork, Moon};
 use aerugo_sim::input::{self, Check, Keyboard, PadState};
 use aerugo_sim::load_game::{self, LoadGame, LoadHost, LoadView};
 use aerugo_sim::message::{
@@ -51,6 +51,12 @@ const DIFFICULTY_NUMBER: u32 = 9;
 const TERMINALS_BUNDLE: &str = "f_bin";
 /// The names of fields.
 const FIELD_NAMES: &str = "dds3data/fld/f/bin/fldnamedata_ja.asset";
+/// Places and areas whose names a field has (the place table has room for more), and the table rows searched.
+const PLACE_NAMES: usize = 0x18;
+const PLACE_NAME_SLOTS: usize = 0x20;
+const AREA_NAMES: usize = 0x29;
+const PLACE_NAME_ROWS: usize = 0x14F;
+const AREA_NAME_ROWS: usize = 399;
 const TERMINALS: &str = "dds3data/fld/f/bin/fldhitdata.asset";
 /// The sequence entered at boot.
 const BOOT_SEQUENCE: i32 = 2;
@@ -271,6 +277,7 @@ impl Game {
         message::start_processes(s);
         self.rng.seed(BOOT_SEED);
         sequence::init(s);
+        field::start_moon(self, s);
         for flag in numbers("AERUGO_FLAGS") {
             self.global.set_flag(flag);
         }
@@ -351,6 +358,29 @@ impl FieldHost for Game {
         let list = &data[if small { "_fldSaveSml" } else { "_fldSaveNml" }];
         let field = list.get(usize::try_from(terminal).ok()?)?["_fld"].as_i64()?;
         i32::try_from(field).ok()
+    }
+    fn name_lengths(&mut self, bank: i32) -> (Vec<usize>, Vec<usize>) {
+        let names = self.assets.borrow_mut().object(TERMINALS_BUNDLE, FIELD_NAMES);
+        let Some(names) = names.inspect_err(|e| log::error!("field names: {e:#}")).ok() else {
+            return (Vec::new(), Vec::new());
+        };
+        // The first entry (after entry 0) for the bank and number, up to a limit; else entry 0.
+        let lengths = |table: &str, key: &str, last: usize, count: usize| {
+            let rows = names[table].as_array().cloned().unwrap_or_default();
+            let length =
+                |row: &serde_json::Value| row["_name"].as_str().map_or(0, |n| n.encode_utf16().count());
+            (0..count)
+                .map(|n| {
+                    let found = rows.iter().take(last + 1).skip(1).find(|r| {
+                        r["_fld"].as_i64() == Some(i64::from(bank)) && r[key].as_i64() == Some(n as i64)
+                    });
+                    found.or(rows.first()).map_or(0, length)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut places = lengths("_fldBasyoNameTbl", "_basyo", PLACE_NAME_ROWS, PLACE_NAMES);
+        places.resize(PLACE_NAME_SLOTS, 0);
+        (places, lengths("_fldAreaNameTbl", "_area", AREA_NAME_ROWS, AREA_NAMES))
     }
     fn walk_input(&self) -> WalkInput {
         use input::button;
@@ -866,6 +896,11 @@ impl ModeSelectHost for Game {
                 }
             }
             GameStateOp::FieldNext { step, event } => self.field.next = (step, event),
+            GameStateOp::CreateGameData => {
+                // A new game's moon stands still, hidden and new; the rest of the game's data is not made yet.
+                self.global.moon = Moon::default();
+                log::info!("game state is not ported yet: {op:?} (except the moon)");
+            }
             GameStateOp::SetConfigBit { bit: DIFFICULTY_NUMBER, value } => {
                 self.settings.set_difficulty(value)
             }

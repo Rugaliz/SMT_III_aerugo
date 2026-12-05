@@ -120,6 +120,7 @@ pub struct TitleScreens {
     pub(crate) prompt: Option<NodeId>,
     pub(crate) location: Option<NodeId>,
     pub(crate) location_shown: bool,
+    pub(crate) moon: Option<NodeId>,
     /// The scripts' pictures, by number.
     pub(crate) pictures: Vec<NodeId>,
     pub(crate) place_title: Option<crate::field_view::PlaceTitle>,
@@ -150,6 +151,7 @@ impl TitleScreens {
             prompt: None,
             location: None,
             location_shown: false,
+            moon: None,
             pictures: Vec::new(),
             place_title: None,
         }

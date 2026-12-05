@@ -8,6 +8,7 @@ use crate::field_files::{
     self, DOOR_AFTER_EVENT, Door, LEADS_TO_EVENT, LEADS_TO_FIELD, LEADS_TO_LIFT, Lift, Look, LookExtra,
     LookView, MESSAGE_LINES, Sky,
 };
+use crate::global::{MOON_MOVES, MOON_SHOWN};
 use crate::ground::{self, Area, Touch};
 use crate::input::Check;
 use crate::lift::{self, Ride, RideEnd, Sway};
@@ -19,6 +20,7 @@ use crate::scene_files::FieldObjects;
 use crate::script::Script;
 use crate::script_process::{self, ScriptProcessHost};
 use crate::sequence::{self, CallData, SequenceHooks};
+use crate::title::color_tag;
 use crate::walk::{MotionChange, Walk, WalkInput};
 
 /// Sequence number of the field.
@@ -213,6 +215,17 @@ pub struct FieldState {
     after: After,
     pub encounters: bool,
     pub panels: i32,
+    /// The place panel: how far in it is (0 out, 1 in), the way it slides, and the lengths of the names of the
+    /// field's places and areas (a name shows when its length is 2 or more).
+    panel_in: f32,
+    panel_way: i32,
+    place_names: Vec<usize>,
+    area_names: Vec<usize>,
+    /// Ticks steps are not counted for, and where the player stood when they were last counted.
+    uncounted: i32,
+    counted_at: [f32; 3],
+    /// How far in the moon's panel is.
+    moon_in: f32,
 }
 
 impl Default for FieldState {
@@ -255,6 +268,13 @@ impl Default for FieldState {
             after: After::default(),
             encounters: false,
             panels: 0,
+            panel_in: 0.0,
+            panel_way: 0,
+            place_names: Vec::new(),
+            area_names: Vec::new(),
+            uncounted: 0,
+            counted_at: [0.0; 3],
+            moon_in: 0.0,
         }
     }
 }
@@ -291,8 +311,10 @@ pub trait FieldView {
     /// Show the prompt; a prompt already shown keeps its text.
     fn show_prompt(&mut self, text: &str);
     fn hide_prompt(&mut self);
-    /// Show where the player is, or not.
-    fn show_location(&mut self, text: Option<&str>);
+    /// Show where the player is, `offset` from its place, or not.
+    fn show_location(&mut self, text: Option<&str>, offset: [i32; 2]);
+    /// Show the moon in `phase` (0 new to 8 full), `offset` from its place, or not.
+    fn show_moon(&mut self, at: Option<([i32; 2], i32)>);
     /// Load the picture at `path` (below the bundles' common folder, without its extension) of a bundle, hidden.
     /// Its number, 0 when there is none.
     fn load_picture(&mut self, bundle: &str, path: &str) -> i32;
@@ -318,6 +340,8 @@ pub trait FieldHost {
     fn terminal_field(&mut self, small: bool, terminal: i32) -> Option<i32>;
     /// The number of the text language.
     fn text_language(&self) -> usize;
+    /// The lengths of the names of a bank's places and areas, by number (0 when it has none).
+    fn name_lengths(&mut self, bank: i32) -> (Vec<usize>, Vec<usize>);
 }
 
 /// The number of sound `n` of field `field`.
@@ -520,13 +544,13 @@ pub fn end_ride<C: ScriptProcessHost>(ctx: &mut C) {
 /// One tick of a ride: the floor is told.
 fn tick_ride<C: ScriptProcessHost>(ctx: &mut C) {
     if ctx.field().ride.is_none() {
-        return ctx.field_view().show_location(None);
+        return;
     }
     let cancel = ctx.name_pad(CANCEL, 0, Check::Trigger);
     let Some(ride) = &mut ctx.field().ride else { return };
     let floor = ride.tick(cancel);
     let text = lift::floor_name(floor, ctx.text_language());
-    ctx.field_view().show_location(Some(&format!("<material=\"TMC00\">{text}")));
+    ctx.field_view().show_location(Some(&format!("<material=\"TMC00\">{text}")), [0, 0]);
 }
 
 /// Leave the lift at the floor `select`, counted from the top (any other: the one it is at).
@@ -1256,7 +1280,9 @@ fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
         ctx.field_view().hide_prompt();
     }
     ctx.field().prompt = Prompt::default();
-    ctx.field_view().show_location(None);
+    s.kill_by_name(ctx, ADDRESS_PROCESS, 1);
+    ctx.field_view().show_location(None, [0, 0]);
+    show_moon(ctx, false);
     for id in std::mem::take(&mut ctx.field().scripts) {
         if s.exists(id) {
             s.kill(ctx, id, 0);
@@ -1298,6 +1324,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
                 let f = ProcessFn(run_prompt::<C>);
                 s.start(PROMPT_PROCESS, PROMPT_PRIORITY, 1, 1, Some(f), None, None);
             }
+            init_panels(ctx, s);
             ctx.fade().fade_out_from_current(0);
         }
         2 => run_start_script(ctx, s),
@@ -1318,6 +1345,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
             if ctx.field().pad && leave_again(ctx, s) {
                 return None;
             }
+            count_steps(ctx);
             walk(ctx);
             if ctx.field().pad {
                 check_ground(ctx, s);
@@ -1337,6 +1365,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
 /// Give the player control of their unit, or take it.
 fn set_control<C: ScriptProcessHost>(ctx: &mut C, on: bool) {
     place_player(ctx);
+    pause_steps(ctx);
     ctx.field().pad = on;
     if ctx.field().overview.is_some() {
         if on && let Some(o) = &mut ctx.field().overview {
@@ -1718,4 +1747,209 @@ fn play_music<C: EventHost>(ctx: &mut C) {
     ctx.field().last_music = n;
     let (sounds, backend) = ctx.sounds();
     sounds.play_music(backend, n);
+}
+
+/// The process that keeps the place panel up to date.
+const ADDRESS_PROCESS: &str = "Address";
+const ADDRESS_PRIORITY: u32 = 0x2B0B;
+/// Fields from this number on show no place names.
+const NAMELESS_FIELDS: i32 = 200;
+/// The place panel slides by this much a tick, over this many units, scaled to the interface.
+const PANEL_STEP: f32 = 0.1;
+const PANEL_SLIDE: f32 = 250.0;
+const PANEL_SCALE: f32 = 3.75;
+/// Names of places in a field are read from the field's bank: its number modulo this.
+const NAME_BANKS: i32 = 100;
+/// The colours of place names and area names.
+const PLACE_COLOR: usize = 9;
+const AREA_COLOR: usize = 0;
+/// A name shows when its length is at least this.
+const SHOWN_NAME: usize = 2;
+
+/// Panel modes: out, in, sliding out, sliding in (the rest go on sliding the way they did).
+const PANELS_OUT: i32 = 0;
+const PANELS_IN: i32 = 1;
+const PANELS_SLIDE_OUT: i32 = 2;
+const PANELS_SLIDE_IN: i32 = 3;
+
+/// Steps: shorter moves do not count, ticks after control changes that are not counted, and the overview's
+/// steps (fields below this) count this many times.
+const SHORT_STEP: f32 = 0.2;
+const UNCOUNTED_TICKS: i32 = 4;
+const OVERVIEW_FIELDS: i32 = 10;
+const OVERVIEW_STEP: f32 = 4.0;
+
+/// Fields that are not the Vortex World: these, and the ones between.
+const NOT_VORTEX: [i32; 3] = [1, 11, 14];
+const NOT_VORTEX_RANGE: std::ops::RangeInclusive<i32> = 601..=616;
+/// The moon panel slides in from this far left.
+const MOON_SLIDE: f32 = -250.0;
+
+/// The panels and the moon after entering a field: names read, the panel in, the moon shown.
+fn init_panels<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>) {
+    let field = ctx.field().field;
+    let (places, areas) = ctx.name_lengths(field % NAME_BANKS);
+    let f = ctx.field();
+    (f.place_names, f.area_names, f.panels) = (places, areas, PANELS_IN);
+    show_moon(ctx, true);
+    if s.find_by_name(ADDRESS_PROCESS).is_none() {
+        let f = ProcessFn(address::<C>);
+        s.start(ADDRESS_PROCESS, ADDRESS_PRIORITY, 1, 1, Some(f), None, None);
+    }
+}
+
+/// Show the moon or not; with `at_once` it is in or out at once, else it slides.
+fn moon_shown<C: ScriptProcessHost>(ctx: &mut C, shown: bool, at_once: bool) {
+    let m = &mut ctx.global().moon;
+    if shown {
+        m.state |= MOON_SHOWN;
+    } else {
+        m.state &= !MOON_SHOWN;
+    }
+    if at_once {
+        ctx.field().moon_in = if shown { 1.0 } else { 0.0 };
+    }
+}
+
+pub fn show_moon<C: ScriptProcessHost>(ctx: &mut C, shown: bool) {
+    moon_shown(ctx, shown, true);
+}
+
+/// Set the panels' mode (and show or hide the moon with it).
+pub fn set_panels<C: ScriptProcessHost>(ctx: &mut C, mode: i32) {
+    ctx.field().panels = mode;
+    match mode {
+        PANELS_OUT => moon_shown(ctx, false, true),
+        PANELS_IN => moon_shown(ctx, true, true),
+        PANELS_SLIDE_OUT => moon_shown(ctx, false, false),
+        PANELS_SLIDE_IN => moon_shown(ctx, true, false),
+        _ => {}
+    }
+}
+
+/// Stop counting steps for a few ticks (control was given or taken).
+fn pause_steps<C: ScriptProcessHost>(ctx: &mut C) {
+    ctx.field().uncounted = UNCOUNTED_TICKS;
+}
+
+/// Count the player's steps under the moon (before they move this tick).
+fn count_steps<C: ScriptProcessHost>(ctx: &mut C) {
+    let f = ctx.field();
+    if f.uncounted > 0 {
+        f.uncounted -= 1;
+    }
+    if !f.pad {
+        return;
+    }
+    let pos = f.overview.as_ref().map_or(f.walk.pos, |o| o.pos);
+    let d = std::array::from_fn::<f32, 3, _>(|i| pos[i] - f.counted_at[i]);
+    let mut step = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    f.counted_at = pos;
+    if step < SHORT_STEP {
+        step = 0.0;
+    }
+    if f.uncounted > 0 {
+        return;
+    }
+    if f.field < OVERVIEW_FIELDS {
+        step *= OVERVIEW_STEP;
+    }
+    ctx.global().moon_walked(step);
+}
+
+fn address<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<ProcessFn<C>> {
+    // The camp, the map, the save screen and encounters, which also hide it, are not ported.
+    if s.find_by_name(TITLE_PROCESS).is_some() {
+        ctx.field_view().show_location(None, [0, 0]);
+    } else if ctx.field().ride.is_none() {
+        place_panel(ctx);
+    }
+    None
+}
+
+/// Slide the place panel and show the name of where the player is.
+fn place_panel<C: ScriptProcessHost>(ctx: &mut C) {
+    let f = ctx.field();
+    if f.field >= NAMELESS_FIELDS {
+        return ctx.field_view().show_location(None, [0, 0]);
+    }
+    let (c, way) = (&mut f.panel_in, &mut f.panel_way);
+    let slide = |c: &mut f32, way: &mut i32, by: i32| {
+        *way = by;
+        *c += PANEL_STEP * by as f32;
+        if *c < 0.0 {
+            (*c, *way) = (0.0, 0);
+        } else if *c > 1.0 {
+            (*c, *way) = (1.0, 0);
+        }
+    };
+    match f.panels {
+        PANELS_OUT => (*c, *way) = (0.0, 0),
+        PANELS_IN => (*c, *way) = (1.0, 0),
+        PANELS_SLIDE_OUT if *c > 0.0 => slide(c, way, -1),
+        PANELS_SLIDE_IN if *c < 1.0 => slide(c, way, 1),
+        4..=7 if *c < 0.99 && *c > 0.01 && *way != 0 => {
+            let by = *way;
+            slide(c, way, by);
+        }
+        _ => {}
+    }
+    let x = ((1.0 - f.panel_in) * PANEL_SLIDE * PANEL_SCALE) as i32;
+    let (place, area) = f.overview.as_ref().map_or_else(|| f.walk.names(), |o| o.names());
+    let field = f.field;
+    let shown = |lengths: &[usize], n: u8, kind: &str| match lengths.get(usize::from(n)) {
+        Some(&l) => l >= SHOWN_NAME,
+        None => {
+            // The original fails here.
+            log::warn!("{kind} name {n} of field {field} is beyond its table");
+            false
+        }
+    };
+    let name = if let Some(n) = place {
+        shown(&f.place_names.clone(), n, "place").then(|| (format!("BASYO{field:02}_L{n:04}"), PLACE_COLOR))
+    } else if let Some(n) = area {
+        shown(&f.area_names.clone(), n, "area").then(|| (format!("AREA{field:02}_L{n:04}"), AREA_COLOR))
+    } else {
+        return;
+    };
+    match name {
+        Some((id, color)) => {
+            let text = color_tag(&ctx.name_text(&id), color);
+            ctx.field_view().show_location(Some(&text), [x, 0]);
+        }
+        None => ctx.field_view().show_location(None, [0, 0]),
+    }
+}
+
+/// Whether `field` is in the Vortex World.
+fn vortex(field: i32) -> bool {
+    !NOT_VORTEX.contains(&field) && !NOT_VORTEX_RANGE.contains(&field)
+}
+
+const MOON_PROCESS: &str = "Moon";
+const MOON_PRIORITY: u32 = 0x2B0B;
+
+/// Start the moon (once, at start-up): it moves with steps, hidden, new.
+pub fn start_moon<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>) {
+    let m = &mut ctx.global().moon;
+    m.state = (m.state | MOON_MOVES) & !MOON_SHOWN;
+    m.set_age(0);
+    (m.treasure, m.digging) = (0, 0);
+    ctx.field().moon_in = 0.0;
+    s.start(MOON_PROCESS, MOON_PRIORITY, 1, 1, Some(ProcessFn(moon::<C>)), None, None);
+}
+
+fn moon<C: ScriptProcessHost>(ctx: &mut C, _: &mut Scheduler<C>, _: ProcessId) -> Option<ProcessFn<C>> {
+    // (The save screen, which stops it too, is not ported.)
+    if !vortex(ctx.field().field) {
+        return None;
+    }
+    let m = ctx.global().moon;
+    let shown = m.state & MOON_SHOWN != 0;
+    let f = ctx.field();
+    f.moon_in = (f.moon_in + if shown { PANEL_STEP } else { -PANEL_STEP }).clamp(0.0, 1.0);
+    let x = ((1.0 - f.moon_in) * MOON_SLIDE) as i32;
+    let at = shown.then_some(([x, 0], m.phase()));
+    ctx.field_view().show_moon(at);
+    None
 }
