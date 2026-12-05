@@ -65,11 +65,13 @@
 - [x] The event at Yoyogi Park: placed lights, faces and lip movement, motion sounds
 - [x] Characters' shadows
 - [x] The town's overview, its places' pictures, things to examine on the ground
-- [ ] The field: people to talk to, moving doors, panels, map
-- [ ] Scene: shadows, final dithering, gradual sky fades, other events' looks, anti-aliasing option
-- [ ] Variables in messages, button guides, the mouse, the other languages' name entry screens
+- [x] The hospital: people, fixed cameras, opening doors, the lift, the events up to the roof and its movie
+- [ ] Pre-animated scenes, particle effects (both skipped in the hospital's basement), the full screen blur of movies
+- [ ] The field: people to talk to marked on the ground, panels (the place's name, the moon), map, people's shadows
+- [ ] Scene: final dithering, gradual sky fades, other events' looks
+- [ ] Other variables in messages, button guides, the mouse, the other languages' name entry screens
 - [ ] Text colour tags, fallback fonts, line-breaking rules for Japanese, Chinese and Korean
-- [ ] The UI brightness/contrast material the original applies to its screens
+- [x] The UI brightness/contrast material the original applies to its screens
 
 ## Later milestones
 
@@ -78,4 +80,3 @@
 - The field
 - Events: the rest of the script commands
 - Battle, demons and fusion
-- Movies in events

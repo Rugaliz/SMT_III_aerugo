@@ -19,9 +19,13 @@ pub const DOOR_RUN: u8 = 2;
 pub const DOOR_FALL: u8 = 3;
 pub const DOOR_JUMP: u8 = 4;
 pub const DOOR_LADDER: u8 = 5;
+pub const DOOR_LIFT: u8 = 6;
+pub const DOOR_SCRIPT: u8 = 9;
 pub const DOOR_WARP: u8 = 10;
 /// What a door leads to: a field.
 pub const LEADS_TO_FIELD: u8 = 0;
+/// A lift (the door's field is its number, the area the floor).
+pub const LEADS_TO_LIFT: u8 = 1;
 /// An event (the door's field is its number).
 pub const LEADS_TO_EVENT: u8 = 3;
 
@@ -40,6 +44,8 @@ pub struct Door {
     pub leaves: i16,
     /// The sound of its opening.
     pub sound: i16,
+    /// The names of its leaves, parts of the field.
+    pub leaf_names: [String; 2],
     pub leads_to: u8,
     /// Damage zone.
     pub zone: u8,
@@ -66,6 +72,32 @@ fn name(d: &[u8]) -> String {
     String::from_utf8_lossy(&d[..end]).into_owned()
 }
 
+/// Floors of a lift.
+pub const LIFT_FLOORS: usize = 6;
+
+/// A lift: the area inside it, its sound, how many floors it has, and their numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lift {
+    pub area: i32,
+    pub sound: i16,
+    pub count: i16,
+    pub floors: [i16; LIFT_FLOORS],
+    pub blocks: [i16; LIFT_FLOORS],
+}
+
+/// The lifts of a field.
+pub fn parse_lifts(d: &[u8]) -> Result<Vec<Lift>> {
+    ensure!(d.len() >= LIFTS * LIFT_BYTES, "door file too short");
+    let lift = |r: &[u8]| Lift {
+        area: i32::from_le_bytes([r[0], r[1], r[2], r[3]]),
+        sound: i16_at(r, 4),
+        count: i16_at(r, 6),
+        floors: std::array::from_fn(|i| i16_at(r, 8 + 2 * i)),
+        blocks: std::array::from_fn(|i| i16_at(r, 20 + 2 * i)),
+    };
+    Ok(d[..LIFTS * LIFT_BYTES].chunks_exact(LIFT_BYTES).map(lift).collect())
+}
+
 /// The doors of a field.
 pub fn parse_doors(d: &[u8]) -> Result<Vec<Door>> {
     let start = LIFTS * LIFT_BYTES;
@@ -80,6 +112,7 @@ pub fn parse_doors(d: &[u8]) -> Result<Vec<Door>> {
             event: i16_at(r, 18),
             leaves: i16_at(r, 20),
             sound: i16_at(r, 22),
+            leaf_names: [name(&r[24..24 + NAME_BYTES]), name(&r[36..36 + NAME_BYTES])],
             leads_to: r[48],
             zone: r[49],
             field: i16_at(r, 50),
@@ -134,6 +167,37 @@ pub struct Look {
     pub name: String,
     pub flags: [FlagLine; FLAG_LINES],
     pub messages: [MessageLine; MESSAGE_LINES],
+}
+
+/// How something is looked at: whether the player is shown, the point they stand at and the camera (either may be
+/// none).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LookView {
+    pub player: bool,
+    pub point: String,
+    pub camera: String,
+}
+
+/// What a line does besides: its kind and parameters.
+pub type LookExtra = [i32; 5];
+
+const VIEWS_START: usize = 0x2A0;
+const VIEW_BYTES: usize = 0x20;
+const EXTRAS_START: usize = 0x7A0;
+const EXTRA_BYTES: usize = 0x14;
+
+/// The views and the extras of the things to look at of a field.
+pub fn parse_views(d: &[u8]) -> Result<(Vec<LookView>, Vec<LookExtra>)> {
+    ensure!(d.len() >= LOOKS_START, "look file too short");
+    let int = |r: &[u8], i: usize| i32::from_le_bytes([r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]]);
+    let view = |r: &[u8]| LookView {
+        player: int(r, 0) == 1,
+        point: name(&r[8..8 + LOOK_NAME]),
+        camera: name(&r[20..20 + LOOK_NAME]),
+    };
+    let views = d[VIEWS_START..EXTRAS_START].chunks_exact(VIEW_BYTES).map(view).collect();
+    let extras = d[EXTRAS_START..LOOKS_START].chunks_exact(EXTRA_BYTES);
+    Ok((views, extras.map(|r| std::array::from_fn(|i| int(r, i))).collect()))
 }
 
 /// The things to look at of a field that are areas on the ground.

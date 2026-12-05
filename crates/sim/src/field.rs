@@ -5,10 +5,12 @@ use std::rc::Rc;
 use crate::collision::Collision;
 use crate::event::{self, EventHost};
 use crate::field_files::{
-    self, DOOR_AFTER_EVENT, Door, LEADS_TO_EVENT, LEADS_TO_FIELD, Look, MESSAGE_LINES, Sky,
+    self, DOOR_AFTER_EVENT, Door, LEADS_TO_EVENT, LEADS_TO_FIELD, LEADS_TO_LIFT, Lift, Look, LookExtra,
+    LookView, MESSAGE_LINES, Sky,
 };
 use crate::ground::{self, Area, Touch};
 use crate::input::Check;
+use crate::lift::{self, Ride, RideEnd, Sway};
 use crate::overview::Overview;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::save::Place;
@@ -70,8 +72,9 @@ const LOOK_SCRIPT: &str = "npctalk_label";
 const FIRST_MESSAGE: usize = 10;
 const LOOK_DOOR: i32 = 100;
 const NO_PROMPT: i32 = 199;
-/// The confirm button.
+/// The confirm and cancel buttons.
 const CONFIRM: u32 = 1;
+const CANCEL: u32 = 3;
 /// The camera mode of doors looked at before leaving.
 const CAMERA_AT_DOOR: u8 = 3;
 /// Ticks doors take to open: those with leaves of kinds 5 and 6, and the others.
@@ -96,6 +99,62 @@ pub struct Entry {
     pub camera: String,
     /// Where the player stands, if not at the point.
     pub place: Option<([f32; 3], [f32; 4])>,
+    /// The script that runs instead of the area's.
+    pub script: Option<&'static str>,
+}
+
+/// The camera mode of areas seen from one place.
+const CAMERA_FIXED: u8 = 1;
+
+/// Inside a lift: where one stands, and the script that runs.
+const LIFT_POINT: &str = "01pos_01";
+const LIFT_SCRIPT: &str = "elvstart_label";
+
+/// How far a leaf of a door moves each tick: most of them, and the slow kinds.
+const LEAF_STEP: f32 = 7.5;
+const SLOW_LEAF_STEP: f32 = 3.75;
+/// How much of its step a leaf of a slow door makes each tick (again and again).
+const SLOW_LEAF: [f32; 10] = [0.5, 1.4, 1.0, 0.5, 1.0, 0.6, 1.2, 0.8, 1.2, 0.8];
+/// The first of the leaf kinds that are slow.
+const SLOW_KIND: i16 = 5;
+/// The flag that makes doors open twice as fast and close again.
+const QUICK_DOORS_FLAG: i32 = 0xAF3;
+
+/// A leaf of a door that opens.
+#[derive(Clone, Debug)]
+struct Leaf {
+    name: String,
+    step: [f32; 3],
+    at: [f32; 3],
+    ticks: usize,
+    max: i32,
+}
+
+/// Which way a door's leaves move, by the direction (degrees) its area faces.
+fn leaf_step(kind: i16, yaw: f32) -> [f32; 3] {
+    let far = if kind >= SLOW_KIND { SLOW_LEAF_STEP } else { LEAF_STEP };
+    let aside = match yaw {
+        y if (45.0..=135.0).contains(&y) => [0.0, 0.0, far],
+        y if (135.0..=225.0).contains(&y) => [-far, 0.0, 0.0],
+        y if (225.0..=315.0).contains(&y) => [0.0, 0.0, -far],
+        _ => [far, 0.0, 0.0],
+    };
+    match kind {
+        1 | 5 => aside,
+        2 | 6 => aside.map(|v| -v),
+        3 | 7 => [0.0, -far, 0.0],
+        4 | 8 => [0.0, far, 0.0],
+        _ => [0.0; 3],
+    }
+}
+
+/// The direction (degrees, 0..360) something with rotation `q` faces, as doors take it.
+fn door_yaw(q: [f32; 4]) -> f32 {
+    let [x, y, z, w] = q;
+    let a = (2.0 * (x * z - y * w)).atan2(1.0 - 2.0 * (y * y + z * z));
+    #[allow(clippy::approx_constant)]
+    let degrees = a * 180.0 / 3.14;
+    if degrees < 0.0 { degrees + 360.0 } else { degrees }
 }
 
 /// The field.
@@ -128,8 +187,17 @@ pub struct FieldState {
     areas: Vec<Area>,
     touched_door: Option<usize>,
     doors: Vec<Door>,
+    /// Door leaves that opened.
+    leaves: Vec<Leaf>,
+    lifts: Vec<Lift>,
+    /// The lift the player is in: its number, and the floor, counted from the lowest.
+    lift: (usize, i32),
+    ride: Option<Ride>,
+    sway: Option<Sway>,
     /// The things to look at; the one being looked at, its area, and whether it leads on through a door.
     looks: Vec<Look>,
+    look_views: Vec<LookView>,
+    look_extras: Vec<LookExtra>,
     look: Option<usize>,
     touched_look: Option<usize>,
     look_exit: bool,
@@ -168,7 +236,14 @@ impl Default for FieldState {
             areas: Vec::new(),
             touched_door: None,
             doors: Vec::new(),
+            leaves: Vec::new(),
+            lifts: Vec::new(),
+            lift: (0, 0),
+            ride: None,
+            sway: None,
             looks: Vec::new(),
+            look_views: Vec::new(),
+            look_extras: Vec::new(),
             look: None,
             touched_look: None,
             look_exit: false,
@@ -216,6 +291,8 @@ pub trait FieldView {
     /// Show the prompt; a prompt already shown keeps its text.
     fn show_prompt(&mut self, text: &str);
     fn hide_prompt(&mut self);
+    /// Show where the player is, or not.
+    fn show_location(&mut self, text: Option<&str>);
     /// Load the picture at `path` (below the bundles' common folder, without its extension) of a bundle, hidden.
     /// Its number, 0 when there is none.
     fn load_picture(&mut self, bundle: &str, path: &str) -> i32;
@@ -239,6 +316,8 @@ pub trait FieldHost {
     fn walk_input(&self) -> WalkInput;
     /// The field terminal `terminal` is in; small terminals are numbered apart.
     fn terminal_field(&mut self, small: bool, terminal: i32) -> Option<i32>;
+    /// The number of the text language.
+    fn text_language(&self) -> usize;
 }
 
 /// The number of sound `n` of field `field`.
@@ -305,6 +384,12 @@ fn load_doors<C: EventHost>(ctx: &mut C, field: i32) -> Vec<Door> {
     }
 }
 
+/// The lifts of a field.
+fn load_lifts<C: EventHost>(ctx: &mut C, field: i32) -> Vec<Lift> {
+    let file = (field < DOOR_FIELDS).then(|| file(ctx, field, &format!("{}.wap", key(field)))).flatten();
+    file.and_then(|d| field_files::parse_lifts(&d).ok()).unwrap_or_default()
+}
+
 /// Continue from event `event` in field `field`.
 fn leave_event<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, field: i32, event: i32) {
     let doors = load_doors(ctx, field);
@@ -331,6 +416,7 @@ fn go_through<C: ScriptProcessHost>(
 ) {
     match door.leads_to {
         LEADS_TO_FIELD => {}
+        LEADS_TO_LIFT => return enter_lift(ctx, s, door),
         LEADS_TO_EVENT => return start_event(ctx, s, door, field),
         k => return log::warn!("doors leading to {k} are not ported"),
     }
@@ -359,9 +445,175 @@ fn go_through<C: ScriptProcessHost>(
         point: door.point.clone(),
         camera_mode: door.camera_mode,
         camera: door.camera.clone(),
-        place: None,
+        ..Entry::default()
     };
     call(s, entry);
+}
+
+/// Go into the lift a door leads to.
+fn enter_lift<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, door: &Door) {
+    let number = usize::from(door.field.max(1) as u16) - 1;
+    let f = ctx.field();
+    f.lift = (number, i32::from(door.area));
+    let Some(lift) = f.lifts.get(number) else {
+        return log::error!("field {} has no lift {number}", f.field);
+    };
+    let entry = Entry {
+        field: f.field,
+        area: lift.area,
+        point: LIFT_POINT.into(),
+        script: Some(LIFT_SCRIPT),
+        ..Entry::default()
+    };
+    call(s, entry);
+}
+
+/// Entry `n` of the table of the lift the player is in.
+pub fn lift_entry<C: ScriptProcessHost>(ctx: &mut C, n: i32) -> i32 {
+    let f = ctx.field();
+    f.lifts.get(f.lift.0).map_or(0, |l| l.entry(n, f.lift.1))
+}
+
+/// Ride the lift between two floors, counted from the top.
+pub fn ride_lift<C: ScriptProcessHost>(ctx: &mut C, from: i32, to: i32) {
+    let f = ctx.field();
+    let Some(lift) = f.lifts.get(f.lift.0) else { return };
+    let height = f.lift.1;
+    let ride = if from == to {
+        let at = lift.floor(from, height);
+        Ride::new(at, at)
+    } else {
+        Ride::new(lift.floor(from, height), lift.floor(to, height))
+    };
+    f.ride = Some(ride);
+    if ride.moves() {
+        sway(ctx, ride.up(), false);
+    }
+}
+
+fn sway<C: ScriptProcessHost>(ctx: &mut C, up: bool, stopping: bool) {
+    let height = ctx.scene().camera_height();
+    ctx.field().sway = height.map(|h| Sway::new(up, stopping, h));
+}
+
+/// What the ride has come to: 0 it goes on, 1 it has arrived, 2 the player stopped it.
+pub fn ride_ended<C: ScriptProcessHost>(ctx: &mut C) -> i32 {
+    let Some(ride) = ctx.field().ride else { return 0 };
+    match ride.end() {
+        RideEnd::Moving => 0,
+        RideEnd::Arrived => {
+            sway(ctx, ride.up(), true);
+            1
+        }
+        RideEnd::Cancelled => 2,
+    }
+}
+
+/// The ride is over.
+pub fn end_ride<C: ScriptProcessHost>(ctx: &mut C) {
+    let f = ctx.field();
+    (f.ride, f.sway) = (None, None);
+    let (sounds, backend) = ctx.sounds();
+    sounds.stop_effects(backend, -1);
+}
+
+/// One tick of a ride: the floor is told.
+fn tick_ride<C: ScriptProcessHost>(ctx: &mut C) {
+    if ctx.field().ride.is_none() {
+        return ctx.field_view().show_location(None);
+    }
+    let cancel = ctx.name_pad(CANCEL, 0, Check::Trigger);
+    let Some(ride) = &mut ctx.field().ride else { return };
+    let floor = ride.tick(cancel);
+    let text = lift::floor_name(floor, ctx.text_language());
+    ctx.field_view().show_location(Some(&format!("<material=\"TMC00\">{text}")));
+}
+
+/// Leave the lift at the floor `select`, counted from the top (any other: the one it is at).
+pub fn leave_lift<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, select: i32) {
+    let f = ctx.field();
+    let (number, height) = f.lift;
+    let Some(lift) = f.lifts.get(number).copied() else { return };
+    let count = i32::from(lift.count);
+    let floor = if select >= count { height } else { count - select - 1 };
+    let (field, doors) = (f.field, f.doors.clone());
+    let door = doors.iter().enumerate().find(|(_, d)| {
+        (d.flag == 0 || ctx.global().flag(i32::from(d.flag)))
+            && d.kind == field_files::DOOR_LIFT
+            && usize::from(d.event.max(1) as u16) - 1 == number
+            && i32::from(d.leaves) == floor
+            && matches!(d.leads_to, LEADS_TO_FIELD | LEADS_TO_EVENT)
+    });
+    match door {
+        Some((i, d)) => go_through(ctx, s, i, d, field),
+        None => log::error!("no way out of the lift at floor {floor}"),
+    }
+}
+
+/// Leave by the way scripts know as number `n`.
+pub fn leave_by<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, n: i32) {
+    let f = ctx.field();
+    let (field, doors) = (f.field, f.doors.clone());
+    let door = doors.iter().enumerate().find(|(_, d)| {
+        (d.flag == 0 || ctx.global().flag(i32::from(d.flag)))
+            && d.kind == field_files::DOOR_SCRIPT
+            && i32::from(d.event) == n
+    });
+    if let Some((i, d)) = door {
+        go_through(ctx, s, i, d, field);
+    }
+}
+
+/// The text of a message variable of kind `kind` with value `n`.
+pub fn variable_text<C: ScriptProcessHost>(ctx: &mut C, kind: i32, n: i32) -> Option<String> {
+    match kind {
+        0 => Some(n.to_string()),
+        4 => Some(lift::floor_name(n, ctx.text_language())),
+        _ => {
+            log::warn!("message variables of kind {kind} are not ported");
+            None
+        }
+    }
+}
+
+/// Start event `event`; scripts end.
+pub fn call_event<C: ScriptProcessHost>(s: &mut Scheduler<C>, event: i32) {
+    sequence::call(s, event::SEQUENCE, Some(Rc::new(event)), 4, false);
+}
+
+/// Go to a field.
+pub fn call_field<C: ScriptProcessHost>(
+    ctx: &mut C,
+    s: &mut Scheduler<C>,
+    field: i32,
+    area: i32,
+    point: String,
+) {
+    fade_music_out(ctx);
+    call(s, Entry { field, area, point, ..Entry::default() });
+}
+
+/// Stop the field's music, or fade it out.
+pub fn end_music<C: ScriptProcessHost>(ctx: &mut C, fade: bool) {
+    if fade {
+        return fade_music_out(ctx);
+    }
+    let last = ctx.field().last_music;
+    let (sounds, backend) = ctx.sounds();
+    sounds.stop_music_number(backend, last);
+    ctx.field().music = 0;
+}
+
+/// Keep the camera where camera `id` stands, looking at the player.
+pub fn fix_camera<C: ScriptProcessHost>(ctx: &mut C, id: i32) {
+    let Some(eye) = ctx.scene().camera_pos(id) else {
+        return log::warn!("fixed camera: {id} is not a camera");
+    };
+    place_player(ctx);
+    let w = &mut ctx.field().walk;
+    w.fix_camera(eye);
+    let view = w.camera_view();
+    ctx.scene().follow = Some(view);
 }
 
 /// Begin at a terminal, in a game that was loaded.
@@ -403,6 +655,7 @@ pub fn call_place<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, at: &Place) {
         camera_mode: at.camera_mode,
         camera: format!("01cam_{:02}", at.camera),
         place: Some((at.pos, at.rot)),
+        script: None,
     };
     call(s, entry);
 }
@@ -563,11 +816,59 @@ pub fn look_next<C: ScriptProcessHost>(ctx: &mut C, line: i32, answer: i32) -> i
         if l.flags[1] != 0 {
             ctx.global().set_flag(i32::from(l.flags[1]));
         }
-        if l.view != 0 || l.extra != 0 {
-            log::warn!("views and extras of things to look at are not ported");
+        look_extra(ctx, usize::from(l.extra));
+        if l.view != 0 {
+            look_view(ctx, usize::from(l.view));
         }
+    } else if to == 0 && !ctx.scene().following {
+        reset_camera_mode(ctx);
     }
     to
+}
+
+/// Things lines of things to look at do besides: an item (number and how many).
+const EXTRA_ITEM: i32 = 2;
+
+fn look_extra<C: ScriptProcessHost>(ctx: &mut C, n: usize) {
+    if n == 0 {
+        return;
+    }
+    match ctx.field().look_extras.get(n).copied() {
+        Some([EXTRA_ITEM, item, count, ..]) => ctx.global().add_item(item, count),
+        Some([0, ..]) | None => {}
+        Some([k, ..]) => log::warn!("extras of kind {k} of things to look at are not ported"),
+    }
+}
+
+fn look_view<C: ScriptProcessHost>(ctx: &mut C, n: usize) {
+    let Some(v) = ctx.field().look_views.get(n).cloned() else { return };
+    let scene = ctx.scene();
+    let player = scene.player;
+    if let Some(u) = scene.player_unit() {
+        u.shown = v.player;
+    }
+    if let Some(player) = player.filter(|_| !v.point.is_empty()) {
+        let point = scene.search(&v.point);
+        scene.place_unit(player, point);
+    }
+    if v.camera.is_empty() {
+        scene.select_follow_camera();
+        reset_camera_mode(ctx);
+    } else {
+        scene.select_camera_named(&v.camera);
+    }
+}
+
+/// Put the camera that follows the player, or stands, where it belongs.
+fn reset_camera_mode<C: ScriptProcessHost>(ctx: &mut C) {
+    let w = &mut ctx.field().walk;
+    if let Some(eye) = w.fixed() {
+        w.fix_camera(eye);
+        let view = w.camera_view();
+        ctx.scene().follow = Some(view);
+    } else {
+        reset_camera(ctx);
+    }
 }
 
 /// The kind (`column` 0) or message (1) of a line of what is looked at.
@@ -614,6 +915,7 @@ pub fn look_prompt<C: ScriptProcessHost>(ctx: &mut C) -> i32 {
                     return match look.action {
                         0 => NO_PROMPT,
                         1 => 2,
+                        2 => LOOK_DOOR,
                         3 => 1,
                         _ => 0,
                     };
@@ -647,6 +949,7 @@ fn start_area_script<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, ar
 
 fn end_area_script<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, area: usize, script: &str) {
     ctx.field().areas[area].process = None;
+    ctx.scene().script.clear();
     if let Some(id) = s.find_by_name(script) {
         s.kill(ctx, id, 0);
     }
@@ -747,12 +1050,47 @@ pub fn open_door<C: ScriptProcessHost>(ctx: &mut C, id: ProcessId) {
         field_files::DOOR_WARP => sound(ctx, WARP_SOUND, true),
         field_files::DOOR => {
             sound(ctx, i32::from(door.sound), true);
-            if door.event != 0 || door.leaves != 0 {
-                log::warn!("moving doors are not ported");
-            }
+            move_leaves(ctx, &door);
         }
         k => log::warn!("ways of kind {k} are not ported"),
     }
+}
+
+/// Start the leaves of a door.
+fn move_leaves<C: ScriptProcessHost>(ctx: &mut C, door: &Door) {
+    if ctx.global().flag(QUICK_DOORS_FLAG) {
+        log::warn!("quick doors are not ported");
+    }
+    let kinds = [door.event, door.leaves];
+    let max =
+        if kinds.iter().any(|k| (SLOW_KIND..=SLOW_KIND + 3).contains(k)) { SLOW_DOOR } else { QUICK_DOOR };
+    let rot = ctx.scene().objects().points.iter().find(|p| p.name == door.name).map(|p| p.rot);
+    let Some(yaw) = rot.map(door_yaw) else { return };
+    let f = ctx.field();
+    for (kind, name) in kinds.into_iter().zip(&door.leaf_names) {
+        if kind == 0 || name.is_empty() || f.leaves.iter().any(|l| l.name == *name) {
+            continue;
+        }
+        let step = leaf_step(kind, yaw);
+        f.leaves.push(Leaf { name: name.clone(), step, at: [0.0; 3], ticks: 0, max });
+    }
+}
+
+/// One tick of the leaves that open.
+fn tick_leaves<C: ScriptProcessHost>(ctx: &mut C) {
+    let mut leaves = std::mem::take(&mut ctx.field().leaves);
+    for l in &mut leaves {
+        if l.ticks as i32 >= l.max {
+            continue;
+        }
+        let share = if l.max == SLOW_DOOR { SLOW_LEAF[l.ticks % SLOW_LEAF.len()] } else { 1.0 };
+        for (at, step) in l.at.iter_mut().zip(l.step) {
+            *at += step * share;
+        }
+        l.ticks += 1;
+        ctx.scene().place_part(&l.name, l.at);
+    }
+    ctx.field().leaves = leaves;
 }
 
 /// How many ticks the door last touched takes to open.
@@ -918,6 +1256,7 @@ fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
         ctx.field_view().hide_prompt();
     }
     ctx.field().prompt = Prompt::default();
+    ctx.field_view().show_location(None);
     for id in std::mem::take(&mut ctx.field().scripts) {
         if s.exists(id) {
             s.kill(ctx, id, 0);
@@ -936,6 +1275,10 @@ fn check<C: EventHost>(_: &mut C, _: &mut Scheduler<C>) -> i32 {
 fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<ProcessFn<C>> {
     if sequence::next_sequence(s) != -1 {
         return None;
+    }
+    if ctx.field().phase > 1 {
+        tick_ride(ctx);
+        tick_leaves(ctx);
     }
     let phase = ctx.field().phase;
     match phase {
@@ -1102,6 +1445,9 @@ fn walk<C: ScriptProcessHost>(ctx: &mut C) {
 /// One tick of the camera following the player.
 fn camera<C: ScriptProcessHost>(ctx: &mut C) {
     if !ctx.scene().following {
+        if let Some(height) = ctx.field().sway.as_mut().and_then(Sway::tick) {
+            ctx.scene().set_camera_height(height);
+        }
         return;
     }
     place_player(ctx);
@@ -1192,8 +1538,7 @@ fn enter<C: EventHost>(ctx: &mut C) {
         None => 0,
     };
     let scene = ctx.scene();
-    scene.begin(0);
-    scene.place = Some((field, area));
+    scene.begin_area((field, area));
     scene.set_light_color(0, DEFAULT_LIGHT);
     scene.set_light_dir(0, DEFAULT_LIGHT_DIR);
     scene.set_ambient(0, DEFAULT_AMBIENT);
@@ -1219,17 +1564,25 @@ fn enter<C: EventHost>(ctx: &mut C) {
     ctx.scene().overview = overview;
     set_sky(ctx, sky, 0);
     let doors = load_doors(ctx, field);
-    let looks = match file(ctx, field, &format!("{k}.inf")).map(|d| field_files::parse_looks(&d)) {
+    let looks = file(ctx, field, &format!("{k}.inf")).map(|d| {
+        let (views, extras) = field_files::parse_views(&d)?;
+        Ok::<_, anyhow::Error>((field_files::parse_looks(&d)?, views, extras))
+    });
+    let (looks, views, extras) = match looks {
         Some(Ok(l)) => l,
         Some(Err(e)) => {
             log::error!("things to look at of field {field}: {e:#}");
-            Vec::new()
+            Default::default()
         }
-        None => Vec::new(),
+        None => Default::default(),
     };
     let areas = ground::areas(ctx.scene().objects());
+    let lifts = load_lifts(ctx, field);
     let f = ctx.field();
     (f.doors, f.areas, f.door, f.touched_door) = (doors, areas, None, None);
+    (f.lifts, f.ride, f.sway) = (lifts, None, None);
+    (f.look_views, f.look_extras) = (views, extras);
+    f.leaves.clear();
     (f.looks, f.look, f.touched_look, f.look_exit) = (looks, None, None, false);
     let collision = Collision::new(ctx.scene().collision());
     log::debug!("{} collision faces", collision.face_count());
@@ -1248,8 +1601,18 @@ fn enter<C: EventHost>(ctx: &mut C) {
         (f.overview, f.pad) = (Some(o), false);
     } else {
         ctx.field().overview = None;
+        let Entry { camera_mode, camera, .. } = ctx.field().entry.clone();
         let scene = ctx.scene();
-        let w = Walk::new(collision, pos, heading);
+        let mut w = Walk::new(collision, pos, heading);
+        if camera_mode == CAMERA_FIXED {
+            let eye = scene.objects().cameras.iter().find(|c| c.place.name == camera).map(|c| c.place.pos);
+            match eye {
+                Some(eye) => w.fix_camera(eye),
+                None => log::error!("area {field}/{area} has no camera {camera}"),
+            }
+        } else if camera_mode != 0 {
+            log::warn!("camera mode {camera_mode} is not ported");
+        }
         scene.follow = Some(w.camera_view());
         scene.select_follow_camera();
         let f = ctx.field();
@@ -1302,7 +1665,11 @@ pub fn set_sky<C: ScriptProcessHost>(ctx: &mut C, index: i32, ticks: i32) {
 fn run_start_script<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) {
     let f = ctx.field();
     let after = f.after.flags & AFTER_SCRIPT != 0 && !f.after.script.is_empty();
-    let name = if after { f.after.script.clone() } else { f.start_script.clone() };
+    let name = match f.entry.script {
+        Some(script) => script.into(),
+        None if after => f.after.script.clone(),
+        None => f.start_script.clone(),
+    };
     let field = f.field;
     if name.is_empty() {
         return;
@@ -1333,6 +1700,7 @@ pub fn start_script<C: ScriptProcessHost>(
         log::warn!("field script {name} not found");
         return None;
     };
+    ctx.scene().script = name.into();
     let id = script_process::start(ctx, s, SCRIPT_PRIORITY, script, p, 1)?;
     ctx.field().scripts.push(id);
     Some(id)

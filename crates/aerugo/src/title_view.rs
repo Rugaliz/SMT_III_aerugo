@@ -118,6 +118,8 @@ pub struct TitleScreens {
     /// What the keyboard's keys are called, by number.
     pub key_names: HashMap<i32, String>,
     pub(crate) prompt: Option<NodeId>,
+    pub(crate) location: Option<NodeId>,
+    pub(crate) location_shown: bool,
     /// The scripts' pictures, by number.
     pub(crate) pictures: Vec<NodeId>,
     pub(crate) place_title: Option<crate::field_view::PlaceTitle>,
@@ -146,6 +148,8 @@ impl TitleScreens {
             key_names: HashMap::new(),
             license_scroll: 1.0,
             prompt: None,
+            location: None,
+            location_shown: false,
             pictures: Vec::new(),
             place_title: None,
         }

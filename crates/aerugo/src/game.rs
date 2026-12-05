@@ -271,12 +271,26 @@ impl Game {
         message::start_processes(s);
         self.rng.seed(BOOT_SEED);
         sequence::init(s);
-        match (start_place(), self.start_slot()) {
-            (Some(entry), _) => field::call(s, entry),
-            (_, Some((small, terminal))) => field::call_terminal(self, s, small, terminal),
+        for flag in numbers("AERUGO_FLAGS") {
+            self.global.set_flag(flag);
+        }
+        match (start_place(), numbers("AERUGO_EVENT").as_slice(), self.start_slot()) {
+            (Some(entry), ..) => field::call(s, entry),
+            (_, &[event, field], _) => {
+                self.field.next = (field, event);
+                field::call_event(s, event);
+            }
+            (.., Some((small, terminal))) => field::call_terminal(self, s, small, terminal),
             _ => sequence::call(s, BOOT_SEQUENCE, None, 0, false),
         }
     }
+}
+
+/// The numbers in an environment variable, for development: `AERUGO_FLAGS=<flag>,...` sets event flags,
+/// `AERUGO_EVENT=<event>,<field to go on in>` starts with an event.
+fn numbers(variable: &str) -> Vec<i32> {
+    let v = std::env::var(variable).unwrap_or_default();
+    v.split(',').filter_map(|n| n.trim().parse().ok()).collect()
 }
 
 /// Where to start instead of the title, for development: `AERUGO_FIELD=<field>,<area>,<point>`.
@@ -327,6 +341,9 @@ impl FieldHost for Game {
     }
     fn field(&mut self) -> &mut FieldState {
         &mut self.field
+    }
+    fn text_language(&self) -> usize {
+        self.language as usize
     }
     fn terminal_field(&mut self, small: bool, terminal: i32) -> Option<i32> {
         let data = self.assets.borrow_mut().object(TERMINALS_BUNDLE, TERMINALS);

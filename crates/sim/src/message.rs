@@ -8,6 +8,7 @@
 
 use crate::lips::{LipEvent, Speech};
 use crate::message_text::{self, MessageText, TextContext, TextStart};
+use crate::names::NameKind;
 use crate::process::{ProcessFn, ProcessHost, ProcessId, Scheduler};
 
 /// Message instances that can exist at once.
@@ -362,6 +363,55 @@ struct Instance {
     ctr_key: i32,
     isdraw: i32,
     select: Select,
+    /// What scripts put in the variables of its texts.
+    variables: Vec<String>,
+}
+
+/// How many variables texts have.
+const VARIABLES: usize = 32;
+
+/// The text context with a script's variables.
+struct WithVariables<'a> {
+    text: &'a dyn TextContext,
+    variables: &'a [String],
+}
+
+impl TextContext for WithVariables<'_> {
+    fn localize(&self, id: &str) -> String {
+        self.text.localize(id)
+    }
+
+    fn western(&self) -> bool {
+        self.text.western()
+    }
+
+    fn chinese_or_korean(&self) -> bool {
+        self.text.chinese_or_korean()
+    }
+
+    fn in_facility(&self) -> bool {
+        self.text.in_facility()
+    }
+
+    fn field_id(&self) -> i32 {
+        self.text.field_id()
+    }
+
+    fn western_speed_scale(&self) -> f32 {
+        self.text.western_speed_scale()
+    }
+
+    fn name(&self, kind: NameKind, who: i32) -> String {
+        self.text.name(kind, who)
+    }
+
+    fn word_wrap(&self, text: String, spaces: bool) -> String {
+        self.text.word_wrap(text, spaces)
+    }
+
+    fn variable(&self, n: i32) -> String {
+        usize::try_from(n).ok().and_then(|n| self.variables.get(n)).cloned().unwrap_or_default()
+    }
 }
 
 /// A script's choice.
@@ -403,6 +453,7 @@ impl Instance {
             ctr_key: 0,
             isdraw: 0,
             select: Select { select: -1, ..Default::default() },
+            variables: vec![String::new(); VARIABLES],
         };
         i.reset_window(0, 0);
         i
@@ -720,7 +771,8 @@ impl MessageManager {
         let manager_instant = self.stat & 1 != 0;
         let Some(i) = self.inst(handle) else { return };
         let bytes = usize::try_from(i.page).ok().and_then(|p| i.pages.get(p)).cloned().unwrap_or_default();
-        let mut text = message_text::analyze(&bytes, i.start, env.text, true);
+        let words = WithVariables { text: env.text, variables: &i.variables };
+        let mut text = message_text::analyze(&bytes, i.start, &words, true);
         if mode == 2 {
             i.text = Some(text);
             return;
@@ -1158,6 +1210,24 @@ impl MessageManager {
         self.update_choices(view);
     }
 
+    /// Put text in variable `n`.
+    pub fn set_variable(&mut self, handle: i32, n: i32, text: String) {
+        let Some(i) = self.inst(handle) else { return };
+        match usize::try_from(n).ok().and_then(|n| i.variables.get_mut(n)) {
+            Some(v) => *v = text,
+            None => log::warn!("there is no message variable {n}"),
+        }
+    }
+
+    /// Start the next choice at option `n`.
+    pub fn start_choice_at(&mut self, handle: i32, n: i32) {
+        let Some(i) = self.inst(handle) else { return };
+        let mask = i.select.mask;
+        let shown = |k: &i32| mask >> k & 1 == 0;
+        let n = n.clamp(0, 31);
+        i.select.select = if shown(&n) { (0..n).filter(shown).count() as i32 } else { 0 };
+    }
+
     /// Have button `key` pick option `index` of the next choice.
     pub fn set_select_key(&mut self, handle: i32, key: i32, index: i32) {
         if key != PAD_CANCEL as i32 {
@@ -1209,7 +1279,8 @@ impl MessageManager {
                 continue;
             }
             let bytes = o.split(|&b| b == 0).next().unwrap_or(&[]);
-            let t = message_text::analyze(bytes, start, env.text, true);
+            let words = WithVariables { text: env.text, variables: &i.variables };
+            let t = message_text::analyze(bytes, start, &words, true);
             all.runs.extend(t.runs);
         }
         all.show_all();

@@ -8,6 +8,7 @@ use crate::fade::FadeHost;
 use crate::field::{self, FieldHost};
 use crate::global::GlobalHost;
 use crate::message::{MessageEnv, MessageHost, MessageManager};
+use crate::movie::{self, MovieHost};
 use crate::name_entry::{self, NameEntryHost};
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::scene::{self, SceneHost};
@@ -129,8 +130,49 @@ mod cmd {
     pub const NAME_ENTRY: u16 = 289;
     pub const CHANGE_MUSIC: u16 = 312;
     pub const WINDOW_TYPE: u16 = 352;
+    pub const FLAG_CLEAR: u16 = 9;
+    pub const PLAY_MUSIC_NUMBER: u16 = 12;
+    pub const RUMBLE: u16 = 26;
+    pub const CLEAR_SCENE: u16 = 35;
+    pub const START_CHOICE: u16 = 64;
+    pub const STOP_MUSIC: u16 = 69;
+    pub const WAIT_CAMERA_PATH: u16 = 85;
+    pub const TURN_UNIT: u16 = 86;
+    pub const CALL_FIELD: u16 = 93;
+    pub const CALL_EVENT: u16 = 102;
+    pub const MOVE_PART: u16 = 107;
+    pub const WAIT_PART: u16 = 108;
+    pub const SET_VARIABLE: u16 = 113;
+    pub const WAIT_BLEND: u16 = 116;
+    pub const PLAY_MOVIE: u16 = 80;
+    pub const STOP_MOVIE: u16 = 81;
+    pub const MOVIE_PLAYS: u16 = 82;
+    pub const WAIT_MOVIE: u16 = 363;
+    pub const WAIT_GROUP: u16 = 68;
+    pub const GROUP_WAIT: u16 = 150;
+    pub const CALL_NEXT: u16 = 151;
+    pub const FILTERS_OFF: u16 = 153;
+    pub const STOP_EFFECT: u16 = 217;
+    pub const FIX_CAMERA: u16 = 163;
+    pub const END_PROCESS: u16 = 166;
+    pub const MOVE_LIGHT: u16 = 198;
+    pub const DISTORTION_OFF: u16 = 243;
+    pub const MAP_SEEN: u16 = 273;
+    pub const CAST_SHADOW: u16 = 291;
+    pub const LIFT_ENTRY: u16 = 512;
+    pub const LEAVE_LIFT: u16 = 513;
+    pub const RIDE_LIFT: u16 = 521;
+    pub const END_RIDE: u16 = 522;
+    pub const RIDE_ENDED: u16 = 523;
+    pub const LEAVE_BY: u16 = 527;
+    pub const FIELD_MUSIC_STOP: u16 = 531;
+    pub const FIELD_MUSIC_FADE: u16 = 534;
+    pub const LIGHT_PERSON: u16 = 542;
 }
 
+/// The music played by number that fades in, and over how many seconds.
+const FADED_IN_MUSIC: i32 = 0x46_0002;
+const MUSIC_FADE_IN: f32 = 2.0;
 /// The flag-check command reads a configuration bit instead of an event flag for this flag number.
 const CONFIG_FLAG: i32 = 0xAF2;
 /// That configuration bit.
@@ -138,7 +180,7 @@ const CONFIG_FLAG_BIT: u32 = 9;
 
 /// What script processes need from the game.
 pub trait ScriptProcessHost:
-    MessageHost + FadeHost + GlobalHost + NameEntryHost + SceneHost + FieldHost
+    MessageHost + FadeHost + GlobalHost + NameEntryHost + SceneHost + FieldHost + MovieHost + 'static
 {
     /// The sound system and what plays its clips.
     fn sounds(&mut self) -> (&mut Sounds, &mut dyn SoundBackend);
@@ -263,6 +305,7 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
             }
             cmd::SHOW_FIELD => scene::load_field(self.ctx, i[0], i[1]),
             cmd::REMOVE_FIELD => scene::clear_field(self.ctx),
+            cmd::CLEAR_SCENE => scene::clear(self.ctx),
             cmd::ADD_UNIT => {
                 let id = scene::add_unit(self.ctx, i[0], i[1]);
                 work.set_return(id);
@@ -295,16 +338,13 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
                 self.ctx.scene().start_group(i[0], i[1], i[2], i[3] + i[4], mode);
             }
             cmd::UNIT_LIGHT => self.ctx.scene().light_unit(i[0]),
-            cmd::UNIT_SHADOW => self.ctx.scene().shade_unit(i[0]),
+            cmd::UNIT_SHADOW => self.ctx.scene().shade_unit(i[0], true),
             cmd::PAUSE_PATH => self.ctx.scene().pause_path(i[0], true),
             cmd::RESUME_PATH => self.ctx.scene().pause_path(i[0], false),
             cmd::LIPS => self.ctx.scene().set_lips(i[0], i[1], i[2], true),
             cmd::SET_LIPS => self.ctx.scene().set_lips(i[0], i[1], i[2], false),
             cmd::LINK_LIGHT => {
-                if i[1] != 0 {
-                    log::warn!("gradual changes of light are not ported");
-                }
-                self.ctx.scene().link_light(i[0], i[2]);
+                self.ctx.scene().link_light(i[0], i[1], i[2]);
             }
             cmd::SOFTEN => {
                 let [soften, bias] = self.floats(work, 1);
@@ -367,9 +407,17 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
             }
             cmd::FILTER_ON => self.ctx.scene().effects.filter_on(i[0]),
             cmd::FILTER_OFF => self.ctx.scene().effects.filter_off(i[0]),
-            // Toon softness is the units' own in the events ported so far; unit shadows and the sky's blur are
-            // not ported.
-            cmd::UNIT_SHADOW_OFF | cmd::SKY_BLUR_ON => {}
+            cmd::UNIT_SHADOW_OFF | cmd::CAST_SHADOW => self.ctx.scene().shade_unit(i[0], false),
+            cmd::GROUP_WAIT => self.ctx.scene().set_group_wait(i[0], i[1], i[2]),
+            cmd::FILTERS_OFF => self.ctx.scene().effects.filter_off(0),
+            cmd::TURN_UNIT => self.ctx.scene().turn_unit(i[0], i[1], i[2]),
+            cmd::MOVE_LIGHT => self.ctx.scene().move_light(i[0], i[1]),
+            cmd::MOVE_PART => self.ctx.scene().move_part(i[0], i[1], i[2] != 0),
+            cmd::WAIT_BLEND => self.ctx.scene().set_wait_blend(i[0], i[1] + i[2]),
+            cmd::LIGHT_PERSON => self.ctx.scene().light_person(i[0]),
+            cmd::DISTORTION_OFF => self.ctx.scene().effects.distortion_off(i[0]),
+            // The sky's blur is not ported.
+            cmd::SKY_BLUR_ON => {}
             _ => return false,
         }
         true
@@ -699,6 +747,139 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 self.s.request_end(self.me);
                 true
             }
+            cmd::FLAG_CLEAR => {
+                let n = work.int_arg(self, 0);
+                self.ctx.global().clear_flag(n);
+                true
+            }
+            cmd::PLAY_MUSIC_NUMBER => {
+                let n = work.int_arg(self, 0);
+                let (sounds, backend) = self.ctx.sounds();
+                if n == FADED_IN_MUSIC {
+                    sounds.fade_in_music_number(backend, n, MUSIC_FADE_IN);
+                } else {
+                    sounds.play_music(backend, n);
+                }
+                true
+            }
+            cmd::STOP_MUSIC => {
+                let (sounds, backend) = self.ctx.sounds();
+                sounds.stop_music_number(backend, -1);
+                true
+            }
+            cmd::PLAY_MOVIE => {
+                let id = work.int_arg(self, 0);
+                movie::play(self.ctx, self.s, id) == 1
+            }
+            cmd::STOP_MOVIE => {
+                movie::stop(self.ctx, self.s);
+                true
+            }
+            cmd::MOVIE_PLAYS => {
+                let ended = movie::check_end(self.ctx);
+                work.set_return(i32::from(ended == 0));
+                true
+            }
+            // The movie is playing already once the command that starts it is done.
+            cmd::WAIT_MOVIE => true,
+            cmd::WAIT_GROUP => {
+                let (unit, group) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                let (scene, view) = self.ctx.scene_view();
+                scene.group_rests(unit, group, view)
+            }
+            cmd::STOP_EFFECT => {
+                let (event, n) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                if let Some(n) = sound::event_sound(event, n) {
+                    let (sounds, backend) = self.ctx.sounds();
+                    sounds.stop_effects(backend, n);
+                }
+                true
+            }
+            cmd::START_CHOICE => {
+                let n = work.int_arg(self, 0);
+                if handle >= 0 {
+                    self.messages(|m, _| m.start_choice_at(handle, n));
+                }
+                true
+            }
+            cmd::SET_VARIABLE => {
+                let i = [0, 1, 2].map(|n| work.int_arg(self, n));
+                let text = field::variable_text(self.ctx, i[2], i[1]);
+                if let Some(text) = text.filter(|_| handle >= 0) {
+                    self.messages(|m, _| m.set_variable(handle, i[0], text));
+                }
+                true
+            }
+            cmd::WAIT_CAMERA_PATH | cmd::WAIT_PART => {
+                let id = work.int_arg(self, 0);
+                self.ctx.scene().path_ended(id)
+            }
+            cmd::CALL_NEXT => {
+                let (field, event) = (work.int_arg(self, 1), work.int_arg(self, 2));
+                self.ctx.field().next = (field, event);
+                true
+            }
+            cmd::CALL_EVENT => {
+                let event = work.int_arg(self, 0);
+                field::call_event(self.s, event);
+                self.s.request_end(self.me);
+                true
+            }
+            cmd::CALL_FIELD => {
+                let (field, area) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                let point = String::from_utf8_lossy(work.str_arg(2)).trim_end_matches('\0').to_string();
+                field::call_field(self.ctx, self.s, field, area, point);
+                self.s.request_end(self.me);
+                true
+            }
+            cmd::FIX_CAMERA => {
+                let id = work.int_arg(self, 0);
+                field::fix_camera(self.ctx, id);
+                true
+            }
+            cmd::LIFT_ENTRY => {
+                let n = work.int_arg(self, 0);
+                let v = field::lift_entry(self.ctx, n);
+                work.set_return(v);
+                true
+            }
+            cmd::LEAVE_LIFT => {
+                let floor = work.int_arg(self, 0);
+                field::leave_lift(self.ctx, self.s, floor);
+                true
+            }
+            cmd::RIDE_LIFT => {
+                let (from, to) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                field::ride_lift(self.ctx, from, to);
+                true
+            }
+            cmd::END_RIDE => {
+                field::end_ride(self.ctx);
+                true
+            }
+            cmd::RIDE_ENDED => {
+                let v = field::ride_ended(self.ctx);
+                work.set_return(v);
+                true
+            }
+            cmd::LEAVE_BY => {
+                let n = work.int_arg(self, 0);
+                field::leave_by(self.ctx, self.s, n);
+                true
+            }
+            cmd::FIELD_MUSIC_STOP | cmd::FIELD_MUSIC_FADE => {
+                field::end_music(self.ctx, index == cmd::FIELD_MUSIC_FADE);
+                true
+            }
+            cmd::END_PROCESS => {
+                let unique = work.int_arg(self, 0);
+                if let Some(p) = self.s.find_by_unique_id(unique) {
+                    self.s.kill(self.ctx, p, 0);
+                }
+                true
+            }
+            // Controllers' rumbling and the map are not ported.
+            cmd::RUMBLE | cmd::MAP_SEEN => true,
             _ if self.scene_command(index, work) => true,
             _ => {
                 if self.ctx.unported_commands().insert(index) {

@@ -116,6 +116,10 @@ pub trait TextContext {
     fn western_speed_scale(&self) -> f32;
     /// The name `kind` of person `who`.
     fn name(&self, kind: NameKind, who: i32) -> String;
+    /// What scripts have put in variable `n`.
+    fn variable(&self, _n: i32) -> String {
+        String::new()
+    }
     /// Line breaking for the message window (`spaces`: words are separated by spaces).
     fn word_wrap(&self, text: String, spaces: bool) -> String;
 }
@@ -403,7 +407,7 @@ fn replace_localize_text(
                         3 | 4 => tagged.push_str(&ctx.name(NameKind::Last, number)),
                         5 | 6 => tagged.push_str(&ctx.name(NameKind::Full, number)),
                         7 | 8 => tagged.push_str(&ctx.name(NameKind::Nick, number)),
-                        _ => log::debug!("message tag {tag} ({}) not ported", VALUE_TAGS[t]),
+                        _ => tagged.push_str(&ctx.variable(number)),
                     }
                 }
             }

@@ -203,12 +203,16 @@ pub struct FieldPath {
     pub pos: Track<3>,
     pub rot: Track<4>,
     pub fovy: Track<1>,
+    /// For lights: distances, softness and bias, color and ambient color.
+    pub light: Track<10>,
 }
 
 impl FieldPath {
     /// The frame it ends at.
     pub fn last_frame(&self) -> f32 {
-        self.pos.last_frame().max(self.rot.last_frame()).max(self.fovy.last_frame())
+        let t =
+            [self.pos.last_frame(), self.rot.last_frame(), self.fovy.last_frame(), self.light.last_frame()];
+        t.into_iter().fold(0.0, f32::max)
     }
 }
 
@@ -249,8 +253,9 @@ pub struct FieldObjects {
     pub paths: Vec<FieldPath>,
     pub points: Vec<Placement>,
     pub areas: Vec<GroundArea>,
-    /// The collision objects' faces.
+    /// The collision objects' faces, and the objects' names.
     pub collision: Vec<Vec<FieldFace>>,
+    pub collision_names: Vec<String>,
 }
 
 const TABLE_COLLISION: u32 = 3;
@@ -268,6 +273,7 @@ const FACE_CORNERS: usize = 0x0C;
 const TRACK_POS: u32 = 0;
 const TRACK_ROT: u32 = 2;
 const TRACK_FOVY: u32 = 4;
+const TRACK_LIGHT: u32 = 5;
 
 /// A placed light: the distances up to which it shines fully and at all, how soft it makes shading, its color and
 /// the ambient color.
@@ -282,19 +288,38 @@ pub struct FieldLight {
     pub ambient: [f32; 3],
 }
 
-/// The lights of a field's model file.
-pub fn parse_lights(d: &[u8]) -> Result<Vec<FieldLight>> {
+impl FieldLight {
+    /// The way it shines on something at `centre`, and how much.
+    pub fn reach(&self, centre: [f32; 3]) -> ([f32; 3], f32) {
+        let way: [f32; 3] = std::array::from_fn(|i| centre[i] - self.place.pos[i]);
+        let far = way.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let k = if far <= self.inside {
+            1.0
+        } else if far < self.outside {
+            1.0 - (far - self.inside) / (self.outside - self.inside)
+        } else {
+            0.0
+        };
+        (way, k)
+    }
+}
+
+/// The lights of a field's model file, and the paths they move along.
+pub fn parse_lights(d: &[u8]) -> Result<(Vec<FieldLight>, Vec<FieldPath>)> {
     ensure!(d.get(4..8) == Some(b"FLD1"), "not a field model file");
     let (tables, at) = (u32_at(d, 0x14)? as usize, u32_at(d, 0x18)? as usize);
-    let mut out = Vec::new();
+    let (mut out, mut paths) = (Vec::new(), Vec::new());
     for t in 0..tables {
         let o = at + 12 * t;
         let (kind, count, start) = (u32_at(d, o)?, u32_at(d, o + 4)? as usize, u32_at(d, o + 8)? as usize);
-        if kind != TABLE_LIGHTS {
-            continue;
-        }
         for i in 0..count {
             let r = start + RECORD * i;
+            if kind == TABLE_PATHS {
+                paths.push(FieldObjects::path(d, r)?);
+            }
+            if kind != TABLE_LIGHTS {
+                continue;
+            }
             let data = u32_at(d, r + 0x20)? as usize;
             let f = |i: usize| f32_at(d, data + 4 * i);
             out.push(FieldLight {
@@ -308,7 +333,7 @@ pub fn parse_lights(d: &[u8]) -> Result<Vec<FieldLight>> {
             });
         }
     }
-    Ok(out)
+    Ok((out, paths))
 }
 
 impl FieldObjects {
@@ -327,7 +352,10 @@ impl FieldObjects {
             for i in 0..count {
                 let r = start + RECORD * i;
                 match kind {
-                    TABLE_COLLISION => out.collision.push(Self::faces(d, r)?),
+                    TABLE_COLLISION => {
+                        out.collision.push(Self::faces(d, r)?);
+                        out.collision_names.push(Self::placement(d, r)?.name);
+                    }
                     TABLE_CAMERAS => {
                         let fovy = f32_at(d, u32_at(d, r + 0x20)? as usize)?;
                         out.cameras.push(FieldCamera { place: Self::placement(d, r)?, fovy });
@@ -423,6 +451,7 @@ impl FieldObjects {
                 TRACK_POS => path.pos = Self::track(d, at)?,
                 TRACK_ROT => path.rot = Self::track(d, at)?,
                 TRACK_FOVY => path.fovy = Self::track(d, at)?,
+                TRACK_LIGHT => path.light = Self::track(d, at)?,
                 _ => log::warn!("path {}: track {kind} is not ported", path.name),
             }
         }
@@ -465,7 +494,7 @@ mod tests {
         put(0xA0, &[u32::from_le_bytes(*b"lig1")]);
         put(0xB0, &[1.0f32, 2.0, 3.0].map(f32::to_bits));
         put(0xEC, &[10.0f32, 20.0, 11.0, 0.0, 0.9, 0.8, 0.7, 0.3, 0.2, 0.1].map(f32::to_bits));
-        let l = &parse_lights(&d).unwrap()[0];
+        let l = &parse_lights(&d).unwrap().0[0];
         assert_eq!((l.place.name.as_str(), l.place.pos), ("lig1", [1.0, 2.0, 3.0]));
         assert_eq!((l.inside, l.outside, l.soften, l.bias), (10.0, 20.0, 11.0, 0.0));
         assert_eq!((l.color, l.ambient), ([0.9, 0.8, 0.7], [0.3, 0.2, 0.1]));

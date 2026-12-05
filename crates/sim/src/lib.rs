@@ -16,6 +16,7 @@ pub mod global;
 pub mod ground;
 pub mod input;
 pub mod kernel;
+pub mod lift;
 pub mod lips;
 pub mod load_game;
 pub mod message;

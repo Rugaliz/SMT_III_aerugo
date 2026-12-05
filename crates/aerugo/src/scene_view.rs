@@ -301,6 +301,7 @@ impl SceneScreen {
         if let Some(mut f) = self.field.take() {
             let color = light.map(|v| v * scene::field_light(scene.event).0);
             let l = Lighting { color, dir, ambient, ramp: 0.0, start: 0.0, field: true };
+            move_parts(&mut f, scene, alpha);
             self.add_model(gfx, &mut b, &mut f, l, None, None);
             self.field = Some(f);
         }
@@ -321,11 +322,12 @@ impl SceneScreen {
                     start: 0.0,
                     light: 1.0,
                     ambient: 1.0,
+                    dir: None,
                 });
                 let o = scene.unit_lighting(u, centre(&m.instance, u.place.pos));
                 let mut l = Lighting {
                     color: o.color.map(|v| v * t.light),
-                    dir: o.dir,
+                    dir: t.dir.unwrap_or(o.dir),
                     ambient: o.ambient.map(|v| v * t.ambient),
                     ramp: t.ramp + o.ramp,
                     start: t.start + o.start,
@@ -344,10 +346,7 @@ impl SceneScreen {
         let mut draws: Vec<Option<SurfaceDraw>> =
             std::mem::take(&mut frame.draws).into_iter().map(Some).collect();
         frame.draws = order.iter().filter_map(|o| draws[o.2].take()).collect();
-        let look = match scene.place {
-            Some(place) => scene::area_look(place),
-            None => scene::camera_look(scene.event, &camera.name),
-        };
+        let look = scene.look();
         frame.depth_of_field = look.depth_of_field.map(|[focus_distance, aperture, focal_length]| {
             DepthOfField { focus_distance, aperture, focal_length, kernel: DOF_KERNEL }
         });
@@ -369,8 +368,9 @@ impl SceneScreen {
             log::warn!("sky filter blend mode {mode} is not ported");
             return None;
         }
-        let part = scene::sky_colors(scene.event);
-        let colors = self.sky_colors(index)?.map(|c| c.map(|v| (i32::from(v) * part / 100) as u8));
+        let part = scene.sky_colors();
+        let share = |v: u8| (i32::from(v) * part / 100).min(255) as u8;
+        let colors = self.sky_colors(index)?.map(|c| c.map(share));
         // The offset dims both the filter's picture and how strongly it is shown.
         let k = (1.0 + 2.0 * offset as f32 / 255.0).clamp(0.0, 1.0);
         Some(SkyFilter {
@@ -487,6 +487,22 @@ impl SceneScreen {
 }
 
 /// A scene position in model units.
+/// The node of a part of the field.
+fn part_node(f: &ModelInstance, name: &str) -> Option<usize> {
+    f.model.nodes.iter().position(|n| n.name == name && n.parent == Some(0))
+}
+
+/// Put the parts of the field that moved where they stand.
+fn move_parts(f: &mut ModelInstance, scene: &SceneState, alpha: f32) {
+    for (name, at) in &scene.parts {
+        if let Some(i) = part_node(f, name) {
+            let at: [f32; 3] = std::array::from_fn(|k| at.last[k] + (at.now[k] - at.last[k]) * alpha);
+            // The field stands turned half around.
+            f.locals[i].0 = at.map(|v| -v / UNIT);
+        }
+    }
+}
+
 fn place(p: [f32; 3]) -> [f32; 3] {
     [p[0] / UNIT, -p[1] / UNIT, p[2] / UNIT]
 }
@@ -653,8 +669,7 @@ impl SceneView for SceneScreen {
 
     fn show_field_part(&mut self, name: &str, shown: bool) {
         let Some(f) = &mut self.field else { return };
-        let part = f.model.nodes.iter().position(|n| n.name == name && n.parent == Some(0));
-        match part {
+        match part_node(f, name) {
             Some(i) => f.node_active[i] = shown,
             None => log::warn!("the field has no part {name}"),
         }

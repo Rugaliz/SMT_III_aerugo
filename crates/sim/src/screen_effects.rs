@@ -214,6 +214,9 @@ impl ScreenEffects {
     pub fn distortion_on(&mut self, ticks: i32) {
         self.distortion.on(ticks);
     }
+    pub fn distortion_off(&mut self, ticks: i32) {
+        self.distortion.off(ticks);
+    }
     /// `blend` 0 to 3: alpha, add, subtract, invert.
     pub fn set_filter(&mut self, blend: i32) {
         self.filter_blend = match blend {

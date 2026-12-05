@@ -125,6 +125,28 @@ pub struct Walk {
     target: Vec3,
     /// The next camera is not smoothed.
     snap: bool,
+    /// Where the camera stands, when it does not follow.
+    fixed: Option<Vec3>,
+}
+
+/// How much of the way a fixed camera moves and turns each tick: where it looks (across, up), where it is.
+const FIXED_TARGET: (f32, f32) = (0.5, 0.125);
+const FIXED_EYE: f32 = 0.125;
+/// Degrees per radian, as the direction of a fixed camera is worked out.
+const FIXED_DEGREES: f32 = 57.32484;
+
+/// The direction (degrees) a camera at `eye` has from `target`.
+fn direction_of(eye: Vec3, target: Vec3) -> f32 {
+    let (dx, dz) = (eye[0] - target[0], eye[2] - target[2]);
+    let a = dz.abs().atan2(dx.abs()) * FIXED_DEGREES;
+    let a = match (dx < 0.0, dz < 0.0) {
+        _ if dx == 0.0 && dz == 0.0 => 0.0,
+        (true, true) => a,
+        (true, false) => -a,
+        (false, true) => 180.0 - a,
+        (false, false) => a + 180.0,
+    };
+    ((360.0 - a + 90.0) as i32 % 360) as f32 + 180.0
 }
 
 /// The shorter way from `a` to `b` (degrees).
@@ -245,8 +267,22 @@ impl Walk {
         Some((to, if to == motion::HELD { 0.25 } else { 0.2 }))
     }
 
+    /// Keep the camera at `eye`, looking at the player.
+    pub fn fix_camera(&mut self, eye: Vec3) {
+        self.heading_goal = self.heading;
+        let [x, y, z] = self.pos;
+        (self.eye, self.target, self.fixed) = (eye, [x, y + TARGET_Y, z], Some(eye));
+        self.camera = direction_of(self.eye, self.target);
+    }
+
+    /// Where the camera stands, when it does not follow.
+    pub fn fixed(&self) -> Option<Vec3> {
+        self.fixed
+    }
+
     /// Put the camera behind the player.
     pub fn reset_camera(&mut self) {
+        self.fixed = None;
         self.heading_goal = self.heading;
         self.tilt = 0.0;
         self.camera = -self.heading;
@@ -302,7 +338,7 @@ impl Walk {
         let down = moves && (down || keys && input.down);
         let left = moves && (left || keys && input.left);
         let right = moves && (right || keys && input.right);
-        let careful = moves && input.careful;
+        let careful = moves && input.careful && self.fixed.is_none();
         let any = up || down || left || right;
         if any {
             self.pos[1] += if self.rise > 0.0 { FALL_UPHILL } else { FALL };
@@ -379,6 +415,9 @@ impl Walk {
             *s = if (*s - p).abs() < 1.0 { p } else { *s + (p - *s) / 3.0 };
         }
         self.turn(wrapped(goal), careful);
+        if self.fixed.is_some() {
+            return if free { self.change_motion(motion) } else { None };
+        }
         if careful {
             self.camera_goal = -self.heading_goal;
             self.camera = -self.heading_goal;
@@ -484,6 +523,17 @@ impl Walk {
         if !input.shown {
             return;
         }
+        let [x, y, z] = self.pos;
+        let display = [x, y + TARGET_Y, z];
+        if let Some(fixed) = self.fixed {
+            let (across, up) = FIXED_TARGET;
+            for (i, share) in [across, up, across].into_iter().enumerate() {
+                self.target[i] += (display[i] - self.target[i]) * share;
+                self.eye[i] += (fixed[i] - self.eye[i]) * FIXED_EYE;
+            }
+            self.camera = direction_of(self.eye, self.target);
+            return;
+        }
         let far = |v: u8| v.abs_diff(CENTRE) > input.margin;
         if control && input.look_keys.iter().any(|&v| far(v)) {
             let [x, y] = input.look_keys;
@@ -506,8 +556,6 @@ impl Walk {
         if !input.turn[0] && !input.turn[1] && input.look_keys == [CENTRE; 2] {
             self.level(TILT_BACK);
         }
-        let [x, y, z] = self.pos;
-        let display = [x, y + TARGET_Y, z];
         let steady = control && input.steady;
         let smooth = |across: f32, up: f32| {
             if self.snap {
@@ -579,6 +627,8 @@ mod tests {
     fn turns_go_the_shorter_way() {
         assert_eq!(turn_between(350.0, 10.0), 20.0);
         assert_eq!(turn_between(10.0, 350.0), -20.0);
+        let of = |x, z| direction_of([x, 0.0, z], [0.0; 3]) as i32 % 360;
+        assert_eq!([of(10.0, 0.0), of(0.0, 10.0), of(-10.0, 0.0), of(0.0, -10.0)], [90, 359, 270, 180]);
         assert_eq!(snapped(100.0, 8), 90.0);
         assert_eq!(snapped(-10.0, 8), 0.0);
         assert_eq!(snapped(350.0, 4), 0.0);

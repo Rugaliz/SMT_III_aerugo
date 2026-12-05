@@ -48,7 +48,7 @@ the confirm button, with its choices and the name entry screen (western language
 3D scene, music, effects and voices, and leads into the field: the train announcement, the arrival at the
 station, and walking around it with the camera following. Talking to the
 staff and leaving the station work too, and so does the overview of the town with its places. The event at
-Yoyogi Park plays to its end. Characters cast their shadows in fields and events.
+Yoyogi Park plays to its end, and the hospital after it can be played up to its roof. Characters cast their shadows in fields and events.
 
 LOAD GAME lists the saved games of the file given with `--save` (the original's `SMT3HDDATA.sav`, which is only
 read) and goes on from the terminal where one was saved, with its event flags, variables, items and names. CONTINUE goes on from
@@ -68,6 +68,8 @@ cargo run --release -- --msaa 8                                             # sa
 cargo run --release -- --anisotropy 8                                       # anisotropic filtering (1: off, 16: default)
 cargo run --release -- --save SMT3HDDATA.sav                                # saved games for LOAD GAME
 AERUGO_SLOT=3 cargo run --release -- --save SMT3HDDATA.sav                  # go on from a slot at once
+AERUGO_FIELD=14,1,01pos_01 AERUGO_FLAGS=2,1056 cargo run --release          # start in a field, with event flags
+AERUGO_EVENT=603,14 cargo run --release                                      # start with an event, go on in a field
 AERUGO_CAPTURE=40:logo.ppm cargo run --release -- --game "/path/to/smt3hd"  # save the frame at tick 40
 ```
 

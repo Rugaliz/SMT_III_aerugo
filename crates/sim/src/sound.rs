@@ -463,6 +463,20 @@ impl Sounds {
         self.fade_out_channels(b, id, STOP_FADE);
     }
 
+    /// Fade in music number `n` over `seconds` (unless it is the current one).
+    pub fn fade_in_music_number(&mut self, b: &mut dyn SoundBackend, n: i32, seconds: f32) {
+        let id = self.ids.find_number(Kind::Music, n);
+        if id != 0 && id != self.now_id {
+            self.start_music(b, id, seconds, 0.0);
+        }
+    }
+
+    /// Stop music number `n`.
+    pub fn stop_music_number(&mut self, b: &mut dyn SoundBackend, n: i32) {
+        let id = self.ids.find_number(Kind::Music, n);
+        self.fade_out_channels(b, id, STOP_FADE);
+    }
+
     /// Fade out music number `n`.
     pub fn fade_out_music_number(&mut self, b: &mut dyn SoundBackend, n: i32) {
         let id = self.ids.find_number(Kind::Music, n);

@@ -9,6 +9,8 @@ type Vec3 = [f32; 3];
 
 /// How far above the player's feet areas are checked.
 const BODY: f32 = 45.0;
+/// How far around the player round areas reach them.
+const PLAYER_SIZE: f32 = 30.0;
 /// Round areas are noticed from this near when faced.
 const BALL_NEAR: f32 = 200.0;
 /// A box is faced from this much of its front on.
@@ -16,7 +18,7 @@ const FRONT: f32 = 0.01;
 
 #[derive(Clone, Debug)]
 enum Shape {
-    Ball(Vec3),
+    Ball(Vec3, f32),
     Wall(Face),
     Box { centre: Vec3, axes: [Vec3; 3], half: Vec3, front: Vec3 },
 }
@@ -57,7 +59,7 @@ pub fn areas(objects: &FieldObjects) -> Vec<Area> {
             std::array::from_fn(|i| point.pos[i] + v[i])
         };
         match shape {
-            AreaShape::Ball(_) => Shape::Ball(point.pos),
+            AreaShape::Ball(size) => Shape::Ball(point.pos, size),
             AreaShape::Wall([height, width]) => {
                 let (w, h) = (width * 0.5, height * 0.5);
                 let corners = [[w, -h, 0.0], [-w, -h, 0.0], [-w, h, 0.0], [w, h, 0.0]].map(at).to_vec();
@@ -73,9 +75,6 @@ pub fn areas(objects: &FieldObjects) -> Vec<Area> {
     };
     let area = |a: &crate::scene_files::GroundArea| {
         let point = objects.points.get(a.point)?;
-        if let AreaShape::Ball(_) = a.shape {
-            log::warn!("round area {} is not ported", point.name);
-        }
         Some(Area {
             name: point.name.clone(),
             script: a.script.clone(),
@@ -94,9 +93,13 @@ impl Area {
             p[1] -= BODY;
             p
         };
+        let feet = pos;
         let (old, pos) = (body(old), body(pos));
         match &self.shape {
-            Shape::Ball(_) => Touch::Nothing,
+            Shape::Ball(centre, size) => {
+                let d: Vec3 = std::array::from_fn(|i| feet[i] - centre[i]);
+                if dot(d, d).sqrt() < size + PLAYER_SIZE { Touch::Inside } else { Touch::Outside }
+            }
             Shape::Wall(face) => {
                 let (from, to) = (face.height(old) >= 0.0, face.height(pos) >= 0.0);
                 if from == to {
@@ -120,7 +123,7 @@ impl Area {
     /// Whether a player at `pos` looking along `way` (across the ground) faces the area.
     pub fn faced(&self, pos: Vec3, way: Vec3) -> bool {
         match &self.shape {
-            Shape::Ball(centre) => {
+            Shape::Ball(centre, _) => {
                 let d = [centre[0] - pos[0], 0.0, centre[2] - pos[2]];
                 dot(d, way) >= 0.0 && dot(d, d).sqrt() <= BALL_NEAR
             }
@@ -153,6 +156,13 @@ mod tests {
         assert_eq!(a.touch([0.0; 3], [190.0, -2.0, 30.0]), Touch::Outside);
         assert!(a.faced([0.0; 3], [0.0, 0.0, 1.0]));
         assert!(!a.faced([0.0; 3], [0.0, 0.0, -1.0]));
+    }
+
+    #[test]
+    fn round_areas_reach_the_player() {
+        let mut a = one(AreaShape::Ball(50.0), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(a.touch([0.0; 3], [179.0, -50.0, 0.0]), Touch::Inside);
+        assert_eq!(a.touch([0.0; 3], [180.0, -50.0, 0.0]), Touch::Outside);
     }
 
     #[test]

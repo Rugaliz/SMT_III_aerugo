@@ -26,6 +26,9 @@ pub struct PlaceTitle {
 
 /// The prompt in the game's scene, and its text.
 const PROMPT: [&str; 3] = ["Canvas_UI", "fieldUI", "fannounce"];
+/// The panel telling where the player is, and its text.
+const LOCATION: [&str; 3] = ["Canvas_UI", "fieldUI", "flocation"];
+const LOCATION_TEXT: &str = "stretch/TextTM";
 const PROMPT_TEXT: &str = "guidetext/TextTM";
 
 fn picture_node(pictures: &[NodeId], picture: i32) -> Option<NodeId> {
@@ -48,6 +51,21 @@ impl FieldView for TitleScreens {
     fn hide_prompt(&mut self) {
         if let Some(p) = self.prompt {
             self.ui.set_active(p, false);
+        }
+    }
+
+    fn show_location(&mut self, text: Option<&str>) {
+        if self.location.is_none() && text.is_some() {
+            let root = self.instantiate_scene(&LOCATION);
+            self.location = root.and_then(|r| self.ui.child(r, LOCATION[2]));
+        }
+        let Some(p) = self.location else { return };
+        if self.location_shown != text.is_some() {
+            self.location_shown = text.is_some();
+            self.ui.set_active(p, self.location_shown);
+        }
+        if let (Some(text), Some(t)) = (text, self.ui.find(p, LOCATION_TEXT)) {
+            self.ui.set_text(t, text);
         }
     }
 
