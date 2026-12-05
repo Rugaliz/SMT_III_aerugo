@@ -68,6 +68,15 @@ mod cmd {
     pub const CALL_AREA: u16 = 152;
     pub const PANELS: u16 = 195;
     pub const MOON_PHASE: u16 = 37;
+    pub const FIELD_MUSIC: u16 = 528;
+    pub const PRELOAD_AREA: u16 = 190;
+    pub const ADD_MACCA: u16 = 313;
+    pub const SPELL_ENDED: u16 = 497;
+    pub const PROMPT_ANYWHERE: u16 = 541;
+    pub const LADDER: u16 = 520;
+    pub const UNIT_SCALE: u16 = 27;
+    pub const MOTION_SOUND: u16 = 535;
+    pub const MOTION_SOUND_2: u16 = 499;
     pub const MOON_AGE: u16 = 39;
     pub const MOON_START: u16 = 99;
     pub const MOON_STOP: u16 = 100;
@@ -828,6 +837,52 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
             cmd::PANELS => {
                 let mode = work.int_arg(self, 0);
                 field::set_panels(self.ctx, mode);
+                true
+            }
+            // Files are read when they are needed.
+            cmd::PRELOAD_AREA => true,
+            cmd::ADD_MACCA => {
+                let n = work.int_arg(self, 0);
+                self.ctx.global().add_macca(n);
+                true
+            }
+            cmd::SPELL_ENDED => {
+                let n = work.int_arg(self, 0);
+                let ended = field::spell_ended(self.ctx, n);
+                work.set_return(i32::from(ended));
+                true
+            }
+            cmd::PROMPT_ANYWHERE => {
+                let message = work.int_arg(self, 0);
+                let confirmed = field::prompt_anywhere(self.ctx, message);
+                work.set_return(i32::from(confirmed));
+                true
+            }
+            cmd::LADDER => {
+                let what = work.int_arg(self, 0);
+                let v = field::ladder(self.ctx, what);
+                work.set_return(v);
+                true
+            }
+            cmd::UNIT_SCALE => {
+                let unit = work.int_arg(self, 0);
+                let scale: [f32; 3] = self.floats(work, 1);
+                self.ctx.scene().set_unit_scale(unit, scale);
+                true
+            }
+            cmd::FIELD_MUSIC => {
+                let id = work.int_arg(self, 0);
+                field::play_field_music(self.ctx, id);
+                true
+            }
+            // Sound and its second number (the first command has none).
+            cmd::MOTION_SOUND | cmd::MOTION_SOUND_2 => {
+                let n = work.int_arg(self, 0);
+                let sub = if index == cmd::MOTION_SOUND_2 { work.int_arg(self, 1) } else { 0 };
+                field::motion_sound(self.ctx, n, sub);
+                if index == cmd::MOTION_SOUND {
+                    field::after_motion_sound(self.ctx, n);
+                }
                 true
             }
             cmd::MOON_PHASE => {

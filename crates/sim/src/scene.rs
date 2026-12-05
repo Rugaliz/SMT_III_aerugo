@@ -1023,6 +1023,12 @@ impl SceneState {
     }
 
     /// Turn a unit (degrees): around y, then x, then z.
+    pub fn set_unit_scale(&mut self, unit: i32, scale: [f32; 3]) {
+        if let Some(u) = self.unit_mut(unit) {
+            u.place.scale = scale;
+        }
+    }
+
     pub fn set_unit_rot(&mut self, unit: i32, deg: [f32; 3]) {
         let about = |axis: usize| {
             let (s, c) = (deg[axis].to_radians() * -0.5).sin_cos();

@@ -16,6 +16,7 @@ pub mod event_models;
 pub mod fade;
 pub mod field;
 pub mod field_files;
+pub mod field_music;
 pub mod global;
 pub mod ground;
 pub mod input;

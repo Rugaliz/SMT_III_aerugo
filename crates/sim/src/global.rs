@@ -27,7 +27,15 @@ pub struct GlobalWork {
     pub magatama_count: u8,
     pub magatama_worn: u8,
     pub moon: Moon,
+    /// Macca, and the spells in effect (Estoma, Riberama, Liftoma, Lightoma: bits 1, 2, 4, 8).
+    pub macca: i32,
+    pub spells: u32,
 }
+
+/// The most macca the party carries.
+const MOST_MACCA: i32 = 9_999_999;
+/// Spells that wear off at a new moon, and the field flag each sets then: Estoma, Riberama, Liftoma, Lightoma.
+const SPELLS: [(u32, u32); 4] = [(1, 8), (2, 4), (4, 2), (8, 1)];
 
 /// The moon over the Vortex World: whether it moves with the player's steps and is shown, its age, how far the
 /// player has walked under it, and what its changes count.
@@ -105,6 +113,8 @@ impl Default for GlobalWork {
             magatama_count: 0,
             magatama_worn: 0,
             moon: Moon::default(),
+            macca: 0,
+            spells: 0,
         }
     }
 }
@@ -172,21 +182,34 @@ impl GlobalWork {
         log::info!("magatama taken off: stat changes are not ported yet");
     }
 
-    /// The player walked `distance` under the moon: past each step it ages. Whether it did.
-    pub fn moon_walked(&mut self, distance: f32) -> bool {
+    /// Add `n` macca (or take them away), within what the party can carry.
+    pub fn add_macca(&mut self, n: i32) {
+        self.macca = (self.macca + n).clamp(0, MOST_MACCA);
+    }
+
+    /// The player walked `distance` under the moon: past each step it ages. The field flags of the spells that
+    /// wore off with a new moon (0: none).
+    pub fn moon_walked(&mut self, distance: f32) -> u32 {
         let m = &mut self.moon;
         if m.state & MOON_MOVES == 0 {
-            return false;
+            return 0;
         }
         m.walked += distance;
         if m.walked <= MOON_STEP {
-            return false;
+            return 0;
         }
         m.walked = 0.0;
         m.set_age((m.age + 1) % MOON_AGES);
+        let mut ended = 0;
         if m.phase() == 0 {
-            log::info!("new moon: the shops' notices are not ported yet");
+            for (spell, flag) in SPELLS {
+                if self.spells & spell != 0 {
+                    self.spells &= !spell;
+                    ended |= flag;
+                }
+            }
         }
+        let m = &mut self.moon;
         m.treasure += 1;
         if m.treasure > MOON_TREASURE {
             m.treasure = 0;
@@ -205,7 +228,7 @@ impl GlobalWork {
         } else if !self.flag(DIGGING_KEPT) {
             self.moon.digging = 0;
         }
-        true
+        ended
     }
 
     /// Event flag `n` as stored.
@@ -262,14 +285,17 @@ mod tests {
     #[test]
     fn the_moon_ages_with_steps_while_it_moves() {
         let mut g = GlobalWork::default();
-        assert!(!g.moon_walked(5000.0));
+        assert_eq!(g.moon_walked(5000.0), 0);
         g.moon.state = MOON_MOVES;
-        assert!(!g.moon_walked(4500.0));
-        assert!(g.moon_walked(0.5));
+        assert_eq!(g.moon_walked(4500.0), 0);
+        g.moon_walked(0.5);
         assert_eq!((g.moon.age, g.moon.walked, g.moon.treasure), (1, 0.0, 1));
         g.moon.set_age(15);
         g.moon.walked = 4600.0;
-        g.moon_walked(0.0);
+        g.spells = 5;
+        // A new moon: Estoma and Liftoma wear off.
+        assert_eq!(g.moon_walked(0.0), 8 | 2);
+        assert_eq!(g.spells, 0);
         assert_eq!((g.moon.age, g.moon.phase()), (0, 0));
         g.moon.set_age(9);
         assert_eq!(g.moon.phase(), 7);

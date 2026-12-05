@@ -8,6 +8,7 @@ use crate::field_files::{
     self, DOOR_AFTER_EVENT, Door, LEADS_TO_EVENT, LEADS_TO_FIELD, LEADS_TO_LIFT, Lift, Look, LookExtra,
     LookView, MESSAGE_LINES, Sky,
 };
+use crate::field_music::{self, Special};
 use crate::global::{MOON_MOVES, MOON_SHOWN};
 use crate::ground::{self, Area, Touch};
 use crate::input::Check;
@@ -51,20 +52,10 @@ const DEFAULT_LIGHT_DIR: [f32; 3] = [0.5, 0.3, 0.5];
 const DEFAULT_AMBIENT: [f32; 3] = [0.2; 3];
 const DEFAULT_FOG: [f32; 4] = [255.0, 0.0, 19999.0, 20000.0];
 const DEFAULT_FOG_COLOR: [f32; 3] = [0x40 as f32 / 255.0, 0x50 as f32 / 255.0, 0x60 as f32 / 255.0];
-/// The sound bank of each field (the high half of its sounds' numbers).
-const SOUND_BANKS: [u8; 62] = [
-    0x47, 0x40, 0x41, 0x41, 0x41, 0x41, 0x41, 0x42, 0x41, 0x41, 0x47, 0x43, 0x44, 0x45, 0x46, 0x47, 0x49,
-    0x48, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x4a, 0x54, 0x4a, 0x57, 0x58, 0x59,
-    0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x47, 0x47, 0x47, 0x47, 0x60,
-    0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x60, 0x60, 0x60, 0x70, 0x71,
-];
 /// The player's models, the flag that chooses the first one, and their toon ramp.
 const PLAYER_BUNDLE: &str = "fldplayer";
 const FIRST_LOOK_FLAG: i32 = 0x8B0;
 const PLAYER_RAMP: f32 = 7.0;
-/// Sounds all fields share.
-const COMMON_SOUNDS: [i32; 14] =
-    [0x20, 0x21, 0x22, 0x23, 0x24, 0x26, 0x27, 0x29, 0x2A, 0x2B, 0x2D, 0x37, 0x38, 0x39];
 /// The music number of a field without a choice of music.
 const FIRST_MUSIC: i32 = 1;
 /// The fields that are the world's overview.
@@ -232,6 +223,13 @@ pub struct FieldState {
     pictures_shown: Vec<i32>,
     plain_picture: bool,
     picture_darkens: bool,
+    /// The base of the field's sound numbers, whether the field is still being entered (music waits), and the field
+    /// before.
+    sounds: i32,
+    starting: bool,
+    old_field: i32,
+    /// Spells whose wearing off is still to be told (field flags).
+    spells_ended: u32,
 }
 
 impl Default for FieldState {
@@ -284,6 +282,10 @@ impl Default for FieldState {
             pictures_shown: Vec::new(),
             plain_picture: false,
             picture_darkens: false,
+            sounds: 0,
+            starting: false,
+            old_field: 0,
+            spells_ended: 0,
         }
     }
 }
@@ -351,20 +353,6 @@ pub trait FieldHost {
     fn text_language(&self) -> usize;
     /// The lengths of the names of a bank's places and areas, by number (0 when it has none).
     fn name_lengths(&mut self, bank: i32) -> (Vec<usize>, Vec<usize>);
-}
-
-/// The number of sound `n` of field `field`.
-pub fn sound_number(field: i32, n: i32) -> Option<i32> {
-    // The numbers from 0x80 on, and those all fields share, are numbered differently.
-    if !(0..0x80).contains(&n) || COMMON_SOUNDS.contains(&n) {
-        log::warn!("field sound {n:#x} is not ported");
-        return None;
-    }
-    let bank = usize::try_from(field).ok().and_then(|f| SOUND_BANKS.get(f)).filter(|&&b| b != 0);
-    if bank.is_none() {
-        log::warn!("field {field} has no sounds");
-    }
-    bank.map(|&b| (i32::from(b) << 16) + n)
 }
 
 fn key(field: i32) -> String {
@@ -1222,18 +1210,49 @@ pub fn call_area<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, area: 
 
 /// Play or stop the field's sound `n`.
 pub fn sound<C: ScriptProcessHost>(ctx: &mut C, n: i32, play: bool) {
-    let field = ctx.field().field;
-    // Music numbers are not played as sounds.
-    if play && n < 0x10 {
-        return;
-    }
-    let Some(number) = sound_number(field, n) else { return };
-    let (sounds, backend) = ctx.sounds();
-    if play {
-        sounds.play_effect(backend, number);
+    let f = ctx.field();
+    let (field, area, base) = (f.field, f.area - 1, f.sounds);
+    let g = ctx.global();
+    let found = if play {
+        field_music::sound(field, area, base, n, g)
     } else {
-        sounds.stop_effects(backend, number);
+        field_music::stop(field, area, base, n, g)
+    };
+    let Some((is_id, v)) = found else { return };
+    let (sounds, backend) = ctx.sounds();
+    match (play, is_id) {
+        (true, true) => sounds.play_effect_with_id(backend, v),
+        (true, false) => sounds.play_effect(backend, v),
+        (false, true) => sounds.stop_effects(backend, v),
+        (false, false) => {
+            let id = sounds.effect_id(v);
+            sounds.stop_effects(backend, id);
+        }
     }
+}
+
+/// Play motion sound `n`, `sub`.
+pub fn motion_sound<C: ScriptProcessHost>(ctx: &mut C, n: i32, sub: i32) {
+    let id = field_music::motion_sound(n, sub);
+    let (sounds, backend) = ctx.sounds();
+    sounds.play_effect_with_id(backend, id);
+}
+
+/// The motion sound in field 37 area 7 that marks the end of a fight there, for a look of the field's.
+const MARKING_SOUND: (i32, i32, i32) = (37, 7, 0x4C);
+
+/// What follows motion sound `n` of a script.
+pub fn after_motion_sound<C: ScriptProcessHost>(ctx: &mut C, n: i32) {
+    let f = ctx.field();
+    if (f.field, f.area, n) == MARKING_SOUND {
+        log::info!("field 37: the look this sound marks is not ported yet");
+    }
+}
+
+/// The script's music command: music id `id` from now on.
+pub fn play_field_music<C: ScriptProcessHost>(ctx: &mut C, id: i32) {
+    ctx.field().music = id;
+    play_music(ctx);
 }
 
 /// The place title process.
@@ -1369,6 +1388,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
                 return None;
             }
             f.gradual_sky = false;
+            f.starting = true;
             enter(ctx);
             if s.find_by_name(PROMPT_PROCESS).is_none() {
                 let f = ProcessFn(run_prompt::<C>);
@@ -1378,7 +1398,10 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
             ctx.fade().fade_out_from_current(0);
         }
         2 => run_start_script(ctx, s),
-        3 => play_music(ctx),
+        3 => {
+            ctx.field().starting = false;
+            play_music(ctx);
+        }
         5 => {
             let train = (ctx.field().field, ctx.field().area) == TRAIN;
             if !train && !ctx.fade().is_fading() {
@@ -1395,7 +1418,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
             if ctx.field().pad && leave_again(ctx, s) {
                 return None;
             }
-            count_steps(ctx);
+            count_steps(ctx, s);
             walk(ctx);
             if ctx.field().pad {
                 check_ground(ctx, s);
@@ -1590,6 +1613,7 @@ fn enter<C: EventHost>(ctx: &mut C) {
     let Entry { field, area, .. } = ctx.field().entry.clone();
     let k = key(field);
     let same = ctx.field().field == field;
+    ctx.field().old_field = ctx.field().field;
     ctx.field().field = field;
     ctx.field().area = area;
     let name = format!("{k}_{area:03}");
@@ -1818,18 +1842,28 @@ pub fn start_script<C: ScriptProcessHost>(
     Some(id)
 }
 
-fn play_music<C: EventHost>(ctx: &mut C) {
+fn play_music<C: ScriptProcessHost>(ctx: &mut C) {
     let f = ctx.field();
-    if f.music > 0x7F {
-        return log::warn!("special field music is not ported");
+    let (field, area, old, id) = (f.field, f.area - 1, f.old_field, f.music);
+    let Some(choice) = field_music::choose(ctx.global(), field, area, old, id) else { return };
+    if let Some(base) = choice.sounds {
+        ctx.field().sounds = base;
     }
-    let Some(n) = sound_number(f.field, f.music) else { return };
-    if f.last_music != n {
+    let number = match choice.music {
+        Some(Special::Number(n)) => n,
+        Some(Special::Named(name)) => ctx.sounds().0.music_number(name),
+        None => -1,
+    };
+    if ctx.field().starting {
+        return;
+    }
+    ctx.field().music = choice.kept;
+    if ctx.field().last_music != number {
         fade_music_out(ctx);
     }
-    ctx.field().last_music = n;
+    ctx.field().last_music = number;
     let (sounds, backend) = ctx.sounds();
-    sounds.play_music(backend, n);
+    sounds.play_music(backend, number);
 }
 
 /// The process that keeps the place panel up to date.
@@ -1916,7 +1950,7 @@ fn pause_steps<C: ScriptProcessHost>(ctx: &mut C) {
 }
 
 /// Count the player's steps under the moon (before they move this tick).
-fn count_steps<C: ScriptProcessHost>(ctx: &mut C) {
+fn count_steps<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>) {
     let f = ctx.field();
     if f.uncounted > 0 {
         f.uncounted -= 1;
@@ -1937,7 +1971,50 @@ fn count_steps<C: ScriptProcessHost>(ctx: &mut C) {
     if f.field < OVERVIEW_FIELDS {
         step *= OVERVIEW_STEP;
     }
-    ctx.global().moon_walked(step);
+    let ended = ctx.global().moon_walked(step);
+    ctx.field().spells_ended |= ended;
+    // A spell wore off: the player stops and the field says so.
+    if ctx.field().spells_ended != 0 {
+        script_control(ctx, false);
+        start_script(ctx, s, SPELL_ENDED_SCRIPT);
+    }
+}
+
+/// The script telling that a spell wore off.
+const SPELL_ENDED_SCRIPT: &str = "kireta_label";
+/// The field flag of each spell asked about (Estoma, Riberama, Liftoma, Lightoma ask 3, 2, 1, 0).
+const SPELL_FLAGS: [u32; 4] = [1, 2, 4, 8];
+
+/// Whether spell `n`'s wearing off is still to be told (it is told now).
+pub fn spell_ended<C: ScriptProcessHost>(ctx: &mut C, n: i32) -> bool {
+    let Some(&flag) = usize::try_from(n).ok().and_then(|i| SPELL_FLAGS.get(i)) else { return false };
+    let f = ctx.field();
+    let ended = f.spells_ended & flag != 0;
+    f.spells_ended &= !flag;
+    ended
+}
+
+/// A prompt shown wherever the player stands; whether it was answered.
+pub fn prompt_anywhere<C: ScriptProcessHost>(ctx: &mut C, message: i32) -> bool {
+    let shown = ctx.walk_input().shown;
+    let confirmed = shown && (ctx.field().look_exit || ctx.name_pad(CONFIRM, 0, Check::Trigger));
+    ctx.field().prompt.message = message;
+    ctx.field().prompt.wanted = !confirmed;
+    confirmed
+}
+
+/// What a ladder door being used holds: 0 its number, 1 its first part (else its second), 2 its second part
+/// (the parts as object numbers, 0: none).
+pub fn ladder<C: ScriptProcessHost>(ctx: &mut C, what: i32) -> i32 {
+    let f = ctx.field();
+    let Some(door) = f.door.and_then(|d| f.doors.get(d)).cloned() else { return 0 };
+    let find = |ctx: &mut C, name: &str| Some(ctx.scene().search(name)).filter(|&id| id > 0);
+    match what {
+        0 => i32::from(door.event),
+        1 => find(ctx, &door.leaf_names[0]).or_else(|| find(ctx, &door.leaf_names[1])).unwrap_or(0),
+        2 => find(ctx, &door.leaf_names[1]).unwrap_or(0),
+        _ => 0,
+    }
 }
 
 fn address<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<ProcessFn<C>> {

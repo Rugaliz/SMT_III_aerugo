@@ -311,6 +311,24 @@ impl Sounds {
         }
     }
 
+    /// Play the effect with id `id`.
+    pub fn play_effect_with_id(&mut self, b: &mut dyn SoundBackend, id: i32) {
+        self.play_effect_id(b, id);
+    }
+
+    /// The id of effect number `n` (-1: none).
+    pub fn effect_id(&mut self, n: i32) -> i32 {
+        self.ids.find_number(Kind::SoundEffect, n)
+    }
+
+    /// The number of the music named `name` (-1: none).
+    pub fn music_number(&mut self, name: &str) -> i32 {
+        if self.ids.find_name(Kind::Music, name) == -1 {
+            return -1;
+        }
+        self.ids.last().map_or(-1, |d| d.key_id)
+    }
+
     /// Play the effect named `name`.
     pub fn play_effect_named(&mut self, b: &mut dyn SoundBackend, name: &str) {
         let id = self.ids.find_name(Kind::SoundEffect, name);

@@ -46,6 +46,8 @@ mod at {
     pub const FLAGS: usize = 2150;
     pub const ITEMS: usize = 7082;
     pub const MOON: usize = 2662;
+    pub const MACCA: usize = 2682;
+    pub const SPELLS: usize = 2686;
     pub const DIGGING: usize = 50302;
     pub const MAGATAMA_WORN: usize = 7644;
     pub const MAGATAMA: usize = 7645;
@@ -271,6 +273,7 @@ impl Slot {
             walked: f32::from_bits(u32_at(d, at::MOON + 16)),
             digging: i32_at(d, at::DIGGING),
         };
+        (g.macca, g.spells) = (i32_at(d, at::MACCA), u32_at(d, at::SPELLS));
         for who in 0..PEOPLE {
             let counts = [0, 1].map(|i| usize::from(d[at::NAME_COUNTS + who * 2 + i]));
             let units = units_at(d, at::NAMES + who * NAME_UNITS * 2, NAME_UNITS);
