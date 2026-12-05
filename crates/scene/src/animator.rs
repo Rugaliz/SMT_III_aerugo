@@ -179,6 +179,15 @@ impl Animator {
         }
     }
 
+    /// Hold the layer's current state at `seconds` from its start (at most the end of its clip).
+    pub fn pose(&mut self, layer: usize, seconds: f32) {
+        let Some(l) = self.layers.get(layer) else { return };
+        let state = l.next.map_or(l.current.state, |n| n.0.state);
+        let length = self.clip(layer, state).map_or(0.0, Clip::length);
+        self.layers[layer] =
+            LayerState { current: Playing { state, time: seconds.min(length) }, next: None, wanted: None };
+    }
+
     /// Set the motion parameter: the states' transitions follow it.
     pub fn set_motion(&mut self, motion: i32) {
         self.motion = Some(motion);

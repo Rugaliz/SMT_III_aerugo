@@ -82,6 +82,26 @@ pub enum Blend {
 }
 
 impl Blend {
+    /// A cut's filter blend (two ways of numbering); unknown ones add.
+    pub fn from_filter_code(n: i32) -> Self {
+        match n {
+            1 | 0x44 => Self::Alpha,
+            3 | 0x42 => Self::Subtract,
+            4 | 6 => Self::Invert,
+            _ => Self::Add,
+        }
+    }
+
+    /// A cut's distortion blend; unknown ones keep the blend there was.
+    pub fn from_distortion_code(n: i32) -> Option<Self> {
+        match n {
+            1 | 0x44 => Some(Self::Alpha),
+            2 | 0x48 => Some(Self::Add),
+            0x42 => Some(Self::Subtract),
+            _ => None,
+        }
+    }
+
     /// From a script's number.
     fn from_script(n: i32) -> Self {
         match n {
@@ -204,6 +224,16 @@ impl ScreenEffects {
     pub fn set_distortion(&mut self, width: i32, speed: f32, distortion: f32, blend: i32) {
         let p = &mut self.distortion_params;
         (p.width, p.speed, p.distortion, p.blend) = (width, speed, distortion, Blend::from_script(blend));
+    }
+    /// The distortion with its blend given as a cut does.
+    pub fn set_cut_distortion(&mut self, width: i32, speed: f32, distortion: f32, blend: Option<Blend>) {
+        let p = &mut self.distortion_params;
+        (p.width, p.speed, p.distortion) = (width, speed, distortion);
+        p.blend = blend.unwrap_or(p.blend);
+    }
+    /// The filter's blend, given as a cut does.
+    pub fn set_cut_filter(&mut self, blend: Blend) {
+        self.filter_blend = blend;
     }
     pub fn set_distortion_color(&mut self, rgba: [u8; 4]) {
         self.distortion.rgba = rgba;

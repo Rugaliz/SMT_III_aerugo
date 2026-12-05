@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::event_models::event_model;
 use crate::lips::{LipEvent, Lips, Mouth, Speech, parse_times};
 use crate::scene_files::{
-    EventPack, FieldCamera, FieldFace, FieldLight, FieldObjects, LIST_FIELD, LIST_LIPS, ListEntry,
+    EventPack, FieldCamera, FieldFace, FieldLight, FieldObjects, FieldPath, LIST_FIELD, LIST_LIPS, ListEntry,
     PACK_FIELD_MODEL, PACK_FIELD_OBJECTS, PACK_UNIT, Placement, parse_lights, parse_list,
 };
 use crate::screen_effects::ScreenEffects;
@@ -395,6 +395,15 @@ impl<const N: usize> Value<N> {
     }
 }
 
+/// A gradual change of the sky filter's alpha offset, and of the share of its colors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SkyMove {
+    alpha: [i32; 2],
+    shares: Option<[i32; 2]>,
+    now: i32,
+    max: i32,
+}
+
 /// Moving along a path.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PathMotion {
@@ -476,6 +485,8 @@ struct LightChange {
     from: Option<usize>,
     now: i32,
     max: i32,
+    /// The light goes and leaves the unit in the scene's light.
+    leaving: bool,
 }
 
 /// The direction `share` of the way from `a` to `b`.
@@ -616,6 +627,8 @@ pub struct Unit {
     /// The placed light that lights it.
     placed_light: Option<usize>,
     light_change: Option<LightChange>,
+    /// Its motion is posed from outside, frame by frame.
+    posed: bool,
     /// It casts a shadow.
     pub shadow: bool,
     extra: [Extra; GROUPS],
@@ -752,6 +765,8 @@ pub trait SceneView {
     fn play_group(&mut self, id: i32, group: usize, motion: Option<i32>, blend: f32);
     /// Whether the group's motion has played to its end.
     fn group_ended(&self, id: i32, group: usize) -> bool;
+    /// Hold a unit's motion at `seconds` from its start (at most its end), letting it run on from there.
+    fn pose_motion(&mut self, id: i32, seconds: f32);
 }
 
 /// What the scene needs from the game.
@@ -816,6 +831,7 @@ pub struct SceneState {
     pub sky: Option<(usize, i32, i32)>,
     /// Percentage of the sky filter's colors shown (0: all).
     sky_share: i32,
+    sky_move: Option<SkyMove>,
     pub lips: Lips,
     /// The state of speech, for this tick.
     pub speech: Speech,
@@ -1028,12 +1044,33 @@ impl SceneState {
         }
     }
 
+    /// Take a unit out of its placed light, over `ticks`.
+    pub fn unlink_light(&mut self, unit: i32, ticks: i32) {
+        if let Some(u) = self.unit_mut(unit) {
+            if ticks > 0 && u.placed_light.is_some() {
+                u.light_change = Some(LightChange { from: None, now: 0, max: ticks, leaving: true });
+            } else {
+                (u.placed_light, u.light_change) = (None, None);
+            }
+        }
+    }
+
+    /// Make camera `id` the active one; the field of view is `fovy` unless its path has its own.
+    pub fn select_camera_fovy(&mut self, id: i32, fovy: f32) {
+        self.select_camera(id);
+        let Some(c) = self.camera else { return };
+        let own = self.moves[c].is_some_and(|m| !self.objects.paths[m.path].fovy.keys.is_empty());
+        if !own {
+            self.cameras[c].fovy = fovy;
+        }
+    }
+
     /// Light a unit with a placed light, changing to it over `ticks`.
     pub fn link_light(&mut self, unit: i32, ticks: i32, light: i32) {
         let Some(&Object::Light(l)) = self.object(light) else { return };
         if let Some(u) = self.unit_mut(unit) {
             let from = u.placed_light.replace(l);
-            u.light_change = (ticks > 0).then_some(LightChange { from, now: 0, max: ticks });
+            u.light_change = (ticks > 0).then_some(LightChange { from, now: 0, max: ticks, leaving: false });
         }
     }
 
@@ -1052,6 +1089,7 @@ impl SceneState {
             // How far a change of light has come, and the light it comes from.
             let change = u.light_change.filter(|c| c.max > 0);
             let w = change.map_or(1.0, |c| c.now as f32 / c.max as f32);
+            let w = if change.is_some_and(|c| c.leaving) { 1.0 - w } else { w };
             let from = change.and_then(|c| c.from).and_then(|i| self.lights.get(i));
             let from = from.map(|f| (f, f.reach(centre)));
             // Colors are kept in bytes of which 128 is one.
@@ -1380,17 +1418,44 @@ impl SceneState {
         of_event.unwrap_or(if self.sky_share == 0 { 100 } else { self.sky_share })
     }
 
-    /// Offset the sky filter's alpha (at once: gradual changes are not ported).
+    /// Offset the sky filter's alpha, over `ticks`.
     pub fn set_sky_alpha(&mut self, ticks: i32, alpha: i32) {
-        if ticks > 0 {
-            log::warn!("gradual sky filter changes are not ported");
-        }
         let event = self.event;
+        let Some(s) = &mut self.sky else { return };
+        let o = SKY_ALPHA_OVERRIDES.iter().find(|o| o.0 == (event, s.0, alpha));
+        let (alpha, share) = o.map_or((alpha, 0), |o| (o.1, o.2));
+        let old_share = self.sky_share;
+        self.sky_share = share;
+        if s.2 == alpha {
+            return;
+        }
+        if ticks <= 0 {
+            s.2 = alpha;
+            self.sky_move = None;
+            return;
+        }
+        // The share of the colors changes too, unless neither is set.
+        let shares = (share != 0 || !matches!(old_share, 0 | 100))
+            .then(|| [old_share, share].map(|v| if v == 0 { 100 } else { v }));
+        self.sky_move = Some(SkyMove { alpha: [s.2, alpha], shares, now: 0, max: ticks });
+        if let Some([from, _]) = shares {
+            self.sky_share = from;
+        }
+    }
+
+    fn step_sky(&mut self) {
+        let Some(m) = &mut self.sky_move else { return };
+        m.now += 1;
+        let t = m.now as f32 / m.max as f32;
+        let at = |[a, b]: [i32; 2]| ((b - a) as f32 * t + a as f32) as i32;
         if let Some(s) = &mut self.sky {
-            let key = (event, s.0, alpha);
-            let o = SKY_ALPHA_OVERRIDES.iter().find(|o| o.0 == key);
-            s.2 = o.map_or(alpha, |o| o.1);
-            self.sky_share = o.map_or(0, |o| o.2);
+            s.2 = at(m.alpha);
+        }
+        if let Some(shares) = m.shares {
+            self.sky_share = at(shares);
+        }
+        if m.now >= m.max {
+            self.sky_move = None;
         }
     }
 
@@ -1509,6 +1574,7 @@ impl SceneState {
                 u.tick_sounds(view, &mut self.sounds);
             }
         }
+        self.step_sky();
         self.light_color.step();
         self.light_dir.step();
         self.ambient.step();
@@ -1596,6 +1662,9 @@ impl Unit {
         if let Some(c) = &mut self.light_change {
             c.now += 1;
             if c.now >= c.max {
+                if c.leaving {
+                    self.placed_light = None;
+                }
                 self.light_change = None;
             }
         }
@@ -1611,7 +1680,7 @@ impl Unit {
                 }
             }
         }
-        if self.controlled.is_some() {
+        if self.controlled.is_some() || self.posed {
             return;
         }
         match &mut self.doing {
@@ -1799,7 +1868,7 @@ pub fn load_field<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, id: i32) {
         None => return log::error!("event {event} has no field objects"),
     };
     let lights = pack.items.iter().find(|i| i.kind == PACK_FIELD_MODEL).and_then(|i| pack.bytes(i));
-    let (mut lights, paths) = match lights.map(parse_lights) {
+    let lights = match lights.map(parse_lights) {
         Some(Ok(l)) => l,
         Some(Err(e)) => return log::error!("field {id} of event {event}: {e:#}"),
         None => Default::default(),
@@ -1808,6 +1877,42 @@ pub fn load_field<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, id: i32) {
         return log::error!("event {event} lists no field");
     };
     let field = FieldModel { bundle: entry.bundle, dir: entry.dir, prefab: entry.prefab };
+    show_stage(ctx, event, objects, lights, field);
+}
+
+/// Show the stage `prefab` an event lists, with its objects and lights (from their files).
+pub fn load_stage<C: SceneHost + ?Sized>(
+    ctx: &mut C,
+    event: i32,
+    prefab: &str,
+    objects: &[u8],
+    lights: &[u8],
+) {
+    let entry = ctx.scene().packs.get(&event).and_then(|(_, list)| {
+        list.iter().find(|e| e.kind == LIST_FIELD && e.prefab.eq_ignore_ascii_case(prefab)).cloned()
+    });
+    let Some(entry) = entry else {
+        return log::error!("event {event} lists no stage {prefab}");
+    };
+    let objects = match FieldObjects::parse(objects) {
+        Ok(o) => o,
+        Err(e) => return log::error!("stage {prefab}: {e:#}"),
+    };
+    let lights = match parse_lights(lights) {
+        Ok(l) => l,
+        Err(e) => return log::error!("stage {prefab}: {e:#}"),
+    };
+    let field = FieldModel { bundle: entry.bundle, dir: entry.dir, prefab: entry.prefab };
+    show_stage(ctx, event, objects, lights, field);
+}
+
+fn show_stage<C: SceneHost + ?Sized>(
+    ctx: &mut C,
+    event: i32,
+    objects: FieldObjects,
+    (mut lights, paths): (Vec<FieldLight>, Vec<FieldPath>),
+    field: FieldModel,
+) {
     place_area(ctx, objects, field);
     let scene = ctx.scene();
     for l in &mut lights {
@@ -1859,6 +1964,11 @@ pub fn clear_field<C: SceneHost + ?Sized>(ctx: &mut C) {
     scene.field = None;
     scene.camera = None;
     scene.following = false;
+    // The field's objects go with it.
+    scene.ids.retain(|(_, _, o)| matches!(o, Object::Unit(_)));
+    (scene.moves, scene.light_moves, scene.part_moves) = (Vec::new(), Vec::new(), Vec::new());
+    (scene.cameras, scene.lights) = (Vec::new(), Vec::new());
+    scene.objects = FieldObjects::default();
 }
 
 /// Remove the units and the field.
@@ -1896,6 +2006,28 @@ pub fn add_unit<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, id: i32) -> i32 
     unit
 }
 
+/// Add the unit `name` of an event's asset list at the origin, held in motion 0 for posing. Returns its script id,
+/// or -1.
+pub fn add_named_unit<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, name: &str) -> i32 {
+    let Some((bundle, dir, prefab)) = event_model(event, name) else {
+        log::warn!("event {event} has no model for {name}");
+        return -1;
+    };
+    let (scene, view) = ctx.scene_view();
+    let id = place_model(scene, view, bundle, dir, prefab);
+    view.play_motion(id, 0, 0.0);
+    if let Some(u) = scene.unit_mut(id) {
+        u.posed = true;
+    }
+    id
+}
+
+/// Hold a posed unit's motion at `seconds`.
+pub fn pose_unit<C: SceneHost + ?Sized>(ctx: &mut C, id: i32, seconds: f32) {
+    let (_, view) = ctx.scene_view();
+    view.pose_motion(id, seconds);
+}
+
 /// Add a unit with the given model at the origin. Returns its script id.
 fn place_model(
     scene: &mut SceneState,
@@ -1925,6 +2057,7 @@ fn place_model(
         own_colors: false,
         placed_light: None,
         light_change: None,
+        posed: false,
         shadow: false,
         extra: [Extra::default(); GROUPS],
         lip_group: 0,
@@ -2005,6 +2138,7 @@ mod tests {
         fn show_field(&mut self, _: &FieldModel) {}
         fn hide_field(&mut self) {}
         fn show_field_part(&mut self, _: &str, _: bool) {}
+        fn pose_motion(&mut self, _: i32, _: f32) {}
         fn add_unit(&mut self, _: &Unit) {}
         fn remove_unit(&mut self, _: i32) {}
         fn play_motion(&mut self, id: i32, motion: i32, blend: f32) {
@@ -2075,6 +2209,7 @@ mod tests {
             own_colors: false,
             placed_light: None,
             light_change: None,
+            posed: false,
             shadow: false,
             extra: [Extra::default(); GROUPS],
             lip_group: 0,

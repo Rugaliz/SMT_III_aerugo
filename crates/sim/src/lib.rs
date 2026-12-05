@@ -7,6 +7,8 @@ pub mod collision;
 pub mod config;
 mod config_tables;
 pub mod credits;
+pub mod cut;
+pub mod cut_files;
 pub mod event;
 pub mod event_models;
 pub mod fade;

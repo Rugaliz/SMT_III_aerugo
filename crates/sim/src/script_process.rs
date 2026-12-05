@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use crate::cut;
 use crate::fade::FadeHost;
 use crate::field::{self, FieldHost};
 use crate::global::GlobalHost;
@@ -133,6 +134,8 @@ mod cmd {
     pub const FLAG_CLEAR: u16 = 9;
     pub const PLAY_MUSIC_NUMBER: u16 = 12;
     pub const RUMBLE: u16 = 26;
+    pub const LOAD_CUT: u16 = 33;
+    pub const RUN_CUT: u16 = 34;
     pub const CLEAR_SCENE: u16 = 35;
     pub const START_CHOICE: u16 = 64;
     pub const STOP_MUSIC: u16 = 69;
@@ -765,6 +768,18 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
             cmd::STOP_MUSIC => {
                 let (sounds, backend) = self.ctx.sounds();
                 sounds.stop_music_number(backend, -1);
+                true
+            }
+            cmd::LOAD_CUT => {
+                let (event, n) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                let id = cut::load(self.ctx, self.s, self.me, event, n);
+                work.set_return(id);
+                true
+            }
+            cmd::RUN_CUT => {
+                let id = work.int_arg(self, 0);
+                cut::start(self.s, id);
+                work.set_return(id);
                 true
             }
             cmd::PLAY_MOVIE => {

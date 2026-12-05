@@ -743,6 +743,14 @@ impl SceneView for SceneScreen {
         u.instance.animators.iter().any(|(_, a)| a.normalized_time(group).is_some_and(|t| t >= 1.0))
     }
 
+    fn pose_motion(&mut self, id: i32, seconds: f32) {
+        if let Some(u) = self.units.get_mut(&id) {
+            for (_, a) in &mut u.instance.animators {
+                a.pose(0, seconds);
+            }
+        }
+    }
+
     fn motion_ended(&self, id: i32) -> bool {
         let Some(u) = self.units.get(&id) else { return false };
         u.instance.animators.iter().any(|(_, a)| a.normalized_time(0).is_some_and(|t| t >= 1.0))
