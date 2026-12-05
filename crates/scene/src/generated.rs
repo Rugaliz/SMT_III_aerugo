@@ -57,6 +57,36 @@ fn fractal(u: f32, v: f32, size: f32) -> f32 {
         .sum()
 }
 
+/// Width of the ripple's wave texture (one row).
+pub const RIPPLE_WAVE_WIDTH: usize = 2048;
+/// The wave across a ripple, as (time, value) keys with flat tangents.
+const RIPPLE_WAVE: [(f32, f32); 7] =
+    [(0.0, 0.2), (0.05, 0.6), (0.1, 1.0), (0.15, 0.6), (0.18, 0.2), (0.2, 0.01), (0.99, 0.0)];
+
+/// The wave at `t`: between keys a cubic with flat ends, held before the first and after the last.
+fn ripple_wave_at(t: f32) -> f32 {
+    let k = &RIPPLE_WAVE;
+    if t <= k[0].0 {
+        return k[0].1;
+    }
+    for w in k.windows(2) {
+        let ((t0, v0), (t1, v1)) = (w[0], w[1]);
+        if t <= t1 {
+            let s = (t - t0) / (t1 - t0);
+            let h = s * s * (3.0 - 2.0 * s);
+            return v0 + (v1 - v0) * h;
+        }
+    }
+    k[k.len() - 1].1
+}
+
+/// The ripple's wave texture (RGBA, one row): the wave in every channel.
+pub fn ripple_wave_texture() -> Vec<u8> {
+    (0..RIPPLE_WAVE_WIDTH)
+        .flat_map(|x| [byte(ripple_wave_at(x as f32 / RIPPLE_WAVE_WIDTH as f32)); 4])
+        .collect()
+}
+
 /// Side of the distortion texture.
 pub const DISTORTION_SIZE: usize = 512;
 /// Scale of its offsets' noise.
@@ -183,6 +213,9 @@ mod tests {
     #[test]
     fn textures_have_their_sizes() {
         assert_eq!(distortion_texture().len(), 512 * 512 * 4);
+        let w = ripple_wave_texture();
+        assert_eq!(w.len(), RIPPLE_WAVE_WIDTH * 4);
+        assert_eq!((w[0], w[(RIPPLE_WAVE_WIDTH / 10) * 4], w[(RIPPLE_WAVE_WIDTH - 1) * 4]), (51, 255, 0));
         let t = toon_texture();
         assert_eq!(t.len(), 256 * 256 * 4);
         // The fifth ramp is fully lit on its left and 0.1 on its right.

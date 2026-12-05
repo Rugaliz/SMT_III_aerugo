@@ -89,6 +89,12 @@ mod cmd {
     pub const BLUR_AREA: u16 = 299;
     pub const BLUR_SWAP: u16 = 300;
     pub const FILTER_SWAP: u16 = 303;
+    pub const RIPPLE_ON: u16 = 322;
+    pub const RIPPLE_OFF: u16 = 323;
+    pub const RIPPLE: u16 = 324;
+    pub const RIPPLE_COLOR: u16 = 325;
+    pub const RIPPLE_AREA: u16 = 326;
+    pub const RIPPLE_SWAP: u16 = 327;
     pub const SOFTEN: u16 = 71;
     pub const SKY_ALPHA: u16 = 72;
     pub const PLACE_UNIT: u16 = 74;
@@ -139,6 +145,7 @@ mod cmd {
     pub const NAME_ENTRY: u16 = 289;
     pub const CHANGE_MUSIC: u16 = 312;
     pub const WINDOW_TYPE: u16 = 352;
+    pub const IGNORE_CONFIG: u16 = 147;
     pub const FLAG_CLEAR: u16 = 9;
     pub const PLAY_MUSIC_NUMBER: u16 = 12;
     pub const RUMBLE: u16 = 26;
@@ -441,6 +448,20 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
             cmd::BLUR_ON => self.ctx.scene().effects.blur_on(i[0]),
             cmd::BLUR_OFF => self.ctx.scene().effects.blur_off(i[0]),
             cmd::BLUR_SWAP => self.ctx.scene().effects.blur_swap(i[0]),
+            cmd::RIPPLE => {
+                // Parts, then speed, interval, turn, strength and frequency, then the blend.
+                let f: [f32; 5] = self.floats(work, 1);
+                let blend = work.int_arg(self, 6);
+                self.ctx.scene().effects.set_ripple(i[0], f, blend);
+            }
+            cmd::RIPPLE_COLOR => {
+                let c = self.rgba(work);
+                self.ctx.scene().effects.set_ripple_color(c);
+            }
+            cmd::RIPPLE_AREA => self.ctx.scene().effects.set_ripple_area(i[0], [i[1], i[2]]),
+            cmd::RIPPLE_ON => self.ctx.scene().effects.ripple_on(i[0]),
+            cmd::RIPPLE_OFF => self.ctx.scene().effects.ripple_off(i[0]),
+            cmd::RIPPLE_SWAP => self.ctx.scene().effects.ripple_swap(i[0]),
             // The sky's blur is not ported.
             cmd::SKY_BLUR_ON => {}
             _ => return false,
@@ -496,6 +517,13 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                     }
                     None => false,
                 }
+            }
+            cmd::IGNORE_CONFIG => {
+                if handle >= 0 {
+                    let on = work.int_arg(self, 0) != 0;
+                    self.messages(|m, _| m.ignore_config_command(handle, on));
+                }
+                true
             }
             cmd::WINDOW_TYPE => {
                 if handle >= 0 {

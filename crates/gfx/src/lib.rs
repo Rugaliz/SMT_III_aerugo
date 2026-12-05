@@ -18,8 +18,8 @@ mod text;
 mod video;
 
 pub use scene::{
-    Bloom, Caster, DepthOfField, Sampling, SceneFrame, SceneVertex, ScreenBlur, SkyFilter, SurfaceDraw,
-    SurfaceParams, SurfaceState,
+    Bloom, Caster, DepthOfField, RipplePass, Sampling, SceneFrame, SceneVertex, ScreenBlur, SkyFilter,
+    SurfaceDraw, SurfaceParams, SurfaceState,
 };
 pub use text::{DrawItem, TextDraw, TextGlobals, TextVertex};
 pub use video::VideoId;

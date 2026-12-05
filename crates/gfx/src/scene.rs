@@ -149,6 +149,15 @@ impl ScreenBlur {
     }
 }
 
+/// Ripples bending the image: up to five drops (centre x, y with y up, area, time), their strength and the wave
+/// texture (see `ripple.frag`).
+#[derive(Clone, Copy, Debug)]
+pub struct RipplePass {
+    pub drops: [[f32; 4]; 5],
+    pub power: f32,
+    pub wave: TextureId,
+}
+
 /// The additive sky filter: 8 rows (top to bottom) of 9 colors.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkyFilter {
@@ -174,6 +183,7 @@ pub struct SceneFrame {
     pub bloom: Option<Bloom>,
     pub blur: ScreenBlur,
     pub sky_filter: Option<SkyFilter>,
+    pub ripple: Option<RipplePass>,
     /// The distortion texture of the screen blur.
     pub distortion_texture: Option<TextureId>,
     pub brightness: f32,
@@ -461,6 +471,7 @@ impl Gfx {
             module!("dof_last.frag");
             module!("dof_combine.frag");
             module!("blur.frag");
+            module!("ripple.frag");
             module!("present.frag");
             let align = self.min_ubo_align.max(16);
             self.scene = Some(SceneRenderer {
@@ -1216,6 +1227,23 @@ impl Gfx {
                     (t.color[1 - cur], extent, HDR),
                     [Source::View(t.color[cur]), Source::View(src.0), Source::None],
                     &[[s[0], s[1], scale, (b.intensity / 10.0).exp2() - 1.0]],
+                )?;
+                cur = 1 - cur;
+            }
+            if let Some(r) = scene.ripple {
+                // The original's ripple: 1.25 waves per unit of time, a dim grey reflection added.
+                const WAVE_SPEED: f32 = 1.25;
+                const REFLECTION: f32 = 0.01;
+                let aspect = w / h;
+                let mut p = vec![[aspect, 1.0, 1.0 / WAVE_SPEED, 0.0], [1.0, 1.0 / aspect, r.power, 0.0]];
+                p.extend(r.drops);
+                p.push([REFLECTION, REFLECTION, REFLECTION, 1.0]);
+                add(
+                    self,
+                    "ripple.frag",
+                    (t.color[1 - cur], extent, HDR),
+                    [Source::View(t.color[cur]), Source::Texture(r.wave), Source::None],
+                    &p,
                 )?;
                 cur = 1 - cur;
             }

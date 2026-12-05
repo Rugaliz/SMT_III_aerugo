@@ -6,10 +6,12 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use aerugo_gfx::{
-    Bloom, Caster, DepthOfField, Gfx, Sampling, SceneFrame, SceneVertex, ScreenBlur, SkyFilter, SurfaceDraw,
-    SurfaceParams, SurfaceState, TextureId,
+    Bloom, Caster, DepthOfField, Gfx, RipplePass, Sampling, SceneFrame, SceneVertex, ScreenBlur, SkyFilter,
+    SurfaceDraw, SurfaceParams, SurfaceState, TextureId,
 };
-use aerugo_scene::generated::{DISTORTION_SIZE, TOON_SIZE, distortion_texture, toon_texture};
+use aerugo_scene::generated::{
+    DISTORTION_SIZE, RIPPLE_WAVE_WIDTH, TOON_SIZE, distortion_texture, ripple_wave_texture, toon_texture,
+};
 use aerugo_scene::math::{Mat4, quat_euler, quat_mul, quat_y};
 use aerugo_scene::model::TextureRef;
 use aerugo_scene::{Material, Model, ModelInstance};
@@ -84,6 +86,7 @@ pub struct SceneScreen {
     textures: HashMap<TextureRef, Option<TextureId>>,
     toon: Option<TextureId>,
     distortion: Option<TextureId>,
+    ripple_wave: Option<TextureId>,
     /// The sky filter rows loaded last.
     sky: Option<(usize, [[u8; 3]; 72])>,
     /// Field of view of the last two ticks, and the camera they are of.
@@ -135,6 +138,7 @@ impl SceneScreen {
             textures: HashMap::new(),
             toon: None,
             distortion: None,
+            ripple_wave: None,
             sky: None,
             fovy: [0.0; 2],
             fovy_camera: String::new(),
@@ -208,14 +212,14 @@ impl SceneScreen {
     fn generated(
         gfx: &mut Gfx,
         name: &str,
-        size: usize,
+        (width, height): (usize, usize),
         data: Vec<u8>,
         sampling: Sampling,
     ) -> Option<TextureId> {
         let t = Texture2D {
             name: name.to_string(),
-            width: size as u32,
-            height: size as u32,
+            width: width as u32,
+            height: height as u32,
             format: TextureFormat::Rgba32,
             mip_count: 1,
             wrap: sampling.wrap,
@@ -272,12 +276,27 @@ impl SceneScreen {
         frame.hold = false;
         if self.toon.is_none() {
             let clamp = Sampling { wrap: [1, 1], point: true };
-            self.toon = Self::generated(gfx, "toon ramps", TOON_SIZE, toon_texture(), clamp);
+            self.toon = Self::generated(gfx, "toon ramps", (TOON_SIZE, TOON_SIZE), toon_texture(), clamp);
             let repeat = Sampling { wrap: [0, 0], point: false };
-            self.distortion =
-                Self::generated(gfx, "distortion", DISTORTION_SIZE, distortion_texture(), repeat);
+            self.distortion = Self::generated(
+                gfx,
+                "distortion",
+                (DISTORTION_SIZE, DISTORTION_SIZE),
+                distortion_texture(),
+                repeat,
+            );
         }
         frame.distortion_texture = self.distortion;
+        let ripple = scene.effects.drawn().ripple;
+        if ripple.drops.iter().any(|d| d[3] > 0.0) {
+            if self.ripple_wave.is_none() {
+                let clamp = Sampling { wrap: [1, 1], point: false };
+                let size = (RIPPLE_WAVE_WIDTH, 1);
+                self.ripple_wave = Self::generated(gfx, "ripple wave", size, ripple_wave_texture(), clamp);
+            }
+            frame.ripple =
+                self.ripple_wave.map(|wave| RipplePass { drops: ripple.drops, power: ripple.power, wave });
+        }
         let (w, h) = gfx.extent();
         let fovy = self.fovy[0] + (self.fovy[1] - self.fovy[0]) * alpha;
         let pos = place(camera.pos);

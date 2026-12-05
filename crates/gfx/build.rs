@@ -2,7 +2,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-const SHADERS: [&str; 23] = [
+const SHADERS: [&str; 24] = [
     "sprite.vert",
     "sprite.frag",
     "video.frag",
@@ -25,6 +25,7 @@ const SHADERS: [&str; 23] = [
     "dof_last.frag",
     "dof_combine.frag",
     "blur.frag",
+    "ripple.frag",
     "present.frag",
 ];
 

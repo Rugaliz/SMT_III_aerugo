@@ -206,6 +206,13 @@ pub struct Filter {
     pub color: [f32; 4],
 }
 
+/// The ripple, ready to draw: up to five drops (centre x, y in screen fractions with y up, area, time) and its strength.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Ripple {
+    pub drops: [[f32; 4]; RIPPLE_DROPS],
+    pub power: f32,
+}
+
 /// What the effects draw this tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Drawn {
@@ -213,6 +220,7 @@ pub struct Drawn {
     pub multi: Layer,
     pub distortion: Distortion,
     pub filter: Filter,
+    pub ripple: Ripple,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -223,6 +231,46 @@ struct MultiParams {
     area: i32,
     pos: [i32; 2],
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RippleParams {
+    number: u32,
+    speed: f32,
+    interval: f32,
+    blend: i32,
+    rotate: f32,
+    power: f32,
+    frequency: f32,
+    center: [i32; 2],
+    area: i32,
+}
+
+/// The ripple the game starts with (four drops; their count is set at start-up).
+const RIPPLE_START: RippleParams = RippleParams {
+    number: 4,
+    speed: 0.04,
+    interval: 0.2,
+    blend: 1,
+    rotate: 0.025,
+    power: 0.14,
+    frequency: 0.22,
+    center: [0, 0],
+    area: 0x100,
+};
+
+impl Default for RippleParams {
+    fn default() -> Self {
+        RIPPLE_START
+    }
+}
+
+/// The ripple's parts, the drops drawn at most, the most parts a script asks for, its strongest strength.
+const RIPPLE_PARTS: usize = 40;
+pub const RIPPLE_DROPS: usize = 5;
+const RIPPLE_MOST: u32 = 40;
+const RIPPLE_STRONGEST: f32 = 0.8;
+/// Screen size and area unit the ripple's positions are given in.
+const RIPPLE_SCREEN: [f32; 2] = [512.0, 448.0];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct BlurParams {
@@ -279,6 +327,12 @@ pub struct ScreenEffects {
     blur_params: BlurParams,
     blur_target: BlurParams,
     blur_base: BlurParams,
+    /// The ripple: switch, shown, set by scripts, change start, and its parts' times (made at first use).
+    ripple: Switch,
+    ripple_params: RippleParams,
+    ripple_target: RippleParams,
+    ripple_base: RippleParams,
+    ripple_parts: Vec<f32>,
     /// Counters of the opening event's pulses.
     pulse_alpha: f32,
     pulse_area: f32,
@@ -425,11 +479,46 @@ impl ScreenEffects {
             self.blur_params = self.blur_target;
         }
     }
+    /// The ripple scripts set: parts (at most 40), their growth per frame, the delay between them, turn, strength,
+    /// frequency and blend number (0 to 2).
+    pub fn set_ripple(&mut self, number: i32, f: [f32; 5], blend: i32) {
+        let t = &mut self.ripple_target;
+        t.number = (number.max(0) as u32).min(RIPPLE_MOST);
+        [t.speed, t.interval, t.rotate, t.power, t.frequency] = f;
+        t.blend = match blend {
+            1 => 2,
+            2 => 3,
+            _ => 1,
+        };
+    }
+    pub fn set_ripple_color(&mut self, rgba: [u8; 4]) {
+        self.ripple.rgba = rgba;
+    }
+    pub fn set_ripple_area(&mut self, area: i32, center: [i32; 2]) {
+        (self.ripple_target.area, self.ripple_target.center) = (area, center);
+    }
+    pub fn ripple_on(&mut self, ticks: i32) {
+        self.ripple.on(ticks);
+        if ticks == 0 {
+            self.ripple_params = self.ripple_target;
+        }
+    }
+    pub fn ripple_off(&mut self, ticks: i32) {
+        self.ripple.off(ticks);
+    }
+    pub fn ripple_swap(&mut self, ticks: i32) {
+        self.ripple_base = self.ripple_params;
+        self.ripple.swap(ticks);
+        if ticks == 0 {
+            self.ripple_params = self.ripple_target;
+        }
+    }
     /// Every blur off at once (not the filter).
     pub fn blurs_off(&mut self) {
         self.multi.off(0);
         self.distortion.off(0);
         self.blur.off(0);
+        self.ripple.off(0);
         (self.multi.ramp, self.distortion.ramp) = (Ramp::default(), Ramp::default());
     }
 
@@ -458,6 +547,14 @@ impl ScreenEffects {
         if b.ramp {
             self.blur_params = self.blur_target;
         }
+        let r = self.ripple.step();
+        if let Some(k) = r.swap {
+            self.ripple_params = mix_ripple(&self.ripple_base, &self.ripple_target, k);
+        }
+        if r.ramp {
+            self.ripple_params = self.ripple_target;
+        }
+        let ripple = if self.ripple.on { self.draw_ripple() } else { Ripple::default() };
         let opening = event == OPENING;
         let first = camera == Some(OPENING_CAMERA);
         let filter = self.draw_filter();
@@ -472,7 +569,7 @@ impl ScreenEffects {
         } else {
             Layer::default()
         };
-        self.drawn = Drawn { blur, multi, distortion, filter };
+        self.drawn = Drawn { blur, multi, distortion, filter, ripple };
     }
 
     fn draw_multi(&mut self, opening: bool, first: bool) -> Layer {
@@ -597,6 +694,34 @@ impl ScreenEffects {
         }
     }
 
+    /// The ripple's parts grow; the first five that have started are drawn, and parts past their end start again.
+    fn draw_ripple(&mut self) -> Ripple {
+        if self.ripple_parts.is_empty() {
+            self.ripple_parts = (0..RIPPLE_PARTS).map(|i| -(i as f32 * RIPPLE_START.interval)).collect();
+        }
+        let p = self.ripple_params;
+        let mut out = Ripple::default();
+        let mut drawn = 0;
+        for t in self.ripple_parts.iter_mut().take(p.number as usize) {
+            let started = *t >= 0.0;
+            *t += p.speed;
+            if !started {
+                continue;
+            }
+            if drawn < RIPPLE_DROPS {
+                let [x, y] = p.center.map(|v| v as f32);
+                out.drops[drawn] =
+                    [x / RIPPLE_SCREEN[0] + 0.5, 0.5 - y / RIPPLE_SCREEN[1], p.area as f32 / AREA_UNIT, *t];
+                out.power = (p.power * 2.0).min(RIPPLE_STRONGEST);
+            }
+            drawn += 1;
+            if *t > 1.0 {
+                *t = 0.0;
+            }
+        }
+        out
+    }
+
     fn draw_extra(&mut self) -> Layer {
         self.extra_phase += 0.05;
         let alpha = 4 + (self.extra_phase.sin() * 2.0) as i32;
@@ -636,6 +761,22 @@ fn mix_distortion(a: &DistortionParams, b: &DistortionParams, r: f32) -> Distort
         blend: a.blend,
         area: i(a.area, b.area),
         pos: [i(a.pos[0], b.pos[0]), i(a.pos[1], b.pos[1])],
+    }
+}
+
+/// A change of the ripple (its blend stays).
+fn mix_ripple(a: &RippleParams, b: &RippleParams, r: f32) -> RippleParams {
+    let f = |x: f32, y: f32| x * (1.0 - r) + y * r;
+    RippleParams {
+        number: f(a.number as f32, b.number as f32) as u32,
+        speed: f(a.speed, b.speed),
+        interval: f(a.interval, b.interval),
+        blend: a.blend,
+        rotate: f(a.rotate, b.rotate),
+        power: f(a.power, b.power),
+        frequency: f(a.frequency, b.frequency),
+        center: std::array::from_fn(|k| f(a.center[k] as f32, b.center[k] as f32) as i32),
+        area: f(a.area as f32, b.area as f32) as i32,
     }
 }
 
@@ -679,6 +820,26 @@ mod tests {
         e.blur_off(0);
         e.tick(0, None);
         assert_eq!(e.drawn().blur.blend, Blend::Off);
+    }
+
+    #[test]
+    fn ripple_parts_grow_and_start_again() {
+        let mut e = ScreenEffects::default();
+        e.set_ripple(2, [0.5, 0.0, 0.075, 0.5, 0.25], 0);
+        e.set_ripple_color([128, 128, 128, 148]);
+        e.set_ripple_area(448, [0, -224]);
+        e.ripple_on(0);
+        e.tick(0, None);
+        let r = e.drawn().ripple;
+        assert_eq!((r.drops[0], r.drops[1][3], r.power), ([0.5, 1.0, 2.0, 0.5], 0.0, 0.8));
+        e.tick(0, None);
+        e.tick(0, None);
+        // The first part is drawn past 1, then starts again; the second follows 0.2 behind.
+        let d = e.drawn().ripple.drops;
+        assert_eq!((d[0][3], d[1][3]), (1.5, 1.3));
+        e.ripple_off(0);
+        e.tick(0, None);
+        assert_eq!(e.drawn().ripple, Ripple::default());
     }
 
     #[test]

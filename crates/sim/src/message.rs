@@ -616,6 +616,18 @@ impl MessageManager {
     }
 
     /// The window-type command.
+    /// Whether the window's messages keep their own speed: the instant-text setting and the buttons that hurry
+    /// text on are ignored.
+    pub fn ignore_config_command(&mut self, handle: i32, on: bool) {
+        if let Some(i) = self.inst(handle) {
+            if on {
+                i.stat |= NO_SKIP;
+            } else {
+                i.stat &= !NO_SKIP;
+            }
+        }
+    }
+
     pub fn window_type_command(&mut self, handle: i32, window_type: i32, alpha: i32) {
         let Some(i) = self.inst(handle) else {
             return;
