@@ -61,3 +61,11 @@ opt-level = 2
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Builds for players (scripts/build.sh): optimised across crates, no debug info, symbols stripped.
+[profile.dist]
+inherits = "release"
+debug = false
+strip = true
+lto = "fat"
+codegen-units = 1

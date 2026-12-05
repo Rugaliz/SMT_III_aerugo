@@ -820,6 +820,8 @@ pub struct SceneState {
     pub sky_drawn: Option<(SkyDraw, SkyFilter)>,
     /// The field and area (from 0) the scene stands for: the field's, or the event stage's.
     pub map: (i32, i32),
+    /// A picture hides the field's map (until the scene begins again).
+    pub map_hidden: bool,
     pub lips: Lips,
     /// Effects at points of the stage, their random numbers and the meshes they draw this tick.
     effects_placed: Vec<(u32, Effect)>,
@@ -2100,6 +2102,16 @@ pub fn place_area<C: SceneHost + ?Sized>(ctx: &mut C, objects: FieldObjects, fie
     let (scene, view) = ctx.scene_view();
     view.show_field(&field);
     scene.field = Some(field);
+}
+
+/// Whether event `event`'s pack (loaded) has item `id`.
+pub fn pack_has<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, id: i32) -> bool {
+    let scene = ctx.scene();
+    let found = scene.packs.get(&event).and_then(|(p, _)| p.item_by_id(id as u32)).is_some();
+    if !found {
+        log::warn!("event {event} has no picture {id}");
+    }
+    found
 }
 
 /// Remove the field.

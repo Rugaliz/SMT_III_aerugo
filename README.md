@@ -76,6 +76,16 @@ AERUGO_CAPTURE=40:logo.ppm cargo run --release -- --game "/path/to/smt3hd"  # sa
 
 `F11` toggles fullscreen.
 
+### Executables for Linux and Windows
+
+`scripts/build.sh` builds optimised executables into `dist/`: `dist/linux/smt_iii_aerugo` and
+`dist/windows/smt_iii_aerugo.exe` (cross-compiled with MinGW-w64, SDL3 built in). `--linux` or `--windows` builds
+one of them; `--clean` removes earlier build output first. Run them with `--game "/path/to/smt3hd"`.
+
+Besides the requirements above, the Windows build needs the MinGW-w64 cross compiler and CMake
+(Arch: `pacman -S mingw-w64-gcc cmake`; Debian/Ubuntu: `apt install gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 cmake`).
+Without SDL3 installed, the Linux build compiles SDL3 into the executable too (CMake and the X11/Wayland/audio headers).
+
 ## Licences of dependencies
 
 Every dependency of the runtime is under a permissive licence (MIT, Apache-2.0, BSD, Zlib); `cargo deny` checks

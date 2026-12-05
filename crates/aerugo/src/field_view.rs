@@ -1,6 +1,8 @@
 //! What the field shows on the interface: the title of a place on entering it.
 
 use aerugo_sim::field::FieldView;
+use aerugo_sim::picture::PicturePlace;
+use aerugo_ui::Color;
 use aerugo_ui::NodeId;
 use aerugo_ui::load_sprites;
 use aerugo_ui::localize::LANGUAGE_TAGS;
@@ -99,9 +101,13 @@ impl FieldView for TitleScreens {
             let mut a = self.assets.borrow_mut();
             a.bundle(bundle).and_then(|ar| load_sprites(ar, bundle, &asset))
         };
-        let sprite = match sprites.map(|s| s.into_iter().next()) {
-            Ok(Some(s)) => s,
-            Ok(None) => {
+        let sprites = sprites.map(|s| {
+            let count = s.len();
+            (count, s.into_iter().next())
+        });
+        let (count, sprite) = match sprites {
+            Ok((count, Some(s))) => (count, s),
+            Ok((_, None)) => {
                 log::error!("picture {path} has no image");
                 return 0;
             }
@@ -116,7 +122,37 @@ impl FieldView for TitleScreens {
         self.ui.move_first(node);
         self.ui.set_active(node, false);
         self.pictures.push(node);
+        self.picture_images.push((count, None));
         self.pictures.len() as i32
+    }
+
+    fn picture_size(&self, picture: i32) -> Option<(usize, [f32; 2])> {
+        let n = picture_node(&self.pictures, picture).filter(|&n| self.ui.is_alive(n))?;
+        let count = usize::try_from(picture - 1).ok().and_then(|i| self.picture_images.get(i))?.0;
+        Some((count, self.ui.node(n).transform.size_delta))
+    }
+
+    fn place_picture(&mut self, picture: i32, at: PicturePlace) {
+        let Some(n) = picture_node(&self.pictures, picture).filter(|&n| self.ui.is_alive(n)) else { return };
+        // Anchored and turned about its top left corner, from the screen's top left.
+        let t = &mut self.ui.node_mut(n).transform;
+        (t.anchor_min, t.anchor_max, t.pivot) = ([0.0, 1.0], [0.0, 1.0], [0.0, 1.0]);
+        t.anchored_position = [at.top_left[0], -at.top_left[1]];
+        t.local_scale = [at.scale, at.scale, 1.0];
+        self.ui.set_image_color(n, Color::new(1.0, 1.0, 1.0, at.alpha));
+        // Deeper pictures over shallower ones, all behind the rest of the interface.
+        let i = (picture - 1) as usize;
+        if self.picture_images[i].1 != Some(at.depth) {
+            self.picture_images[i].1 = Some(at.depth);
+            let mut order: Vec<(i32, NodeId)> = (0..self.pictures.len())
+                .filter(|&k| self.ui.is_alive(self.pictures[k]))
+                .map(|k| (self.picture_images[k].1.unwrap_or(0), self.pictures[k]))
+                .collect();
+            order.sort_by_key(|o| std::cmp::Reverse(o.0));
+            for (_, node) in order {
+                self.ui.move_first(node);
+            }
+        }
     }
 
     fn show_picture(&mut self, picture: i32, shown: bool) {
@@ -136,6 +172,7 @@ impl FieldView for TitleScreens {
             self.remove_picture(i);
         }
         self.pictures.clear();
+        self.picture_images.clear();
     }
 
     fn create_place_title(&mut self) -> bool {

@@ -7,6 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "smt_iii_aerugo"
+path = "src/main.rs"
+
+[features]
+# SDL3 compiled from its source and linked into the executable (no SDL3 library needed next to it).
+static-sdl = ["sdl3/build-from-source-static"]
+
 [dependencies]
 serde_json.workspace = true
 aerugo-gfx.workspace = true

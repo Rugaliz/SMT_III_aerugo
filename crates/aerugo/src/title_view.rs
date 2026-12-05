@@ -123,6 +123,8 @@ pub struct TitleScreens {
     pub(crate) moon: Option<NodeId>,
     /// The scripts' pictures, by number.
     pub(crate) pictures: Vec<NodeId>,
+    /// Per picture: the number of images in its file, and its depth once placed.
+    pub(crate) picture_images: Vec<(usize, Option<i32>)>,
     pub(crate) place_title: Option<crate::field_view::PlaceTitle>,
     /// Where the license information is scrolled to.
     license_scroll: f32,
@@ -153,6 +155,7 @@ impl TitleScreens {
             location_shown: false,
             moon: None,
             pictures: Vec::new(),
+            picture_images: Vec::new(),
             place_title: None,
         }
     }

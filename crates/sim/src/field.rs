@@ -220,7 +220,6 @@ pub struct FieldState {
     moon_in: f32,
     /// Pictures shown, whether the last one loaded is the one that does not darken the sky, and whether one
     /// darkens it (from when one is shown until one is removed).
-    pictures_shown: Vec<i32>,
     plain_picture: bool,
     picture_darkens: bool,
     /// The base of the field's sound numbers, whether the field is still being entered (music waits), and the field
@@ -279,7 +278,6 @@ impl Default for FieldState {
             uncounted: 0,
             counted_at: [0.0; 3],
             moon_in: 0.0,
-            pictures_shown: Vec::new(),
             plain_picture: false,
             picture_darkens: false,
             sounds: 0,
@@ -330,6 +328,10 @@ pub trait FieldView {
     /// Its number, 0 when there is none.
     fn load_picture(&mut self, bundle: &str, path: &str) -> i32;
     fn show_picture(&mut self, picture: i32, shown: bool);
+    /// The number of images of picture `picture`'s file and the size of its first (pixels).
+    fn picture_size(&self, picture: i32) -> Option<(usize, [f32; 2])>;
+    /// Place picture `picture` on the interface.
+    fn place_picture(&mut self, picture: i32, at: crate::picture::PicturePlace);
     fn remove_picture(&mut self, picture: i32);
     fn remove_pictures(&mut self);
     /// Make it, hidden. False when it cannot be made.
@@ -1139,39 +1141,31 @@ pub fn door_camera<C: ScriptProcessHost>(ctx: &mut C, id: ProcessId) {
 }
 
 /// Load the picture a script names by its old path (`/fld/f/f001/name.tmx`, `/event/e601/name.tmx`).
-/// A picture that does not darken the sky filter.
-const PLAIN_PICTURE: &str = "aibo";
-
-/// Show or hide picture `picture`.
-pub fn show_picture<C: ScriptProcessHost>(ctx: &mut C, picture: i32, shown: bool) {
-    ctx.field_view().show_picture(picture, shown);
-    let f = ctx.field();
-    f.pictures_shown.retain(|&p| p != picture);
-    if shown {
-        f.pictures_shown.push(picture);
-    }
-}
-
-/// Remove picture `picture`.
-pub fn remove_picture<C: ScriptProcessHost>(ctx: &mut C, picture: i32) {
-    ctx.field_view().remove_picture(picture);
-    let f = ctx.field();
-    f.pictures_shown.retain(|&p| p != picture);
-    f.picture_darkens = false;
-}
-
-/// Whether a picture darkens the sky filter this tick.
+/// Whether a picture darkens the sky filter (from when one is shown until one is removed).
 fn picture_darkens<C: ScriptProcessHost>(ctx: &mut C) -> bool {
-    let f = ctx.field();
-    if !f.pictures_shown.is_empty() && !f.plain_picture {
-        f.picture_darkens = true;
+    ctx.field().picture_darkens
+}
+
+impl FieldState {
+    /// The last picture loaded is the one that does not darken the sky (or not).
+    pub fn set_plain_picture(&mut self, plain: bool) {
+        self.plain_picture = plain;
     }
-    f.picture_darkens
+
+    /// A picture is shown this tick.
+    pub fn picture_shown(&mut self) {
+        if !self.plain_picture {
+            self.picture_darkens = true;
+        }
+    }
+
+    /// A picture was removed.
+    pub fn picture_removed(&mut self) {
+        self.picture_darkens = false;
+    }
 }
 
 pub fn load_picture<C: ScriptProcessHost>(ctx: &mut C, path: &str) -> i32 {
-    let stem = path.rsplit('/').next().unwrap_or(path);
-    ctx.field().plain_picture = stem.split('.').next() == Some(PLAIN_PICTURE);
     let path = path.to_lowercase();
     let path = path.rsplit_once('.').map_or(path.as_str(), |p| p.0);
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
@@ -1354,9 +1348,7 @@ fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
     }
     ctx.field().encounters = false;
     ctx.field_view().remove_pictures();
-    let f = ctx.field();
-    f.pictures_shown.clear();
-    f.picture_darkens = false;
+    ctx.field().picture_darkens = false;
     ctx.scene().begin(0);
     0
 }

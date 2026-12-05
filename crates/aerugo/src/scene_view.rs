@@ -334,7 +334,10 @@ impl SceneScreen {
             scene,
         };
         let (light, dir, ambient) = (scene.light_color.now, scene.light_dir.now, scene.ambient.now);
-        if let Some(mut f) = self.field.take() {
+        // (A picture may hide the field's map.)
+        if !scene.map_hidden
+            && let Some(mut f) = self.field.take()
+        {
             let color = light.map(|v| v * scene::field_light(scene.event).0);
             let l = Lighting { color, dir, ambient, ramp: 0.0, start: 0.0, field: true };
             move_parts(&mut f, scene, alpha);

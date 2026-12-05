@@ -11,6 +11,7 @@ use crate::global::{GlobalHost, MOON_MOVES};
 use crate::message::{MessageEnv, MessageHost, MessageManager};
 use crate::movie::{self, MovieHost};
 use crate::name_entry::{self, NameEntryHost};
+use crate::picture;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::scene::{self, SceneHost};
 use crate::script::{GLOBAL_VARIABLES, Script, ScriptHost, ScriptWork, Trace};
@@ -69,6 +70,15 @@ mod cmd {
     pub const PANELS: u16 = 195;
     pub const MOON_PHASE: u16 = 37;
     pub const FIELD_MUSIC: u16 = 528;
+    pub const PICTURE_SIZE: u16 = 482;
+    pub const PICTURE_POS: u16 = 483;
+    pub const PICTURE_ALPHA: u16 = 484;
+    pub const PICTURE_ZOOM: u16 = 485;
+    pub const PICTURE_PRIORITY: u16 = 481;
+    pub const PICTURE_ORDER: u16 = 486;
+    pub const PICTURE_SWAP: u16 = 480;
+    pub const PICTURE_CHANGING: u16 = 487;
+    pub const PACK_PICTURE: u16 = 204;
     pub const PRELOAD_AREA: u16 = 190;
     pub const ADD_MACCA: u16 = 313;
     pub const SPELL_ENDED: u16 = 497;
@@ -735,18 +745,57 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
             }
             cmd::LOAD_PICTURE => {
                 let path = String::from_utf8_lossy(work.str_arg(0)).trim_end_matches('\0').to_string();
-                let picture = field::load_picture(self.ctx, &path);
+                let picture = picture::load(self.ctx, self.s, self.me, &path);
                 work.set_return(picture);
                 true
             }
             cmd::SHOW_PICTURE | cmd::HIDE_PICTURE => {
                 let picture = work.int_arg(self, 0);
-                field::show_picture(self.ctx, picture, index == cmd::SHOW_PICTURE);
+                picture::show(self.ctx, self.s, picture, index == cmd::SHOW_PICTURE);
                 true
             }
             cmd::REMOVE_PICTURE => {
                 let picture = work.int_arg(self, 0);
-                field::remove_picture(self.ctx, picture);
+                picture::remove(self.ctx, self.s, picture);
+                true
+            }
+            // Picture, then the sizes of the original's screen (their pictures always take their own size).
+            cmd::PICTURE_SIZE => true,
+            cmd::PICTURE_POS => {
+                let p = work.int_arg(self, 0);
+                let v = [1, 2, 3, 4, 5].map(|n| work.int_arg(self, n));
+                picture::set_pos(self.s, p, [v[0], v[1]], [v[2], v[3]], v[4]);
+                true
+            }
+            cmd::PICTURE_ALPHA | cmd::PICTURE_ZOOM => {
+                let p = work.int_arg(self, 0);
+                let v = [1, 2, 3].map(|n| work.int_arg(self, n));
+                if index == cmd::PICTURE_ALPHA {
+                    picture::set_alpha(self.s, p, v[0], v[1], v[2]);
+                } else {
+                    picture::set_zoom(self.s, p, v[0], v[1], v[2]);
+                }
+                true
+            }
+            cmd::PICTURE_PRIORITY => {
+                let (p, priority) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                picture::set_priority(self.s, p, priority);
+                true
+            }
+            // Its draw order and the swapping of two pictures have no effect in the original.
+            cmd::PICTURE_ORDER | cmd::PICTURE_SWAP => true,
+            cmd::PICTURE_CHANGING => {
+                let (p, what) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                let changing = picture::changing(self.s, p, what);
+                work.set_return(i32::from(changing));
+                true
+            }
+            // A picture of the event's pack: the original finds it but starts none.
+            cmd::PACK_PICTURE => {
+                let (event, id) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                if scene::pack_has(self.ctx, event, id) {
+                    work.set_return(0);
+                }
                 true
             }
             cmd::LOWER_MUSIC | cmd::RAISE_MUSIC => {
