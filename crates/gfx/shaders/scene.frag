@@ -131,5 +131,10 @@ vec4 character() {
 }
 
 void main() {
+    if (s.mode.x == 2.0) {
+        // Effect meshes: their vertex colours.
+        o_color = clamp(v_color, 0.0, 1.0);
+        return;
+    }
     o_color = s.mode.x != 0.0 ? character() : clamp(field(), 0.0, 1.0);
 }

@@ -213,7 +213,7 @@ impl Game {
             sounds,
             game_sound,
             field: FieldState::default(),
-            scene: SceneState::default(),
+            scene: seeded_scene(),
             scene_screen: SceneScreen::new(assets.clone()),
             unported_commands: HashSet::new(),
             text_renderer,
@@ -884,4 +884,13 @@ impl MovieHost for Game {
     fn language_id(&self) -> usize {
         self.language as usize
     }
+}
+
+/// The scene, its effects' random numbers seeded from the local clock as the original does.
+fn seeded_scene() -> SceneState {
+    let mut s = SceneState::default();
+    if let Some([year, month, day, hour, minute, second]) = aerugo_platform::local_time() {
+        s.seed_effects(&aerugo_sim::LocalTime { year, month, day, hour, minute, second });
+    }
+    s
 }

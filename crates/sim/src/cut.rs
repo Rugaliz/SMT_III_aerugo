@@ -1,10 +1,11 @@
 //! Pre-animated cuts of events: a stage with its own cameras, units posed frame by frame, and keys that switch
 //! cameras, show units, change lights, fog and the sky, and play sounds as the frames go by.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::cut_files::{CutDistortion, CutFilter, CutFog, CutKey, CutLight, CutScript, CutStage};
+use crate::effects::Effect;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::scene;
 use crate::screen_effects::Blend;
@@ -46,8 +47,8 @@ fn span(kind: u16) -> Span {
 }
 
 /// Kinds of keys the port acts on.
-const PORTED: [u16; 11] =
-    [UNIT, CAMERA, SOUND, FADE, LIGHT_LINK, SCENE_LIGHT, FOG, SKY, MUSIC, DISTORTION, FILTER];
+const PORTED: [u16; 12] =
+    [UNIT, CAMERA, SOUND, FADE, LIGHT_LINK, SCENE_LIGHT, FOG, SKY, MUSIC, DISTORTION, FILTER, BED_EFFECT];
 
 /// The scene's light and fog before the first key, and the softness of shading.
 const DEFAULT_LIGHT: CutLight =
@@ -91,6 +92,9 @@ struct Cut {
     units: Vec<(String, i32)>,
     hidden: HashSet<i32>,
     unported: HashSet<u16>,
+    /// Effects placed by keys (by key), and part kinds of effects not ported.
+    placed: HashMap<usize, u32>,
+    unported_parts: HashSet<u32>,
 }
 
 /// Load cut `n` of event `event`, held until it is run. Returns its process's number, or 0.
@@ -125,6 +129,8 @@ pub fn load<C: ScriptProcessHost>(
         units: Vec::new(),
         hidden: HashSet::new(),
         unported: HashSet::new(),
+        placed: HashMap::new(),
+        unported_parts: HashSet::new(),
     };
     let priority = s.priority(parent);
     let data: Box<Option<Cut>> = Box::new(Some(cut));
@@ -224,7 +230,7 @@ fn frame<C: ScriptProcessHost>(ctx: &mut C, cut: &mut Cut) {
             }
             continue;
         }
-        act(ctx, cut, f, next, now);
+        act(ctx, cut, (i, f), next, now);
     }
     if let Some((_, name, fovy)) = camera
         && let Some(name) = cut.script.name(name.into())
@@ -257,7 +263,13 @@ fn ratio(cut: &Cut, f: &CutKey, next: Option<&CutKey>, now: i32) -> f32 {
     if end == start { 0.0 } else { (now - start) as f32 / (end - start) as f32 }
 }
 
-fn act<C: ScriptProcessHost>(ctx: &mut C, cut: &mut Cut, f: &CutKey, next: Option<&CutKey>, now: i32) {
+fn act<C: ScriptProcessHost>(
+    ctx: &mut C,
+    cut: &mut Cut,
+    (i, f): (usize, &CutKey),
+    next: Option<&CutKey>,
+    now: i32,
+) {
     let at_frame = i32::from(f.frame) == now;
     match f.kind {
         UNIT if at_frame => {
@@ -307,6 +319,7 @@ fn act<C: ScriptProcessHost>(ctx: &mut C, cut: &mut Cut, f: &CutKey, next: Optio
         }
         SCENE_LIGHT => scene_light(ctx, cut, f, next, now),
         DISTORTION => distortion(ctx, cut, f, next, now),
+        BED_EFFECT => effect(ctx, cut, i, f, now),
         FILTER => filter(ctx, cut, f, next, now),
         FOG => fog(ctx, cut, f, next, now),
         SKY if at_frame => {
@@ -431,4 +444,57 @@ fn filter<C: ScriptProcessHost>(ctx: &mut C, cut: &Cut, f: &CutKey, next: Option
     } else {
         effects.filter_off(0);
     }
+}
+
+/// The kind of effect file in a cut's effect table.
+const EFFECT_FILE: i32 = 1;
+/// While this event flag is set, effect bands are three times as opaque.
+const OPAQUE_BANDS: i32 = 0xE81;
+const OPAQUE_BANDS_ALPHA: f32 = 3.0;
+
+/// Place an effect at its key's frame (at a point named in its data, cut in its first byte), remove it at the frame in
+/// its first half if that is set.
+fn effect<C: ScriptProcessHost>(ctx: &mut C, cut: &mut Cut, i: usize, f: &CutKey, now: i32) {
+    if i32::from(f.frame) != now {
+        if f.half(0) > 0
+            && i32::from(f.half(0)) == now
+            && let Some(id) = cut.placed.remove(&i)
+        {
+            ctx.scene().remove_effect(id);
+        }
+        return;
+    }
+    let Some(name) = cut.script.name(f.name.into()).map(str::to_owned) else { return };
+    let Some(&(_, kind, at)) = cut.stage.effects.iter().find(|e| e.0.eq_ignore_ascii_case(&name)) else {
+        log::warn!("cut effect {name} is not in the cut's effect table");
+        return;
+    };
+    if kind != EFFECT_FILE {
+        if cut.unported_parts.insert(u32::MAX - kind as u32) {
+            log::warn!("cut effects of kind {kind} are not ported");
+        }
+        return;
+    }
+    let target = cut.script.name(f.half(1).into()).map(str::to_owned).unwrap_or_default();
+    let (centre, rot) = match ctx.scene().point(&target) {
+        Some(p) => (p.pos, p.rot),
+        None => {
+            log::warn!("cut effect {name}: no point {target:?} to place it at");
+            ([0.0; 3], [0.0, 0.0, 0.0, 1.0])
+        }
+    };
+    let alpha = if ctx.global().flag(OPAQUE_BANDS) { OPAQUE_BANDS_ALPHA } else { 0.0 };
+    let mut unported = HashSet::new();
+    let data = cut.stage.data.get(at..).unwrap_or_default();
+    let e = Effect::new(&name, data, f.data[0], centre, rot, alpha, &mut unported);
+    for k in unported {
+        if cut.unported_parts.insert(k) {
+            match k >> 16 {
+                0 => log::warn!("effect procedures of kind {k} are not ported"),
+                part => log::warn!("effect parts of kind {part} are not ported"),
+            }
+        }
+    }
+    let id = ctx.scene().add_effect(e);
+    cut.placed.insert(i, id);
 }

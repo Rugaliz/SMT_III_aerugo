@@ -48,7 +48,7 @@ the confirm button, with its choices and the name entry screen (western language
 3D scene, music, effects and voices, and leads into the field: the train announcement, the arrival at the
 station, and walking around it with the camera following. Talking to the
 staff and leaving the station work too, and so does the overview of the town with its places. The event at
-Yoyogi Park plays to its end, and the hospital after it can be played up to its roof, with the pre-animated scene in its basement (without its particle effects). Characters cast their shadows in fields and events.
+Yoyogi Park plays to its end, and the hospital after it can be played up to its roof, with the pre-animated scene in its basement and its lightning. Characters cast their shadows in fields and events.
 
 LOAD GAME lists the saved games of the file given with `--save` (the original's `SMT3HDDATA.sav`, which is only
 read) and goes on from the terminal where one was saved, with its event flags, variables, items and names. CONTINUE goes on from

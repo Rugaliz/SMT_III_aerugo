@@ -14,6 +14,7 @@ const CUT_INFO: i32 = 0;
 const NAMES: i32 = 1;
 const STAGE: i32 = 2;
 const UNITS: i32 = 3;
+const EFFECTS: i32 = 7;
 const KEYS: i32 = 4;
 const CAMERAS: i32 = 5;
 const FIELD_LIGHTS: i32 = 10;
@@ -69,6 +70,9 @@ pub struct CutStage {
     /// The stage's light and object files.
     pub lights: Vec<u8>,
     pub objects: Vec<u8>,
+    /// The effects: name, kind and where their data start in `data` (they run to its end).
+    pub effects: Vec<(String, i32, usize)>,
+    pub data: Vec<u8>,
 }
 
 impl CutStage {
@@ -76,6 +80,7 @@ impl CutStage {
         let mut out = Self::default();
         let mut names_1 = Vec::new();
         let mut units = Vec::new();
+        let mut effects = Vec::new();
         for [kind, size, count, at] in tables(d, b"PMD1")? {
             let o = usize::try_from(at)?;
             match kind {
@@ -86,12 +91,25 @@ impl CutStage {
                         units.push(i32_at(d, o + usize::try_from(size)? * i)?);
                     }
                 }
+                EFFECTS => {
+                    for i in 0..usize::try_from(count)? {
+                        let e = o + usize::try_from(size)? * i;
+                        effects.push((i32_at(d, e)?, i32_at(d, e + 8)?, usize::try_from(i32_at(d, e + 4)?)?));
+                    }
+                }
                 FIELD_LIGHTS => out.lights = bytes(d, size, count, at)?,
                 FIELD_OBJECTS => out.objects = bytes(d, size, count, at)?,
                 _ => {}
             }
         }
         out.units = units.iter().filter_map(|&n| names_1.get(usize::try_from(n).ok()?).cloned()).collect();
+        out.effects = effects
+            .iter()
+            .filter_map(|&(n, kind, at)| Some((names_1.get(usize::try_from(n).ok()?)?.clone(), kind, at)))
+            .collect();
+        if !out.effects.is_empty() {
+            out.data = d.to_vec();
+        }
         Ok(out)
     }
 }

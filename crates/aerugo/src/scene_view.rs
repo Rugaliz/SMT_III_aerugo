@@ -340,6 +340,7 @@ impl SceneScreen {
             }
             self.units.insert(u.id, m);
         }
+        add_effects(&mut b, scene);
         // Opaque surfaces, then blended ones from far to near; equal ones in order.
         b.order.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)).then(x.2.cmp(&y.2)));
         let Builder { mut frame, order, .. } = b;
@@ -483,6 +484,53 @@ impl SceneScreen {
                     .then_some(Caster { see_through: material.see_through, front_only: material.cut_out }),
             });
         }
+    }
+}
+
+/// The materials effect meshes use, by number: blend source, destination and operation, depth writes, queue. Vertex
+/// colours only, both sides drawn.
+const EFFECT_MATERIALS: [(i32, i32, i32, bool, i32); 4] =
+    [(1, 0, 0, true, 2000), (5, 10, 0, false, 3000), (5, 1, 0, false, 3100), (5, 1, 2, false, 3200)];
+/// The shader's mode for plain vertex colours.
+const VERTEX_COLOR_MODE: f32 = 2.0;
+
+/// The effects' meshes of this tick.
+fn add_effects(b: &mut Builder, scene: &SceneState) {
+    for m in &scene.effect_meshes {
+        let Some(&(src, dst, op, depth_write, queue)) = EFFECT_MATERIALS.get(usize::from(m.material)) else {
+            log::warn!("effect material {} is not ported", m.material);
+            continue;
+        };
+        let base = b.frame.vertices.len() as u32;
+        let mut centre = [0.0; 3];
+        for (p, c) in m.positions.iter().zip(&m.colors) {
+            let pos = place(*p);
+            (0..3).for_each(|i| centre[i] += pos[i] / m.positions.len() as f32);
+            b.frame.vertices.push(SceneVertex {
+                pos,
+                normal: [0.0, 1.0, 0.0],
+                uv0: [0.0; 2],
+                uv1: [0.0; 2],
+                color: *c,
+            });
+        }
+        let distance = (0..3).map(|i| (centre[i] - b.camera[i]).powi(2)).sum::<f32>();
+        let state = SurfaceState { cull: 0, mirrored: false, src, dst, op, depth_write, shadowed: false };
+        let params = SurfaceParams {
+            view_proj: b.view_proj.c,
+            mode: [VERTEX_COLOR_MODE, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let key = if queue <= OPAQUE_LIMIT { 0.0 } else { -distance };
+        b.order.push((queue, key, b.frame.draws.len()));
+        b.frame.draws.push(SurfaceDraw {
+            base_vertex: base,
+            indices: m.indices.clone(),
+            params,
+            state,
+            textures: [None, None, None],
+            caster: None,
+        });
     }
 }
 

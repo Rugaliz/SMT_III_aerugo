@@ -4,8 +4,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::effects::{Effect, EffectMesh};
 use crate::event_models::event_model;
 use crate::lips::{LipEvent, Lips, Mouth, Speech, parse_times};
+use crate::rng::{LocalTime, Rng};
 use crate::scene_files::{
     EventPack, FieldCamera, FieldFace, FieldLight, FieldObjects, FieldPath, LIST_FIELD, LIST_LIPS, ListEntry,
     PACK_FIELD_MODEL, PACK_FIELD_OBJECTS, PACK_UNIT, Placement, parse_lights, parse_list,
@@ -833,6 +835,11 @@ pub struct SceneState {
     sky_share: i32,
     sky_move: Option<SkyMove>,
     pub lips: Lips,
+    /// Effects at points of the stage, their random numbers and the meshes they draw this tick.
+    effects_placed: Vec<(u32, Effect)>,
+    effect_count: u32,
+    effect_rng: Rng,
+    pub effect_meshes: Vec<EffectMesh>,
     /// The state of speech, for this tick.
     pub speech: Speech,
     /// Sounds of the event its units' motions made.
@@ -1513,7 +1520,8 @@ impl SceneState {
 
     /// Begin an event's scene (0: end the scene).
     pub fn begin(&mut self, event: i32) {
-        *self = Self { event, ..Self::default() };
+        // The effects' random numbers run on from scene to scene.
+        *self = Self { event, effect_rng: self.effect_rng, ..Self::default() };
     }
 
     /// One tick: what moves by itself.
@@ -1627,6 +1635,44 @@ impl SceneState {
         });
         self.camera_shadow = shadow.copied().or(self.camera_shadow);
         self.effects.tick(self.event, camera.as_deref());
+        self.draw_effects();
+    }
+
+    /// Seed the effects' random numbers (the original seeds them from the clock at start).
+    pub fn seed_effects(&mut self, t: &LocalTime) {
+        self.effect_rng.seed_from_time(t);
+    }
+
+    /// Place an effect; returns its number.
+    pub fn add_effect(&mut self, e: Effect) -> u32 {
+        self.effect_count += 1;
+        self.effects_placed.push((self.effect_count, e));
+        self.effect_count
+    }
+
+    pub fn remove_effect(&mut self, id: u32) {
+        self.effects_placed.retain(|e| e.0 != id);
+    }
+
+    /// A point of the stage, by name.
+    pub fn point(&self, name: &str) -> Option<&Placement> {
+        self.objects.points.iter().find(|p| p.name == name)
+    }
+
+    fn draw_effects(&mut self) {
+        self.effect_meshes.clear();
+        if self.effects_placed.is_empty() {
+            return;
+        }
+        // From the camera to what it looks at: its forward way as drawn (the view turns by (x, -y, z, w), `turned`
+        // by the inverse of its rotation), back in the original's axes (y down).
+        let way = self.camera().map_or([0.0, 0.0, 1.0], |c| {
+            let f = turned([-c.rot[0], c.rot[1], -c.rot[2], c.rot[3]], [0.0, 0.0, 1.0]);
+            [f[0], -f[1], f[2]]
+        });
+        for (_, e) in &mut self.effects_placed {
+            e.draw(&mut self.effect_rng, way, &mut self.effect_meshes);
+        }
     }
 }
 
@@ -1969,6 +2015,9 @@ pub fn clear_field<C: SceneHost + ?Sized>(ctx: &mut C) {
     (scene.moves, scene.light_moves, scene.part_moves) = (Vec::new(), Vec::new(), Vec::new());
     (scene.cameras, scene.lights) = (Vec::new(), Vec::new());
     scene.objects = FieldObjects::default();
+    // Effects are objects of the stage too.
+    scene.effects_placed.clear();
+    scene.effect_meshes.clear();
 }
 
 /// Remove the units and the field.

@@ -254,3 +254,15 @@ impl Platform {
         let _ = self.window.set_fullscreen(!fs);
     }
 }
+
+/// The local date and time: year, month (1..12), day, hour, minute, second.
+pub fn local_time() -> Option<[i32; 6]> {
+    use sdl3::sys::time::{SDL_DateTime, SDL_GetCurrentTime, SDL_TimeToDateTime};
+    let mut now = 0;
+    // SAFETY: both calls only write to the locals passed to them.
+    let dt = unsafe {
+        let mut dt: SDL_DateTime = std::mem::zeroed();
+        (SDL_GetCurrentTime(&mut now) && SDL_TimeToDateTime(now, &mut dt, true)).then_some(dt)
+    }?;
+    Some([dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second])
+}
