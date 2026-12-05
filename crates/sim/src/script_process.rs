@@ -36,6 +36,8 @@ mod cmd {
     pub const PROMPT: u16 = 94;
     pub const FACES_AREA: u16 = 95;
     pub const ADD_ITEM: u16 = 112;
+    pub const ADD_MAGATAMA: u16 = 290;
+    pub const WEAR_MAGATAMA: u16 = 32;
     pub const SELECT_KEY: u16 = 316;
     pub const ENTER_DOOR: u16 = 514;
     pub const PRELOAD_DOOR: u16 = 515;
@@ -81,6 +83,7 @@ mod cmd {
     pub const SET_SKY: u16 = 20;
     pub const REMOVE_UNIT: u16 = 22;
     pub const BLURS_OFF: u16 = 67;
+    pub const SCREEN_BLUR: u16 = 189;
     pub const BLUR_ON: u16 = 65;
     pub const BLUR_OFF: u16 = 66;
     pub const DISTORTION_SWAP: u16 = 296;
@@ -421,6 +424,8 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
             cmd::DISTORTION_AREA => self.ctx.scene().effects.set_distortion_area(i[0], [i[1], i[2]]),
             cmd::DISTORTION_ON => self.ctx.scene().effects.distortion_on(i[0]),
             cmd::BLURS_OFF => self.ctx.scene().effects.blurs_off(),
+            // Ticks, alpha, scale.
+            cmd::SCREEN_BLUR => self.ctx.scene().effects.screen_blur.set(i[0], i[1], i[2]),
             cmd::FILTER => self.ctx.scene().effects.set_filter(i[0]),
             cmd::FILTER_COLOR => {
                 let c = self.rgba(work);
@@ -669,6 +674,20 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
             cmd::ADD_ITEM => {
                 let (id, n) = (work.int_arg(self, 0), work.int_arg(self, 1));
                 self.ctx.global().add_item(id, n);
+                true
+            }
+            cmd::ADD_MAGATAMA => {
+                let id = work.int_arg(self, 0);
+                self.ctx.global().add_magatama(id);
+                true
+            }
+            // 0 takes the worn one off.
+            cmd::WEAR_MAGATAMA => {
+                let id = work.int_arg(self, 0);
+                match id {
+                    0 => self.ctx.global().remove_magatama(),
+                    _ => self.ctx.global().wear_magatama(id),
+                }
                 true
             }
             cmd::SELECT_KEY => {

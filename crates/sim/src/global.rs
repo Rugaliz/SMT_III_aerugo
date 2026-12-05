@@ -22,7 +22,17 @@ pub struct GlobalWork {
     pub names: Names,
     /// How many of each item the party carries.
     pub items: [u8; ITEMS],
+    /// The magatama the hero owns, in the order found, and the one worn (0: none).
+    pub magatama: [u8; MAGATAMA],
+    pub magatama_count: u8,
+    pub magatama_worn: u8,
 }
+
+/// Room for owned magatama.
+pub const MAGATAMA: usize = 64;
+/// The ordinary magatama are numbered from 1 to this; owning all of them sets [`ALL_MAGATAMA_FLAG`].
+const ORDINARY_MAGATAMA: u8 = 24;
+const ALL_MAGATAMA_FLAG: i32 = 0x860;
 
 /// Number of kinds of items.
 pub const ITEMS: usize = 256;
@@ -45,6 +55,9 @@ impl Default for GlobalWork {
             event_flags: [0; EVENT_FLAG_WORDS],
             names: Names::default(),
             items: [0; ITEMS],
+            magatama: [0; MAGATAMA],
+            magatama_count: 0,
+            magatama_worn: 0,
         }
     }
 }
@@ -64,6 +77,47 @@ impl GlobalWork {
             Some(have) if id < COUNTED_ITEMS => *have = (i32::from(*have) + n).clamp(0, MOST) as u8,
             _ => self.set_flag(ITEM_FLAGS + id),
         }
+    }
+
+    /// Whether the hero owns magatama `id`.
+    pub fn owns_magatama(&self, id: u8) -> bool {
+        self.magatama[..usize::from(self.magatama_count)].contains(&id)
+    }
+
+    /// Give the hero magatama `id` (nothing if already owned); whether it was new.
+    pub fn add_magatama(&mut self, id: i32) -> bool {
+        let id = id as u8;
+        if self.owns_magatama(id) {
+            return false;
+        }
+        let Some(slot) = self.magatama.get_mut(usize::from(self.magatama_count)) else { return false };
+        *slot = id;
+        self.magatama_count += 1;
+        if (1..=ORDINARY_MAGATAMA).all(|m| self.owns_magatama(m)) {
+            self.set_flag(ALL_MAGATAMA_FLAG);
+        }
+        log::info!(
+            "magatama {id}: skill counters, default skills and the collection record are not ported yet"
+        );
+        true
+    }
+
+    /// Wear magatama `id` (none owned, or already worn: nothing).
+    pub fn wear_magatama(&mut self, id: i32) {
+        if self.magatama_count == 0 || i32::from(self.magatama_worn) == id {
+            return;
+        }
+        self.magatama_worn = id as u8;
+        log::info!("magatama {id} worn: stat changes are not ported yet");
+    }
+
+    /// Take off the worn magatama (none owned: nothing).
+    pub fn remove_magatama(&mut self) {
+        if self.magatama_count == 0 {
+            return;
+        }
+        self.magatama_worn = 0;
+        log::info!("magatama taken off: stat changes are not ported yet");
     }
 
     /// Event flag `n` as stored.
@@ -116,6 +170,24 @@ impl GlobalWork {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn magatama_are_owned_once_and_worn_only_when_some_are_owned() {
+        let mut g = GlobalWork::default();
+        g.wear_magatama(1);
+        assert_eq!(g.magatama_worn, 0);
+        assert!(g.add_magatama(1));
+        assert!(!g.add_magatama(1));
+        g.wear_magatama(1);
+        assert_eq!((g.magatama_count, g.magatama_worn), (1, 1));
+        g.remove_magatama();
+        assert_eq!(g.magatama_worn, 0);
+        for m in 2..=24 {
+            assert!(!g.stored_flag(ALL_MAGATAMA_FLAG));
+            g.add_magatama(m);
+        }
+        assert!(g.stored_flag(ALL_MAGATAMA_FLAG));
+    }
 
     #[test]
     fn flags_set_clear_and_special_reads() {

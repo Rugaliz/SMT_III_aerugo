@@ -309,9 +309,53 @@ const AREA_UNIT: f32 = 224.0;
 /// Haze turn per frame.
 const HAZE_SPEED: f32 = 0.003;
 
+/// The whole-screen blur scripts set (alpha and scale), with its timed change. The original keeps it but has
+/// nothing that draws it, so it is state only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenBlur {
+    pub on: bool,
+    pub alpha: i16,
+    pub scale: i16,
+    /// A change: ticks done, ticks it lasts, start and end (alpha, scale).
+    change: Option<(u16, u16, [i16; 2], [i16; 2])>,
+}
+
+impl Default for ScreenBlur {
+    fn default() -> Self {
+        Self { on: false, alpha: 0x60, scale: 0x10, change: None }
+    }
+}
+
+impl ScreenBlur {
+    /// Sets alpha and scale now (`ticks` 0) or over `ticks` ticks from what is shown.
+    pub fn set(&mut self, ticks: i32, alpha: i32, scale: i32) {
+        let (alpha, scale) = (alpha as i16, scale as i16);
+        if ticks == 0 {
+            (self.alpha, self.scale) = (alpha, scale);
+            self.on = alpha != 0 || scale != 0;
+            self.change = None;
+        } else {
+            self.change = Some((0, ticks as u16, [self.alpha, self.scale], [alpha, scale]));
+        }
+    }
+
+    fn step(&mut self) {
+        let Some((now, max, from, to)) = &mut self.change else { return };
+        *now = now.wrapping_add(1);
+        let at =
+            |a: i16, b: i16| ((i32::from(b) - i32::from(a)) * i32::from(*now) / i32::from(*max)) as i16 + a;
+        (self.alpha, self.scale) = (at(from[0], to[0]), at(from[1], to[1]));
+        self.on = self.alpha != 0 || self.scale != 0;
+        if *max <= *now {
+            self.change = None;
+        }
+    }
+}
+
 /// The screen effects' state.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScreenEffects {
+    pub screen_blur: ScreenBlur,
     multi: Switch,
     multi_params: MultiParams,
     distortion: Switch,
@@ -515,6 +559,7 @@ impl ScreenEffects {
     }
     /// Every blur off at once (not the filter).
     pub fn blurs_off(&mut self) {
+        self.screen_blur.set(0, 0, 0);
         self.multi.off(0);
         self.distortion.off(0);
         self.blur.off(0);
@@ -529,6 +574,7 @@ impl ScreenEffects {
 
     /// One tick in `event`, seen from `camera`.
     pub fn tick(&mut self, event: i32, camera: Option<&str>) {
+        self.screen_blur.step();
         self.multi.step();
         let d = self.distortion.step();
         if let Some(r) = d.swap {
@@ -805,6 +851,21 @@ fn centre(pos: [i32; 2]) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_blur_changes_over_ticks() {
+        let mut e = ScreenEffects::default();
+        assert_eq!((e.screen_blur.on, e.screen_blur.alpha, e.screen_blur.scale), (false, 0x60, 0x10));
+        e.screen_blur.set(4, 0, 0x20);
+        e.tick(0, None);
+        assert_eq!((e.screen_blur.on, e.screen_blur.alpha, e.screen_blur.scale), (true, 0x48, 0x14));
+        for _ in 0..3 {
+            e.tick(0, None);
+        }
+        assert_eq!((e.screen_blur.alpha, e.screen_blur.scale), (0, 0x20));
+        e.blurs_off();
+        assert_eq!((e.screen_blur.on, e.screen_blur.alpha, e.screen_blur.scale), (false, 0, 0));
+    }
 
     #[test]
     fn bright_alpha_blurs_turn_additive() {
