@@ -31,6 +31,7 @@ pub mod name_entry;
 pub mod name_entry_tables;
 pub mod names;
 pub mod overview;
+pub mod particles;
 pub mod process;
 pub mod rng;
 pub mod save;

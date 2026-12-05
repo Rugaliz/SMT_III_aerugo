@@ -67,7 +67,7 @@
 - [x] The town's overview, its places' pictures, things to examine on the ground
 - [x] The hospital: people, fixed cameras, opening doors, the lift, the events up to the roof and its movie
 - [x] Pre-animated scenes: their stage, posed characters, cameras, lights, fog, sky, sounds, fades, screen filter, distortion and blur
-- [x] Effects of pre-animated scenes: lightning spheres
+- [x] Effects of pre-animated scenes: lightning spheres; particle effects of events: smoke and spiralling gas
 - [ ] Other effects (particles, billboards, models and the other procedural kinds), their screen blurs, the full screen blur of movies
 - [ ] The field: people to talk to marked on the ground, panels (the place's name, the moon), map, people's shadows
 - [ ] Scene: final dithering, gradual sky fades, other events' looks

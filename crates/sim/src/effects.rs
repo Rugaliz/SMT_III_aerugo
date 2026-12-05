@@ -96,6 +96,11 @@ fn cross(a: V3, b: V3) -> V3 {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
+/// `a` normalized (vectors too short to turn stay zero).
+pub fn normalized_xyz(a: V3) -> V3 {
+    normalized(a)
+}
+
 fn normalized(a: V3) -> V3 {
     let n = a.iter().map(|v| v * v).sum::<f32>().sqrt();
     if n > SHORTEST { scaled(a, 1.0 / n) } else { [0.0; 3] }
@@ -113,7 +118,7 @@ fn apply_transposed(m: &M3, v: V3) -> V3 {
 }
 
 /// Turn `v` by `angle` about `axis`.
-fn turn_about(angle: f32, axis: V3, v: V3) -> V3 {
+pub fn turn_about(angle: f32, axis: V3, v: V3) -> V3 {
     let [x, y, z] = normalized(axis);
     let (s, c) = (sin(angle), cos(angle));
     let k = 1.0 - c;

@@ -146,6 +146,9 @@ mod cmd {
     pub const CHANGE_MUSIC: u16 = 312;
     pub const WINDOW_TYPE: u16 = 352;
     pub const IGNORE_CONFIG: u16 = 147;
+    pub const PARTICLES: u16 = 203;
+    pub const PARTICLES_AT: u16 = 157;
+    pub const PARTICLES_ON: u16 = 158;
     pub const FLAG_CLEAR: u16 = 9;
     pub const PLAY_MUSIC_NUMBER: u16 = 12;
     pub const RUMBLE: u16 = 26;
@@ -518,6 +521,19 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                     None => false,
                 }
             }
+            cmd::PARTICLES => {
+                let (event, id) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                let n = self.ctx.scene().add_particles(event, id);
+                work.set_return(n);
+                true
+            }
+            cmd::PARTICLES_AT => {
+                let (n, point) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                self.ctx.scene().place_particles(n, point);
+                true
+            }
+            // Particle effects run from the start; turning their loop on changes nothing.
+            cmd::PARTICLES_ON => true,
             cmd::IGNORE_CONFIG => {
                 if handle >= 0 {
                     let on = work.int_arg(self, 0) != 0;

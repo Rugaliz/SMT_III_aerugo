@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::effects::{Effect, EffectMesh};
 use crate::event_models::event_model;
 use crate::lips::{LipEvent, Lips, Mouth, Speech, parse_times};
+use crate::particles::{ParticleEffect, SpriteBatch};
 use crate::rng::{LocalTime, Rng};
 use crate::scene_files::{
     EventPack, FieldCamera, FieldFace, FieldLight, FieldObjects, FieldPath, LIST_FIELD, LIST_LIPS, ListEntry,
@@ -540,6 +541,8 @@ fn facing(q: [f32; 4]) -> [f32; 3] {
     [2.0 * (y * w - x * z), -2.0 * (y * z + x * w), -(1.0 - 2.0 * (x * x + y * y))]
 }
 
+pub use crate::effects::{cos, sin};
+
 /// `v` turned by the rotation `q`.
 pub fn turned(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     let [x, y, z, w] = [-q[0], -q[1], -q[2], q[3]];
@@ -838,6 +841,11 @@ pub struct SceneState {
     /// Effects at points of the stage, their random numbers and the meshes they draw this tick.
     effects_placed: Vec<(u32, Effect)>,
     effect_count: u32,
+    /// Particle effects by number, the random numbers that time their particles, and their sprites this tick.
+    particles: Vec<(i32, ParticleEffect)>,
+    particle_count: i32,
+    particle_rng: Rng,
+    pub sprite_batches: Vec<SpriteBatch>,
     effect_rng: Rng,
     pub effect_meshes: Vec<EffectMesh>,
     /// The state of speech, for this tick.
@@ -1523,7 +1531,13 @@ impl SceneState {
         // The effects' random numbers and the screen effects (kept between events by the original) run on from scene
         // to scene.
         let effects = std::mem::take(&mut self.effects);
-        *self = Self { event, effect_rng: self.effect_rng, effects, ..Self::default() };
+        *self = Self {
+            event,
+            effect_rng: self.effect_rng,
+            particle_rng: self.particle_rng,
+            effects,
+            ..Self::default()
+        };
     }
 
     /// One tick: what moves by itself.
@@ -1643,6 +1657,42 @@ impl SceneState {
     /// Seed the effects' random numbers (the original seeds them from the clock at start).
     pub fn seed_effects(&mut self, t: &LocalTime) {
         self.effect_rng.seed_from_time(t);
+        self.particle_rng.seed_from_time(t);
+    }
+
+    /// Start the particle effect of item `id` of `event`'s pack; returns its number (0 when it cannot).
+    pub fn add_particles(&mut self, event: i32, id: i32) -> i32 {
+        let Some((pack, _)) = self.packs.get(&event) else {
+            log::warn!("particles {id} of event {event}: its pack is not loaded");
+            return 0;
+        };
+        let Some(d) = pack.item_by_id(id as u32).and_then(|i| pack.bytes(i)) else {
+            log::warn!("event {event} has no item {id} for particles");
+            return 0;
+        };
+        match ParticleEffect::parse(d) {
+            Ok(p) => {
+                self.particle_count += 1;
+                self.particles.push((self.particle_count, p));
+                self.particle_count
+            }
+            Err(e) => {
+                log::warn!("particles {id} of event {event}: {e:#}");
+                0
+            }
+        }
+    }
+
+    /// Put particle effect `n` at a point of the stage.
+    pub fn place_particles(&mut self, n: i32, point: i32) {
+        let Some(&Object::Point(p)) = self.object(point) else {
+            log::warn!("particles {n}: {point} is not a point");
+            return;
+        };
+        let place = &self.objects.points[p];
+        if let Some((_, e)) = self.particles.iter_mut().find(|(k, _)| *k == n) {
+            e.place(place.pos, place.rot);
+        }
     }
 
     /// Place an effect; returns its number.
@@ -1662,6 +1712,10 @@ impl SceneState {
     }
 
     fn draw_effects(&mut self) {
+        self.sprite_batches.clear();
+        for (_, p) in &mut self.particles {
+            self.sprite_batches.extend(p.draw(&mut self.effect_rng, &mut self.particle_rng));
+        }
         self.effect_meshes.clear();
         if self.effects_placed.is_empty() {
             return;
@@ -2020,6 +2074,8 @@ pub fn clear_field<C: SceneHost + ?Sized>(ctx: &mut C) {
     // Effects are objects of the stage too.
     scene.effects_placed.clear();
     scene.effect_meshes.clear();
+    scene.particles.clear();
+    scene.sprite_batches.clear();
 }
 
 /// Remove the units and the field.

@@ -87,6 +87,8 @@ pub struct SceneScreen {
     toon: Option<TextureId>,
     distortion: Option<TextureId>,
     ripple_wave: Option<TextureId>,
+    /// The general sprite pictures by number: texture and size.
+    pictures: HashMap<u32, Option<(TextureId, [u32; 2])>>,
     /// The sky filter rows loaded last.
     sky: Option<(usize, [[u8; 3]; 72])>,
     /// Field of view of the last two ticks, and the camera they are of.
@@ -104,6 +106,8 @@ struct Builder<'a> {
     /// For surfaces drawn flat over the others (the overview's).
     over: Option<Mat4>,
     camera: [f32; 3],
+    /// The camera's rotation as drawn.
+    camera_rot: [f32; 4],
     shadow: Option<(Shadow, Mat4)>,
     scene: &'a SceneState,
 }
@@ -139,6 +143,7 @@ impl SceneScreen {
             toon: None,
             distortion: None,
             ripple_wave: None,
+            pictures: HashMap::new(),
             sky: None,
             fovy: [0.0; 2],
             fovy_camera: String::new(),
@@ -315,7 +320,18 @@ impl SceneScreen {
         let shadow = shadow.map(|s| (s, shadow_view_proj(&s)));
         frame.shadow_view_proj = shadow.map(|s| s.1.c);
         let view_proj = proj.mul(&view);
-        let mut b = Builder { frame, order: Vec::new(), view, view_proj, over, camera: pos, shadow, scene };
+        let camera_rot = turn(camera.rot);
+        let mut b = Builder {
+            frame,
+            order: Vec::new(),
+            view,
+            view_proj,
+            over,
+            camera: pos,
+            camera_rot,
+            shadow,
+            scene,
+        };
         let (light, dir, ambient) = (scene.light_color.now, scene.light_dir.now, scene.ambient.now);
         if let Some(mut f) = self.field.take() {
             let color = light.map(|v| v * scene::field_light(scene.event).0);
@@ -360,6 +376,7 @@ impl SceneScreen {
             self.units.insert(u.id, m);
         }
         add_effects(&mut b, scene);
+        self.add_sprites(gfx, &mut b, scene);
         // Opaque surfaces, then blended ones from far to near; equal ones in order.
         b.order.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)).then(x.2.cmp(&y.2)));
         let Builder { mut frame, order, .. } = b;
@@ -506,12 +523,132 @@ impl SceneScreen {
     }
 }
 
-/// The materials effect meshes use, by number: blend source, destination and operation, depth writes, queue. Vertex
-/// colours only, both sides drawn.
-const EFFECT_MATERIALS: [(i32, i32, i32, bool, i32); 4] =
-    [(1, 0, 0, true, 2000), (5, 10, 0, false, 3000), (5, 1, 0, false, 3100), (5, 1, 2, false, 3200)];
+/// The materials effect meshes use, by number: blend source, destination and operation, depth writes, queue. Both
+/// sides drawn; 0 to 3 vertex colours only, 4 to 7 the same with a texture.
+const EFFECT_MATERIALS: [(i32, i32, i32, bool, i32); 8] = [
+    (1, 0, 0, true, 2000),
+    (5, 10, 0, false, 3000),
+    (5, 1, 0, false, 3100),
+    (5, 1, 2, false, 3200),
+    (1, 0, 0, true, 2000),
+    (5, 10, 0, false, 3000),
+    (5, 1, 0, false, 3100),
+    (5, 1, 2, false, 3200),
+];
+/// Textured materials follow the plain ones.
+const TEXTURED_MATERIALS: u16 = 4;
+/// The shader's mode for a texture times the vertex colours.
+const TEXTURED_COLOR_MODE: f32 = 3.0;
+/// The general sprite pictures, by number, in bundle `bill`.
+const GENERAL_PICTURES: [&str; 8] =
+    ["bil00", "smoke16", "mblur8", "mblur8_3", "smoke07", "smoke08", "smoke10", "smoke12"];
+/// A sprite picture's quad: half its pixel size in sixteenths, per unit of a sprite's size.
+const PICTURE_SCALE: f32 = 0.0625;
+
+/// `v` turned by the rotation `q`.
+fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let (u, w) = ([q[0], q[1], q[2]], q[3]);
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
+    let t = cross(u, v).map(|k| 2.0 * k);
+    let c = cross(u, t);
+    std::array::from_fn(|i| v[i] + w * t[i] + c[i])
+}
 /// The shader's mode for plain vertex colours.
 const VERTEX_COLOR_MODE: f32 = 2.0;
+
+impl SceneScreen {
+    /// A general sprite picture and its size.
+    fn picture(&mut self, gfx: &mut Gfx, n: u32) -> Option<(TextureId, [u32; 2])> {
+        if let Some(p) = self.pictures.get(&n) {
+            return *p;
+        }
+        let name = GENERAL_PICTURES.get(n as usize);
+        let p = name.and_then(|name| {
+            let mut assets = self.assets.borrow_mut();
+            let r = assets.find_file("bill", &format!("dds3data/bill/{name}"), "tga")?;
+            let t = assets
+                .bundle("bill")
+                .and_then(|b| b.texture2d(r))
+                .inspect_err(|e| log::error!("{name}: {e:#}"))
+                .ok()?;
+            let id = gfx.upload_scene_texture(&t, Sampling { wrap: t.wrap, point: t.point });
+            id.inspect_err(|e| log::error!("{name}: {e:#}")).ok().map(|id| (id, [t.width, t.height]))
+        });
+        if p.is_none() {
+            log::warn!("sprite picture {n} is missing");
+        }
+        self.pictures.insert(n, p);
+        p
+    }
+
+    /// The particles' sprites: quads facing the camera, turned by each sprite's turn, in their picture's size.
+    fn add_sprites(&mut self, gfx: &mut Gfx, b: &mut Builder, scene: &SceneState) {
+        for batch in &scene.sprite_batches {
+            let Some((texture, [w, h])) = self.picture(gfx, batch.picture) else { continue };
+            let material = batch.mode + TEXTURED_MATERIALS;
+            let Some(&(src, dst, op, depth_write, queue)) = EFFECT_MATERIALS.get(usize::from(material))
+            else {
+                log::warn!("sprite mode {} is not ported", batch.mode);
+                continue;
+            };
+            let half = [(w >> 1) as f32 * PICTURE_SCALE, (h >> 1) as f32 * PICTURE_SCALE];
+            let base = b.frame.vertices.len() as u32;
+            let mut indices = Vec::new();
+            let mut centre = [0.0; 3];
+            for (k, s) in batch.sprites.iter().enumerate() {
+                let (z, c) = (scene::sin(s.rot * 0.5), scene::cos(s.rot * 0.5));
+                let (m00, m01, m10) = (1.0 - 2.0 * z * z, -2.0 * z * c, 2.0 * z * c);
+                let at = place(s.pos);
+                let color = std::array::from_fn(|i| (s.color >> (8 * i) & 0xFF) as f32 / 128.0);
+                let corners = [
+                    ([-1.0, -1.0], [0.0, 1.0]),
+                    ([1.0, -1.0], [1.0, 1.0]),
+                    ([1.0, 1.0], [1.0, 0.0]),
+                    ([-1.0, 1.0], [0.0, 0.0]),
+                ];
+                for (sign, uv) in corners {
+                    let (x, y) = (sign[0] * half[0] * s.size, sign[1] * half[1] * s.size);
+                    let turned = [m00 * x + m01 * y, m10 * x + m00 * y];
+                    let v = rotate(b.camera_rot, [turned[0] / UNIT, -turned[1] / UNIT, 0.0]);
+                    let pos = std::array::from_fn(|i| at[i] + v[i]);
+                    b.frame.vertices.push(SceneVertex {
+                        pos,
+                        normal: [0.0, 1.0, 0.0],
+                        uv0: uv,
+                        uv1: uv,
+                        color,
+                    });
+                }
+                (0..3).for_each(|i| centre[i] += at[i] / batch.sprites.len() as f32);
+                let q = 4 * k as u32;
+                indices.extend([q, q + 1, q + 3, q + 1, q + 2, q + 3]);
+            }
+            if indices.is_empty() {
+                continue;
+            }
+            let distance = (0..3).map(|i| (centre[i] - b.camera[i]).powi(2)).sum::<f32>();
+            let state = SurfaceState { cull: 0, mirrored: false, src, dst, op, depth_write, shadowed: false };
+            let params = SurfaceParams {
+                view_proj: b.view_proj.c,
+                mode: [TEXTURED_COLOR_MODE, 0.0, 0.0, 0.0],
+                main_st: [1.0, 1.0, 0.0, 0.0],
+                ..Default::default()
+            };
+            let key = if queue <= OPAQUE_LIMIT { 0.0 } else { -distance };
+            b.order.push((queue, key, b.frame.draws.len()));
+            b.frame.draws.push(SurfaceDraw {
+                base_vertex: base,
+                indices,
+                params,
+                state,
+                textures: [Some(texture), None, None],
+                caster: None,
+            });
+        }
+    }
+}
 
 /// The effects' meshes of this tick.
 fn add_effects(b: &mut Builder, scene: &SceneState) {

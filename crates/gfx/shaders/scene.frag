@@ -131,6 +131,11 @@ vec4 character() {
 }
 
 void main() {
+    if (s.mode.x == 3.0) {
+        // Effect sprites: their picture times their colours.
+        o_color = clamp(texture(t_main, v_uv) * v_color, 0.0, 1.0);
+        return;
+    }
     if (s.mode.x == 2.0) {
         // Effect meshes: their vertex colours.
         o_color = clamp(v_color, 0.0, 1.0);

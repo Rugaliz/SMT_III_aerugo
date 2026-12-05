@@ -100,6 +100,11 @@ impl EventPack {
         items.flat_map(|i| (0..i.count).filter_map(move |n| sound(i, n))).collect()
     }
 
+    /// The first item with id `id`, of any kind.
+    pub fn item_by_id(&self, id: u32) -> Option<&PackItem> {
+        self.items.iter().find(|i| i.id == id)
+    }
+
     pub fn bytes(&self, item: &PackItem) -> Option<&[u8]> {
         self.data.get(item.offset..item.offset + item.size)
     }
