@@ -10,6 +10,7 @@ use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::scene;
 use crate::screen_effects::Blend;
 use crate::script_process::ScriptProcessHost;
+use crate::sky;
 use crate::sound;
 
 /// Kinds of keys.
@@ -341,13 +342,12 @@ fn act<C: ScriptProcessHost>(
         FILTER => filter(ctx, cut, f, next, now),
         FOG => fog(ctx, cut, f, next, now),
         SKY if at_frame => {
-            let scene = ctx.scene();
             let (index, mode, alpha) = (f.word(1), f.half(0).into(), f.half(1).into());
-            if f.length > 0 && scene.sky.is_some_and(|s| Some(s.0) != usize::try_from(index).ok()) {
-                log::warn!("crossfading sky filters are not ported");
+            let downloaded = ctx.global().downloaded_story();
+            let event = ctx.scene().event;
+            if !sky::skipped_key(event, index, alpha, f.frame.into(), downloaded) {
+                ctx.scene().set_cut_sky(index, mode, alpha, f.length.into(), downloaded);
             }
-            scene.set_sky(index, mode);
-            scene.set_sky_alpha(f.length.into(), alpha);
         }
         MUSIC if at_frame => {
             let n = sound::event_sound(cut.event, f.half(1).into());

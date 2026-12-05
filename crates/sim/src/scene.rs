@@ -14,6 +14,7 @@ use crate::scene_files::{
     PACK_FIELD_MODEL, PACK_FIELD_OBJECTS, PACK_UNIT, Placement, parse_lights, parse_list,
 };
 use crate::screen_effects::ScreenEffects;
+use crate::sky::{self, SkyDraw, SkyFilter};
 use crate::unit_models::unit_model;
 
 /// Vertical field of view before any camera sets one.
@@ -23,28 +24,8 @@ const OPAQUE: f32 = 128.0;
 /// Motions wait this many ticks to blend into the waiting motion.
 const WAIT_SMOOTH: i32 = 10;
 
-/// Sky filter alpha offsets events show instead of the ones they ask for: (event, filter, asked), shown, and the
-/// percentage of the filter's colors (0: all).
-const SKY_ALPHA_OVERRIDES: [((i32, usize, i32), i32, i32); 16] = [
-    ((601, 20, 0), -40, 0),
-    ((602, 96, -80), -60, 0),
-    ((602, 96, -105), -70, 0),
-    ((603, 95, -80), -90, 0),
-    ((604, 95, -80), -65, 0),
-    ((604, 95, -90), -75, 0),
-    ((605, 95, -80), -75, 0),
-    ((615, 99, -190), 0, 120),
-    ((615, 99, -199), 0, 120),
-    ((615, 99, -255), -100, 120),
-    ((616, 95, -120), -80, 0),
-    ((616, 104, -80), 0, 0),
-    ((616, 96, -1), -1, 0),
-    ((616, 96, -90), -70, 0),
-    ((616, 96, -47), -40, 0),
-    ((617, 6, -96), 0, 0),
-];
-/// Percentage of the sky filter's colors events show.
-const SKY_COLORS: [(i32, i32); 1] = [(602, 80)];
+/// Sky filter colours at full strength.
+const FULL_SKY: i32 = 0x80;
 /// How much of the scene's light and fog color the field of an event takes.
 const FIELD_LIGHT: [(i32, (f32, f32)); 1] = [(602, (0.9, 0.5))];
 /// Light and ambient color of units with their own light.
@@ -832,11 +813,13 @@ pub struct SceneState {
     /// How soft shading is, and its bias.
     soften: Option<Value<2>>,
     pub effects: ScreenEffects,
-    /// Sky filter number, blend mode and alpha offset.
-    pub sky: Option<(usize, i32, i32)>,
-    /// Percentage of the sky filter's colors shown (0: all).
-    sky_share: i32,
+    /// The sky filter (kept from scene to scene), its gradual change of alpha in events, what it was last drawn
+    /// with (kept on the screen until it is drawn again), and whether a picture darkens it.
+    pub sky: SkyFilter,
     sky_move: Option<SkyMove>,
+    pub sky_drawn: Option<(SkyDraw, SkyFilter)>,
+    /// The field and area (from 0) the scene stands for: the field's, or the event stage's.
+    pub map: (i32, i32),
     pub lips: Lips,
     /// Effects at points of the stage, their random numbers and the meshes they draw this tick.
     effects_placed: Vec<(u32, Effect)>,
@@ -1422,55 +1405,99 @@ impl SceneState {
         self.fog.set(ticks, v);
     }
 
-    /// Use sky filter `index` in blend mode `mode`.
-    pub fn set_sky(&mut self, index: i32, mode: i32) {
-        self.sky = usize::try_from(index).ok().map(|i| (i, mode, 0));
+    /// An event's sky command: filter `index` in `mode`, blending over `ticks`, at full colour, not breathing.
+    pub fn set_sky(&mut self, index: i32, mode: i32, ticks: i32, gradual: bool) {
+        self.sky.set_breathing(0);
+        self.sky.alpha = FULL_SKY;
+        let index = usize::try_from(index).unwrap_or(0);
+        self.sky.set(index, mode, ticks, gradual, self.map);
     }
 
-    /// Percentage of the sky filter's colors shown.
-    pub fn sky_colors(&self) -> i32 {
-        let of_event = SKY_COLORS.iter().find(|s| s.0 == self.event).map(|s| s.1);
-        of_event.unwrap_or(if self.sky_share == 0 { 100 } else { self.sky_share })
-    }
-
-    /// Offset the sky filter's alpha, over `ticks`.
-    pub fn set_sky_alpha(&mut self, ticks: i32, alpha: i32) {
-        let event = self.event;
-        let Some(s) = &mut self.sky else { return };
-        let o = SKY_ALPHA_OVERRIDES.iter().find(|o| o.0 == (event, s.0, alpha));
-        let (alpha, share) = o.map_or((alpha, 0), |o| (o.1, o.2));
-        let old_share = self.sky_share;
-        self.sky_share = share;
-        if s.2 == alpha {
+    /// Offset the sky filter's alpha (as the event shows it), over `ticks`; `downloaded`: the downloadable story is
+    /// on.
+    pub fn set_sky_alpha(&mut self, ticks: i32, alpha: i32, downloaded: bool) {
+        let old_share = self.sky.share;
+        let (alpha, share) = sky::event_alpha(self.event, self.sky.now, alpha, downloaded);
+        self.sky.share = share;
+        if self.sky.offset == alpha {
             return;
         }
-        if ticks <= 0 {
-            s.2 = alpha;
+        if ticks == 0 {
+            self.sky.set_offset(alpha);
             self.sky_move = None;
             return;
         }
         // The share of the colors changes too, unless neither is set.
         let shares = (share != 0 || !matches!(old_share, 0 | 100))
             .then(|| [old_share, share].map(|v| if v == 0 { 100 } else { v }));
-        self.sky_move = Some(SkyMove { alpha: [s.2, alpha], shares, now: 0, max: ticks });
-        if let Some([from, _]) = shares {
-            self.sky_share = from;
-        }
+        self.sky_move = Some(SkyMove { alpha: [self.sky.offset, alpha], shares, now: 0, max: ticks });
     }
 
-    fn step_sky(&mut self) {
-        let Some(m) = &mut self.sky_move else { return };
-        m.now += 1;
-        let t = m.now as f32 / m.max as f32;
-        let at = |[a, b]: [i32; 2]| ((b - a) as f32 * t + a as f32) as i32;
-        if let Some(s) = &mut self.sky {
-            s.2 = at(m.alpha);
+    /// A cut's sky key: filter `index` in `mode` and its alpha, both changing over `ticks`.
+    pub fn set_cut_sky(&mut self, index: i32, mode: i32, alpha: i32, ticks: i32, downloaded: bool) {
+        let index = usize::try_from(index).unwrap_or(0);
+        self.sky.set(index, mode, ticks, true, self.map);
+        self.set_sky_alpha(ticks, alpha, downloaded);
+    }
+
+    /// A field's sky table row: filter, its mode, alpha and breathing, changing over `ticks` (when `gradual`).
+    pub fn set_table_sky(
+        &mut self,
+        filter: usize,
+        mode: i32,
+        alpha: i32,
+        breathing: i32,
+        ticks: i32,
+        gradual: bool,
+    ) {
+        let s = &mut self.sky;
+        s.table_filter = filter;
+        s.set_offset(alpha);
+        s.set(filter, mode, ticks, gradual, self.map);
+        s.set_breathing(breathing);
+        s.reset_shares();
+    }
+
+    /// Remove the sky filter from the screen (until a filter is set again).
+    pub fn remove_sky_filter(&mut self) {
+        self.sky.remove();
+        self.sky_drawn = None;
+    }
+
+    /// An event's sky starts: its filter is hidden.
+    pub fn start_event_sky(&mut self) {
+        let map = self.map;
+        self.sky.start_event(map);
+    }
+
+    /// An event's sky ends.
+    pub fn end_event_sky(&mut self) {
+        self.sky.share = 0;
+        self.sky_move = None;
+    }
+
+    /// One tick of an event's sky: the gradual change, then drawing.
+    pub fn event_sky(&mut self, picture: bool) {
+        if let Some(m) = &mut self.sky_move {
+            m.now += 1;
+            let t = m.now as f32 / m.max as f32;
+            let at = |[a, b]: [i32; 2]| ((b - a) as f32 * t + a as f32) as i32;
+            self.sky.set_offset(at(m.alpha));
+            if let Some(shares) = m.shares {
+                self.sky.share = at(shares);
+            }
+            if m.now >= m.max {
+                self.sky_move = None;
+            }
         }
-        if let Some(shares) = m.shares {
-            self.sky_share = at(shares);
-        }
-        if m.now >= m.max {
-            self.sky_move = None;
+        self.draw_sky(picture);
+    }
+
+    /// Draw the sky filter as it stands (when one is shown).
+    pub fn draw_sky(&mut self, picture: bool) {
+        let map = self.map;
+        if let Some(d) = self.sky.draw(map, picture) {
+            self.sky_drawn = Some((d, self.sky.clone()));
         }
     }
 
@@ -1523,7 +1550,7 @@ impl SceneState {
     /// Begin the scene of an area of a field.
     pub fn begin_area(&mut self, place: (i32, i32)) {
         self.begin(0);
-        (self.place, self.bloom) = (Some(place), area_bloom(place));
+        (self.place, self.bloom, self.map) = (Some(place), area_bloom(place), (place.0, place.1 - 1));
     }
 
     /// Begin an event's scene (0: end the scene).
@@ -1531,11 +1558,17 @@ impl SceneState {
         // The effects' random numbers and the screen effects (kept between events by the original) run on from scene
         // to scene.
         let effects = std::mem::take(&mut self.effects);
+        let sky = std::mem::take(&mut self.sky);
+        let sky_drawn = self.sky_drawn.take();
         *self = Self {
             event,
             effect_rng: self.effect_rng,
             particle_rng: self.particle_rng,
             effects,
+            sky,
+            sky_move: self.sky_move,
+            sky_drawn,
+            map: self.map,
             ..Self::default()
         };
     }
@@ -1598,7 +1631,6 @@ impl SceneState {
                 u.tick_sounds(view, &mut self.sounds);
             }
         }
-        self.step_sky();
         self.light_color.step();
         self.light_dir.step();
         self.ambient.step();
@@ -1978,6 +2010,11 @@ pub fn load_field<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, id: i32) {
     let Some(entry) = list.iter().find(|e| e.kind == LIST_FIELD).cloned() else {
         return log::error!("event {event} lists no field");
     };
+    // The stage's field and area (from 1) are in its name.
+    let map = entry.prefab.strip_prefix('f').and_then(|n| n.split_once('_'));
+    if let Some((Ok(f), Ok(a))) = map.map(|(f, a)| (f.parse::<i32>(), a.parse::<i32>())) {
+        ctx.scene().map = (f, a - 1);
+    }
     let field = FieldModel { bundle: entry.bundle, dir: entry.dir, prefab: entry.prefab };
     show_stage(ctx, event, objects, lights, field);
 }

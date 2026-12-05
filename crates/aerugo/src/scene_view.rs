@@ -16,6 +16,7 @@ use aerugo_scene::math::{Mat4, quat_euler, quat_mul, quat_y};
 use aerugo_scene::model::TextureRef;
 use aerugo_scene::{Material, Model, ModelInstance};
 use aerugo_sim::scene::{self, FieldModel, SceneState, SceneView, Shadow, Unit};
+use aerugo_sim::sky::{self, FilterColors};
 use aerugo_unity::{ObjRef, Texture2D, TextureFormat};
 use anyhow::{Context, Result};
 
@@ -64,8 +65,6 @@ const SHADOW_NEAR: f32 = 0.2;
 const GROUND: f32 = 0.5;
 /// The part of a unit's name of its skin.
 const SKIN: &str = "_skin";
-/// Sky filter blend mode: added to the screen.
-const SKY_ADD: i32 = 1;
 
 #[derive(Debug)]
 struct UnitModel {
@@ -90,7 +89,8 @@ pub struct SceneScreen {
     /// The general sprite pictures by number: texture and size.
     pictures: HashMap<u32, Option<(TextureId, [u32; 2])>>,
     /// The sky filter rows loaded last.
-    sky: Option<(usize, [[u8; 3]; 72])>,
+    /// The sky filters' colours, read once.
+    sky: Option<Vec<FilterColors>>,
     /// Field of view of the last two ticks, and the camera they are of.
     fovy: [f32; 2],
     fovy_camera: String,
@@ -235,25 +235,26 @@ impl SceneScreen {
     }
 
     /// The sky filter's rows as drawn.
-    fn sky_colors(&mut self, index: usize) -> Option<[[u8; 3]; 72]> {
-        if let Some((i, colors)) = self.sky
-            && i == index
-        {
-            return Some(colors);
+    fn sky_colors(&mut self) -> Option<&[FilterColors]> {
+        if self.sky.is_none() {
+            let data = self
+                .assets
+                .borrow_mut()
+                .file_bytes(SKY_BUNDLE, SKY_FILE)
+                .inspect_err(|e| log::error!("sky filters: {e:#}"))
+                .ok()?;
+            // Each record: its mode, then the colours.
+            let filters = data
+                .chunks_exact(SKY_RECORD)
+                .map(|r| {
+                    std::array::from_fn(|i| {
+                        u32::from_le_bytes(r[4 + 4 * i..8 + 4 * i].try_into().unwrap_or_default())
+                    })
+                })
+                .collect();
+            self.sky = Some(filters);
         }
-        let data = self
-            .assets
-            .borrow_mut()
-            .file_bytes(SKY_BUNDLE, SKY_FILE)
-            .inspect_err(|e| log::error!("sky filters: {e:#}"))
-            .ok()?;
-        let record = data.get(index * SKY_RECORD..(index + 1) * SKY_RECORD)?;
-        let colors = std::array::from_fn(|i| {
-            let o = 4 + 4 * i;
-            [record[o], record[o + 1], record[o + 2]]
-        });
-        self.sky = Some((index, colors));
-        Some(colors)
+        self.sky.as_deref()
     }
 
     /// The scene of this frame. `alpha` is how far the frame lies between the last two ticks; `ticked` whether a
@@ -400,18 +401,21 @@ impl SceneScreen {
     }
 
     fn sky_filter(&mut self, scene: &SceneState) -> Option<SkyFilter> {
-        let (index, mode, offset) = scene.sky.filter(|s| s.0 != 0)?;
-        if mode != SKY_ADD {
-            log::warn!("sky filter blend mode {mode} is not ported");
+        let (d, state) = scene.sky_drawn.as_ref()?;
+        // Subtracting from the cleared target leaves nothing to add.
+        if d.mode == sky::MODE_SUBTRACT {
             return None;
         }
-        let part = scene.sky_colors();
-        let share = |v: u8| (i32::from(v) * part / 100).min(255) as u8;
-        let colors = self.sky_colors(index)?.map(|c| c.map(share));
-        // The offset dims both the filter's picture and how strongly it is shown.
-        let k = (1.0 + 2.0 * offset as f32 / 255.0).clamp(0.0, 1.0);
+        let filters = self.sky_colors()?;
+        let (new, old) = (filters.get(d.now)?, filters.get(d.previous)?);
+        let grid = state.grid(d, new, old);
+        // The offset dims how strongly the grid is laid over the scene.
+        let k = (1.0 + d.strength / 255.0).clamp(0.0, 1.0);
         Some(SkyFilter {
-            colors,
+            rgb: grid.rgb,
+            alpha: grid.alpha,
+            lower_left: grid.lower_left,
+            blended: d.mode == sky::MODE_BLEND,
             brighten: SKY_BRIGHTEN,
             rows_per_screen: SKY_ROWS_PER_SCREEN,
             color_scale: SKY_COLOR_SCALE,

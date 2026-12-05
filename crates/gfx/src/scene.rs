@@ -161,7 +161,13 @@ pub struct RipplePass {
 /// The additive sky filter: 8 rows (top to bottom) of 9 colors.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkyFilter {
-    pub colors: [[u8; 3]; 72],
+    /// Colour and alpha of the grid's nodes (9 to a row, rows top to bottom), and the alpha of each quad's lower
+    /// left corner (8 to a row, rows from the second).
+    pub rgb: [[u8; 3]; 72],
+    pub alpha: [u8; 72],
+    pub lower_left: [u8; 56],
+    /// Blended over by alpha (else drawn as it is).
+    pub blended: bool,
     /// What brightens the colors.
     pub brighten: f32,
     /// How many rows the screen height spans.
@@ -1274,16 +1280,25 @@ impl Gfx {
         let filled = t.filled || !scene.hold;
         // The finished image, drawn inside the swapchain's pass.
         if filled {
-            let mut p = [[0.0f32; 4]; 21];
+            let mut p = [[0.0f32; 4]; 32];
             p[0] = [1.0, 1.0, 1.0, scene.brightness];
             p[1][0] = scene.contrast;
             if let Some(f) = &scene.sky_filter {
                 p[1] = [scene.contrast, f.strength, f.rows_per_screen, f.color_scale];
-                for (i, c) in f.colors.iter().enumerate() {
+                for (i, c) in f.rgb.iter().enumerate() {
                     let packed = u32::from(c[0]) << 16 | u32::from(c[1]) << 8 | u32::from(c[2]);
                     p[2 + i / 4][i % 4] = packed as f32;
                 }
-                p[20][0] = f.brighten;
+                p[20] = [f.brighten, if f.blended { 1.0 } else { 0.0 }, 0.0, 0.0];
+                // Bytes three to a number.
+                let mut pack = |at: usize, bytes: &[u8]| {
+                    for (j, b) in bytes.chunks(3).enumerate() {
+                        let v = b.iter().rev().fold(0u32, |v, &x| v << 8 | u32::from(x));
+                        p[at + j / 4][j % 4] = v as f32;
+                    }
+                };
+                pack(21, &f.alpha);
+                pack(27, &f.lower_left);
             }
             let format = self.sc.format;
             let view = t.color[cur];

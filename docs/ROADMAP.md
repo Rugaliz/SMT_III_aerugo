@@ -72,7 +72,8 @@
 - [ ] Other effects (particles, billboards, models and the other procedural kinds), their screen blurs, the full screen blur of movies
 - [x] Field panels: the place's name and the moon, its phases moving with the player's steps
 - [ ] The field: people to talk to marked on the ground, map, people's shadows
-- [ ] Scene: final dithering, gradual sky fades, other events' looks
+- [x] Sky filter: its three modes, blending between filters, breathing, event alpha changes
+- [ ] Scene: final dithering, other events' looks
 - [ ] Other variables in messages, button guides, the mouse, the other languages' name entry screens
 - [ ] Text colour tags, fallback fonts, line-breaking rules for Japanese, Chinese and Korean
 - [x] The UI brightness/contrast material the original applies to its screens

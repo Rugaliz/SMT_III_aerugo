@@ -61,7 +61,7 @@ fn start<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _back: bool, data: Opt
         return 1;
     };
     if no > 0 {
-        log::info!("event sky is not ported yet");
+        field::start_event_sky(ctx, s);
         start_event(ctx, s, no);
     }
     1
@@ -69,6 +69,7 @@ fn start<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _back: bool, data: Opt
 
 /// Leaving: on to the field the event leads to.
 fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
+    field::end_event_sky(ctx, s);
     ctx.scene().begin(0);
     field::after_event(ctx, s)
 }

@@ -919,6 +919,9 @@ impl MovieHost for Game {
     fn language_id(&self) -> usize {
         self.language as usize
     }
+    fn sky_filter_delete(&mut self) {
+        self.scene.remove_sky_filter();
+    }
 }
 
 /// The scene, its effects' random numbers seeded from the local clock as the original does.

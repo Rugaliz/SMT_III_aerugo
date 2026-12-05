@@ -404,8 +404,15 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
                 let v = [i[1], i[3], i[2], i[4]].map(|v| v as f32);
                 self.ctx.scene().set_fog(i[0], v);
             }
-            cmd::SET_SKY => self.ctx.scene().set_sky(i[0], i[1]),
-            cmd::SKY_ALPHA => self.ctx.scene().set_sky_alpha(i[0], i[1]),
+            cmd::SET_SKY => {
+                let gradual = self.ctx.field().gradual_sky();
+                self.ctx.scene().set_sky(i[0], i[1], i[2], gradual);
+            }
+            // Ticks, alpha (at most a byte either way).
+            cmd::SKY_ALPHA => {
+                let downloaded = self.ctx.global().downloaded_story();
+                self.ctx.scene().set_sky_alpha(i[0], i[1].clamp(-255, 255), downloaded);
+            }
             cmd::MULTI_BLUR => {
                 let [rotation, scale] = self.floats(work, 0);
                 self.ctx.scene().effects.set_multi_blur(rotation, scale, i[2]);
@@ -725,12 +732,12 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
             }
             cmd::SHOW_PICTURE | cmd::HIDE_PICTURE => {
                 let picture = work.int_arg(self, 0);
-                self.ctx.field_view().show_picture(picture, index == cmd::SHOW_PICTURE);
+                field::show_picture(self.ctx, picture, index == cmd::SHOW_PICTURE);
                 true
             }
             cmd::REMOVE_PICTURE => {
                 let picture = work.int_arg(self, 0);
-                self.ctx.field_view().remove_picture(picture);
+                field::remove_picture(self.ctx, picture);
                 true
             }
             cmd::LOWER_MUSIC | cmd::RAISE_MUSIC => {

@@ -43,6 +43,8 @@ pub mod script_commands;
 pub mod script_process;
 pub mod sequence;
 pub mod settings;
+pub mod sky;
+mod sky_tables;
 pub mod sound;
 pub mod sound_ids;
 #[cfg(test)]

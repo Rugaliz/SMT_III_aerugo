@@ -20,6 +20,7 @@ use crate::scene_files::FieldObjects;
 use crate::script::Script;
 use crate::script_process::{self, ScriptProcessHost};
 use crate::sequence::{self, CallData, SequenceHooks};
+use crate::sky;
 use crate::title::color_tag;
 use crate::walk::{MotionChange, Walk, WalkInput};
 
@@ -226,6 +227,11 @@ pub struct FieldState {
     counted_at: [f32; 3],
     /// How far in the moon's panel is.
     moon_in: f32,
+    /// Pictures shown, whether the last one loaded is the one that does not darken the sky, and whether one
+    /// darkens it (from when one is shown until one is removed).
+    pictures_shown: Vec<i32>,
+    plain_picture: bool,
+    picture_darkens: bool,
 }
 
 impl Default for FieldState {
@@ -275,6 +281,9 @@ impl Default for FieldState {
             uncounted: 0,
             counted_at: [0.0; 3],
             moon_in: 0.0,
+            pictures_shown: Vec::new(),
+            plain_picture: false,
+            picture_darkens: false,
         }
     }
 }
@@ -1142,7 +1151,39 @@ pub fn door_camera<C: ScriptProcessHost>(ctx: &mut C, id: ProcessId) {
 }
 
 /// Load the picture a script names by its old path (`/fld/f/f001/name.tmx`, `/event/e601/name.tmx`).
+/// A picture that does not darken the sky filter.
+const PLAIN_PICTURE: &str = "aibo";
+
+/// Show or hide picture `picture`.
+pub fn show_picture<C: ScriptProcessHost>(ctx: &mut C, picture: i32, shown: bool) {
+    ctx.field_view().show_picture(picture, shown);
+    let f = ctx.field();
+    f.pictures_shown.retain(|&p| p != picture);
+    if shown {
+        f.pictures_shown.push(picture);
+    }
+}
+
+/// Remove picture `picture`.
+pub fn remove_picture<C: ScriptProcessHost>(ctx: &mut C, picture: i32) {
+    ctx.field_view().remove_picture(picture);
+    let f = ctx.field();
+    f.pictures_shown.retain(|&p| p != picture);
+    f.picture_darkens = false;
+}
+
+/// Whether a picture darkens the sky filter this tick.
+fn picture_darkens<C: ScriptProcessHost>(ctx: &mut C) -> bool {
+    let f = ctx.field();
+    if !f.pictures_shown.is_empty() && !f.plain_picture {
+        f.picture_darkens = true;
+    }
+    f.picture_darkens
+}
+
 pub fn load_picture<C: ScriptProcessHost>(ctx: &mut C, path: &str) -> i32 {
+    let stem = path.rsplit('/').next().unwrap_or(path);
+    ctx.field().plain_picture = stem.split('.').next() == Some(PLAIN_PICTURE);
     let path = path.to_lowercase();
     let path = path.rsplit_once('.').map_or(path.as_str(), |p| p.0);
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
@@ -1270,11 +1311,15 @@ fn start<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, back: bool, data: Opti
     f.entry = entry;
     f.phase = 0;
     s.start(PROCESS, PRIORITY, 0, 0, Some(ProcessFn(run::<C>)), None, None);
+    if s.find_by_name(SKY_PROCESS).is_none() {
+        s.start(SKY_PROCESS, SKY_PRIORITY, 0, 0, Some(ProcessFn(draw_sky::<C>)), None, None);
+    }
     1
 }
 
 fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
     s.kill_by_name(ctx, PROCESS, 1);
+    s.kill_by_name(ctx, SKY_PROCESS, 1);
     s.kill_by_name(ctx, PROMPT_PROCESS, 1);
     if ctx.field().prompt.shown {
         ctx.field_view().hide_prompt();
@@ -1290,6 +1335,9 @@ fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
     }
     ctx.field().encounters = false;
     ctx.field_view().remove_pictures();
+    let f = ctx.field();
+    f.pictures_shown.clear();
+    f.picture_darkens = false;
     ctx.scene().begin(0);
     0
 }
@@ -1302,6 +1350,8 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
     if sequence::next_sequence(s) != -1 {
         return None;
     }
+    // (The camp, which stops it, is not ported.)
+    ctx.scene().sky.breathe();
     if ctx.field().phase > 1 {
         tick_ride(ctx);
         tick_leaves(ctx);
@@ -1522,6 +1572,19 @@ pub fn reset_camera<C: ScriptProcessHost>(ctx: &mut C) {
     }
 }
 
+/// Sky colours at full strength.
+const FULL_SKY: i32 = 0x80;
+/// Fields whose sky tables have variants that flags pick: (field, flag set, flag clear (0: none), variant).
+const SKY_VARIANTS: [(i32, i32, i32, &str); 3] =
+    [(0x19, 0x599, 0x743, "b"), (0x18, 0x4F, 0, "b"), (0x18, 0x16, 0x3E, "c")];
+
+/// The letter of the variant of field `field`'s sky table in use ("" for the usual one).
+fn sky_variant<C: ScriptProcessHost>(ctx: &mut C, field: i32) -> &'static str {
+    let g = ctx.global();
+    let found = SKY_VARIANTS.iter().find(|v| v.0 == field && g.flag(v.1) && (v.2 == 0 || !g.flag(v.2)));
+    found.map_or("", |v| v.3)
+}
+
 /// Load the area and place its objects.
 fn enter<C: EventHost>(ctx: &mut C) {
     let Entry { field, area, .. } = ctx.field().entry.clone();
@@ -1540,9 +1603,19 @@ fn enter<C: EventHost>(ctx: &mut C) {
         // What is said at things to look at.
         ctx.load_more_text(&texts, &format!("{}INF", sounds.to_uppercase()));
     }
+    if !same {
+        // A new field's sky table is used at full colour.
+        ctx.scene().sky.alpha = FULL_SKY;
+    }
     if !same && field < SKY_FIELDS {
-        match file(ctx, field, &format!("{k}.sky")).map(|d| field_files::parse_skies(&d)) {
-            Some(Ok(v)) => ctx.field().skies = v,
+        let name = format!("{k}{}.sky", sky_variant(ctx, field));
+        match file(ctx, field, &name).map(|d| field_files::parse_skies(&d)) {
+            Some(Ok(mut v)) => {
+                for (row, sky) in v.iter_mut().enumerate().take(sky::LIGHT_ROWS) {
+                    sky::change_lights(field, row, &mut sky.light, &mut sky.ambient);
+                }
+                ctx.field().skies = v;
+            }
             Some(Err(e)) => log::error!("sky table of field {field}: {e:#}"),
             None => log::error!("field {field} has no sky table"),
         }
@@ -1649,14 +1722,21 @@ fn enter<C: EventHost>(ctx: &mut C) {
     }
 }
 
+impl FieldState {
+    /// Sky changes may be gradual.
+    pub fn gradual_sky(&self) -> bool {
+        self.gradual_sky
+    }
+}
+
 /// Use sky `index` of the field, changing over `ticks` (0 and 1 mean at once and the usual time).
 pub fn set_sky<C: ScriptProcessHost>(ctx: &mut C, index: i32, ticks: i32) {
     let f = ctx.field();
     if f.field >= SKY_FIELDS {
         return;
     }
-    let mut ticks = ticks;
-    if !f.gradual_sky && f.field < SKY_AT_ONCE_FIELDS {
+    let (mut ticks, gradual) = (ticks, f.gradual_sky);
+    if !gradual && f.field < SKY_AT_ONCE_FIELDS {
         ticks = 0;
     }
     if ticks == 1 {
@@ -1666,12 +1746,15 @@ pub fn set_sky<C: ScriptProcessHost>(ctx: &mut C, index: i32, ticks: i32) {
     let Some(sky) = usize::try_from(index).ok().and_then(|i| f.skies.get(i)).copied() else {
         return log::error!("field {} has no sky {index}", f.field);
     };
-    if sky.filter_anime != 0 {
-        log::warn!("sky filter animation {} is not ported", sky.filter_anime);
-    }
     let scene = ctx.scene();
-    scene.set_sky(sky.filter, sky.filter_mode);
-    scene.set_sky_alpha(0, sky.filter_alpha);
+    scene.set_table_sky(
+        sky.filter as usize,
+        sky.filter_mode,
+        sky.filter_alpha,
+        sky.filter_anime,
+        ticks,
+        gradual,
+    );
     scene.set_fog_color(ticks, sky.fog_color.map(|v| v as f32 / 256.0));
     scene.set_fog(ticks, sky.fog);
     scene.set_light_dir(ticks, sky.light_dir);
@@ -1951,5 +2034,36 @@ fn moon<C: ScriptProcessHost>(ctx: &mut C, _: &mut Scheduler<C>, _: ProcessId) -
     let x = ((1.0 - f.moon_in) * MOON_SLIDE) as i32;
     let at = shown.then_some(([x, 0], m.phase()));
     ctx.field_view().show_moon(at);
+    None
+}
+
+/// The process drawing the sky filter in fields.
+const SKY_PROCESS: &str = "FieldSky";
+const SKY_PRIORITY: u32 = 11000;
+
+fn draw_sky<C: ScriptProcessHost>(ctx: &mut C, _: &mut Scheduler<C>, _: ProcessId) -> Option<ProcessFn<C>> {
+    // (Encounters and the camp, which stop it, are not ported.)
+    let picture = picture_darkens(ctx);
+    ctx.scene().draw_sky(picture);
+    None
+}
+
+/// The event's sky: its process, which changes the filter's alpha and draws it.
+const EVENT_SKY_PROCESS: &str = "EventSky";
+const EVENT_SKY_PRIORITY: u32 = 0x2B0E;
+
+pub fn start_event_sky<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>) {
+    ctx.scene().start_event_sky();
+    s.start(EVENT_SKY_PROCESS, EVENT_SKY_PRIORITY, 1, 1, Some(ProcessFn(event_sky::<C>)), None, None);
+}
+
+pub fn end_event_sky<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>) {
+    s.kill_by_name(ctx, EVENT_SKY_PROCESS, 1);
+    ctx.scene().end_event_sky();
+}
+
+fn event_sky<C: ScriptProcessHost>(ctx: &mut C, _: &mut Scheduler<C>, _: ProcessId) -> Option<ProcessFn<C>> {
+    let picture = picture_darkens(ctx);
+    ctx.scene().event_sky(picture);
     None
 }

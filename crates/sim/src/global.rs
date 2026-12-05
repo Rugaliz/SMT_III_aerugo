@@ -72,6 +72,8 @@ impl Moon {
     }
 }
 
+/// The flag of the downloadable story.
+const DOWNLOADED_STORY: i32 = 0xE80;
 /// Room for owned magatama.
 pub const MAGATAMA: usize = 64;
 /// The ordinary magatama are numbered from 1 to this; owning all of them sets [`ALL_MAGATAMA_FLAG`].
@@ -122,6 +124,11 @@ impl GlobalWork {
             Some(have) if id < COUNTED_ITEMS => *have = (i32::from(*have) + n).clamp(0, MOST) as u8,
             _ => self.set_flag(ITEM_FLAGS + id),
         }
+    }
+
+    /// Whether the downloadable story is on.
+    pub fn downloaded_story(&self) -> bool {
+        self.flag(DOWNLOADED_STORY)
     }
 
     /// Whether the hero owns magatama `id`.
