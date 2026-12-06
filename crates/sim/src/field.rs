@@ -399,7 +399,7 @@ pub trait FieldHost {
     fn name_lengths(&mut self, bank: i32) -> (Vec<usize>, Vec<usize>);
 }
 
-fn key(field: i32) -> String {
+pub(crate) fn key(field: i32) -> String {
     format!("f{field:03}")
 }
 

@@ -8,8 +8,10 @@ use crate::effects::{Effect, EffectMesh, normalized_xyz};
 use crate::event_models::event_model;
 use crate::flash::FlashShape;
 use crate::lips::{LipEvent, Lips, Mouth, Speech, parse_times};
-use crate::particles::{ParticleEffect, SpriteBatch};
+use crate::magatsuhi::MagatsuhiSpiral;
+use crate::particles::{FrameBillboard, ParticleEffect, SpriteBatch};
 use crate::quake::Quake;
+use crate::rings::PolygonRings;
 use crate::rng::{LocalTime, Rng};
 use crate::scene_files::{
     EventPack, FieldCamera, FieldFace, FieldLight, FieldObjects, FieldPath, LIST_FIELD, LIST_LIPS, ListEntry,
@@ -847,8 +849,9 @@ pub struct SceneState {
     /// Effect files scripts placed, and flash shapes the field placed (their numbers shared with the particle effects').
     script_effects: Vec<(i32, ScriptEffect)>,
     flashes: Vec<(i32, FlashShape)>,
-    /// Particle effects the area places at its points.
+    /// Particle effects and frame-animated pictures the area places at its points.
     area_particles: Vec<AreaParticles>,
+    area_pictures: Vec<AreaPicture>,
     particle_count: i32,
     /// Kinds of effect parts reported as not ported.
     unported_parts: HashSet<u32>,
@@ -1859,7 +1862,7 @@ impl SceneState {
     /// returns its index.
     pub fn add_area_particles(
         &mut self,
-        effect: ParticleEffect,
+        effect: AreaEffect,
         pos: [f32; 3],
         rot: [f32; 4],
         toward_camera: f32,
@@ -1867,6 +1870,24 @@ impl SceneState {
         let p = AreaParticles { effect, base: pos, pos, rot, toward_camera, shown: true };
         self.area_particles.push(p);
         self.area_particles.len() - 1
+    }
+
+    /// Show frame-animated picture `b` of the area at `pos`, drawn `toward_camera` units toward the camera; returns its
+    /// index.
+    pub fn add_area_picture(&mut self, b: FrameBillboard, pos: [f32; 3], toward_camera: f32) -> usize {
+        self.area_pictures.push(AreaPicture { b, base: pos, pos, toward_camera, shown: true });
+        self.area_pictures.len() - 1
+    }
+
+    /// Show or hide the area's frame-animated picture `i` (hidden ones stand still), and switch it to animation `n`.
+    pub fn show_area_picture(&mut self, i: usize, shown: bool, animation: Option<usize>) {
+        let Some(p) = self.area_pictures.get_mut(i) else { return };
+        p.shown = shown;
+        if let Some(n) = animation.filter(|&n| n != p.b.number())
+            && let Err(e) = p.b.set_number(n)
+        {
+            log::warn!("area picture animation {n}: {e:#}");
+        }
     }
 
     /// Show or hide the area's particle effect `i` (hidden ones stand still).
@@ -1933,8 +1954,26 @@ impl SceneState {
                 p.pos = std::array::from_fn(|i| p.base[i] - away[i] * p.toward_camera);
             }
             if p.shown {
-                let rngs = (&mut self.effect_rng, &mut self.particle_rng);
-                self.sprite_batches.extend(p.effect.draw(rngs, way, &mut self.effect_meshes));
+                match &mut p.effect {
+                    AreaEffect::Particles(e) => {
+                        let rngs = (&mut self.effect_rng, &mut self.particle_rng);
+                        self.sprite_batches.extend(e.draw(rngs, way, &mut self.effect_meshes));
+                    }
+                    AreaEffect::Rings(r) => r.draw(&mut self.effect_rng, &mut self.effect_meshes),
+                    AreaEffect::Magatsuhi(m) => self.sprite_batches.push(m.draw(&mut self.effect_rng, way)),
+                }
+            }
+        }
+        for p in &mut self.area_pictures {
+            let at = p.pos;
+            if p.toward_camera != 0.0
+                && let Some(eye) = eye
+            {
+                let away = normalized_xyz(std::array::from_fn(|i| p.base[i] - eye[i]));
+                p.pos = std::array::from_fn(|i| p.base[i] - away[i] * p.toward_camera);
+            }
+            if p.shown {
+                self.sprite_batches.extend(p.b.draw(at));
             }
         }
         if self.effects_placed.is_empty() && self.script_effects.is_empty() {
@@ -1954,11 +1993,40 @@ impl SceneState {
     }
 }
 
+/// A frame-animated picture the area placed: its point's place, where it is drawn (toward the camera from there, one
+/// tick late), how far, and whether its group shows it.
+#[derive(Clone, Debug, PartialEq)]
+struct AreaPicture {
+    b: FrameBillboard,
+    base: [f32; 3],
+    pos: [f32; 3],
+    toward_camera: f32,
+    shown: bool,
+}
+
+/// An effect file the area placed at a point: particles or polygon rings.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AreaEffect {
+    Particles(ParticleEffect),
+    Rings(PolygonRings),
+    Magatsuhi(MagatsuhiSpiral),
+}
+
+impl AreaEffect {
+    fn place(&mut self, pos: [f32; 3], rot: [f32; 4]) {
+        match self {
+            Self::Particles(e) => e.place(pos, rot),
+            Self::Rings(r) => r.place(pos, rot),
+            Self::Magatsuhi(m) => m.place(pos, rot),
+        }
+    }
+}
+
 /// A particle effect the area placed: its point's place, where it is drawn (toward the camera from there), how far, and
 /// whether its group shows it.
 #[derive(Clone, Debug, PartialEq)]
 struct AreaParticles {
-    effect: ParticleEffect,
+    effect: AreaEffect,
     base: [f32; 3],
     pos: [f32; 3],
     rot: [f32; 4],
@@ -2335,6 +2403,7 @@ pub fn clear_field<C: SceneHost + ?Sized>(ctx: &mut C) {
     scene.effect_meshes.clear();
     scene.particles.clear();
     scene.area_particles.clear();
+    scene.area_pictures.clear();
     scene.flashes.clear();
     scene.sprite_batches.clear();
 }

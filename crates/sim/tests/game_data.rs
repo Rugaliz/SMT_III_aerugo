@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use aerugo_sim::Rng;
 use aerugo_sim::effects::{Effect, EffectMesh};
-use aerugo_sim::particles::SpriteBatch;
+use aerugo_sim::particles::{Picture, SpriteBatch};
 use aerugo_unity::{Archive, ReadOpts};
 
 /// The bytes of text asset `path` in bundle `bundle`.
@@ -16,6 +16,10 @@ fn text_asset(bundle: &str, path: &str) -> Option<Vec<u8>> {
     let (_, r) = ar.container.iter().find(|(p, _)| p.to_lowercase() == want).expect("file in bundle");
     let opts = ReadOpts { max_array: 0, max_bytes: 0, max_string: usize::MAX };
     let (_, v, raw) = ar.read(*r, opts).expect("read text asset");
+    // Text that reads as UTF-8 comes back as a string.
+    if let Some(text) = v["m_Script"].as_str() {
+        return Some(text.as_bytes().to_vec());
+    }
     let off = v["m_Script"]["$off"].as_u64().unwrap() as usize;
     let len = v["m_Script"]["$bytes"].as_u64().unwrap() as usize;
     Some(raw[off..off + len].to_vec())
@@ -36,7 +40,7 @@ fn demon_appearance_effect_draws_all_its_parts() {
         let (mut out, mut sprites): (Vec<EffectMesh>, Vec<SpriteBatch>) = (Vec::new(), Vec::new());
         e.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut out, &mut sprites);
         materials.extend(out.iter().map(|m| m.material));
-        pictures.extend(sprites.iter().filter(|b| !b.sprites.is_empty()).map(|b| b.picture));
+        pictures.extend(sprites.iter().filter(|b| !b.sprites.is_empty()).map(|b| b.picture.clone()));
         for m in &out {
             assert_eq!(m.positions.len(), m.colors.len());
             assert!(m.indices.iter().all(|&i| (i as usize) < m.positions.len()));
@@ -47,7 +51,119 @@ fn demon_appearance_effect_draws_all_its_parts() {
     // Rings and pipes in subtractive (3) and additive (2) blending, the bolt, and smoke (picture 0) and sparks (7).
     assert!(materials.contains(&3) && materials.contains(&2), "{materials:?}");
     assert!(bolt);
-    assert_eq!(pictures, HashSet::from([0, 7]));
+    assert_eq!(pictures, HashSet::from([Picture::General(0), Picture::General(7)]));
+}
+
+#[test]
+fn magatsuhi_spirals_trail_red_sprites_round_their_point() {
+    let Some(d) = text_asset("f020", "dds3data/fld/f/f020/maga02.D3P.bytes") else {
+        eprintln!("AERUGO_GAME_DIR not set, skipping");
+        return;
+    };
+    let mut rng = Rng::seeded(1);
+    let mut m = aerugo_sim::magatsuhi::MagatsuhiSpiral::parse(&d, &mut rng).expect("a magatsuhi spiral");
+    m.place([0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+    let mut most = 0;
+    for _ in 0..200 {
+        let b = m.draw(&mut rng, [0.0, 0.0, 1.0]);
+        assert_eq!((&b.picture, b.mode), (&Picture::General(0), 2));
+        most = most.max(b.sprites.len());
+        for s in &b.sprites {
+            // Round the point at radius 240 (rising 10 a frame), a trail at most 45 points of 5.4 behind.
+            let r = (s.pos[0] * s.pos[0] + s.pos[2] * s.pos[2]).sqrt();
+            assert!(r < 240.0 + 45.0 * 5.4 + 1.0, "{:?}", s.pos);
+            // Red: no green, and the trail colour's red.
+            assert_eq!(s.color >> 8 & 0xFF, 0, "{:#x}", s.color);
+        }
+    }
+    // 50 trails of up to 45 points, 8 dropped at their ends once there are many.
+    assert!(most > 50 && most <= 50 * 37, "{most}");
+}
+
+#[test]
+fn water_rings_start_wide_and_narrow_over_their_life() {
+    let Some(d) = text_asset("f020", "dds3data/fld/f/f020/WAVE.D3P.bytes") else {
+        eprintln!("AERUGO_GAME_DIR not set, skipping");
+        return;
+    };
+    let mut r = aerugo_sim::rings::PolygonRings::parse(&d).expect("a ring polygon effect");
+    r.place([0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+    let mut rng = Rng::seeded(1);
+    let mut out = Vec::new();
+    // The first tick: the ring starts at radius 1750 (outer 1750 + 370), 26 steps round, fading in from nothing.
+    r.draw(&mut rng, &mut out);
+    assert!(out.is_empty(), "invisible while its alpha is 0");
+    let mut meshes = Vec::new();
+    for _ in 0..10 {
+        meshes.clear();
+        r.draw(&mut rng, &mut meshes);
+    }
+    let m = &meshes[0];
+    assert_eq!((m.positions.len(), m.indices.len(), m.material), (54, 26 * 6, 2));
+    let radius = |p: [f32; 3]| (p[0] * p[0] + p[2] * p[2]).sqrt();
+    // After 10 frames the inner circle has moved in by 10 of 120 steps of (615 - 1750).
+    let want = 1750.0 + 10.0 * (615.0 - 1750.0) / 120.0;
+    assert!((radius(m.positions[1]) - want).abs() < 0.5, "{}", radius(m.positions[1]));
+    assert!((radius(m.positions[0]) - (want + 370.0)).abs() < 0.5);
+}
+
+#[test]
+fn will_o_wisps_step_through_their_frames_each_tick() {
+    let Some(d) = text_asset("f021", "dds3data/fld/f/f021/f021_FIRE01.P2A.bytes") else {
+        eprintln!("AERUGO_GAME_DIR not set, skipping");
+        return;
+    };
+    let mut b = aerugo_sim::particles::FrameBillboard::parse(&d).expect("a frame-animated picture");
+    let file = Picture::File { bundle: "f021".into(), path: "x".into() };
+    b.set_pictures(vec![file.clone()]);
+    // 18 frames of 16 by 32 sixteenths, each held one tick, the first shown after one step; alpha blended, grey.
+    let corners: Vec<_> = (0..20).map(|_| b.draw([0.0; 3]).expect("runs").frames[0].corners).collect();
+    assert_eq!(corners[0], Some([[336.0, 0.0], [648.0, 632.0]]));
+    assert_eq!(corners[17], Some([[0.0, 0.0], [312.0, 632.0]]));
+    assert_eq!(corners[18], corners[0]);
+    let s = b.draw([1.0, 2.0, 3.0]).unwrap();
+    assert_eq!(
+        (s.mode, &s.picture, s.sprites[0].pos, s.sprites[0].color),
+        (1, &file, [1.0, 2.0, 3.0], 0x8080_8080)
+    );
+    assert_eq!((s.frames[0].half, s.frames[0].offset), ([8.0, 16.0], [0.0, 0.0]));
+}
+
+#[test]
+fn brazier_flames_draw_the_second_animation_frame_rising_from_each_spark() {
+    let Some(d) = text_asset("f017", "dds3data/fld/f/f017/f017_flame01.D3P.bytes") else {
+        eprintln!("AERUGO_GAME_DIR not set, skipping");
+        return;
+    };
+    let mut p = aerugo_sim::particles::ParticleEffect::parse(&d).expect("sparks with frame-animated sprites");
+    assert_eq!(p.own_picture(), Some(0));
+    p.place([0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+    let (mut rng, mut order) = (Rng::seeded(1), Rng::seeded(2));
+    let b = p.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut Vec::new()).expect("running");
+    // One frame: the left half of the picture, 128 by 256 sixteenths wide and tall, standing on the spark.
+    assert_eq!(b.mode, 2);
+    assert_eq!(b.frames.len(), 1);
+    let f = b.frames[0];
+    assert_eq!((f.half, f.offset), ([64.0, 128.0], [0.0, -128.0]));
+    assert_eq!(f.corners, Some([[0.0, 0.0], [1016.0, 2040.0]]));
+    assert!(!b.sprites.is_empty() && b.sprites.iter().all(|s| s.frame == 0));
+}
+
+#[test]
+fn fireflies_use_a_picture_of_their_own() {
+    let Some(d) = text_asset("f035", "dds3data/fld/f/f035/HOTAL5.D3P.bytes") else {
+        eprintln!("AERUGO_GAME_DIR not set, skipping");
+        return;
+    };
+    // The picture data comes first; its block names the field's picture 0.
+    let mut p = aerugo_sim::particles::ParticleEffect::parse(&d).expect("sphere smoke with its own picture");
+    assert_eq!(p.own_picture(), Some(0));
+    p.place([0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+    let (mut rng, mut order) = (Rng::seeded(1), Rng::seeded(2));
+    let b = p.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut Vec::new()).expect("running");
+    assert_eq!((&b.picture, b.mode), (&Picture::Own(0), 2));
+    let list = text_asset("f035", "dds3data/fld/f/f035/F035_TEX/TexList.bytes").expect("picture list");
+    assert_eq!(list.len(), "HOTAL4_0\r\nHOTAL5_0\r\nHOTAL6_0\r\nHOTAL7_0\r\n".len() * 2);
 }
 
 #[test]
@@ -91,7 +207,7 @@ fn trap_smoke_bursts_out_follows_its_point_and_ends() {
     };
     // The first tick runs the warm-up: every puff is already out, general picture 5.
     let b = draw(&mut p).expect("running");
-    assert_eq!((b.picture, b.sprites.len()), (5, 100));
+    assert_eq!((&b.picture, b.sprites.len()), (&Picture::General(5), 100));
     let far = |b: &aerugo_sim::particles::SpriteBatch, c: [f32; 3]| {
         b.sprites
             .iter()
@@ -144,7 +260,7 @@ fn treasure_sparkle_orbits_with_ribbons() {
         let mut meshes = Vec::new();
         let b = p.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut meshes).expect("repeating");
         // The general picture 0, added, at the effect's own size.
-        assert_eq!((b.picture, b.mode), (0, 2));
+        assert_eq!((&b.picture, b.mode), (&Picture::General(0), 2));
         assert!(b.sprites.iter().all(|s| (s.size - 2.0).abs() < 1e-3 && s.rot == 0.0));
         sprites += b.sprites.len();
         for m in &meshes {

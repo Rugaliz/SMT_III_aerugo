@@ -335,7 +335,8 @@ impl FieldLight {
 }
 
 /// An effect an area file places at a point: its place, its kind, which of the area's effect files it shows, how far
-/// toward the camera it is drawn and the group that shows or hides it (0: none).
+/// toward the camera it is drawn, the group that shows or hides it (0: none) and (frame-animated pictures) the animation
+/// it starts on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EffectPoint {
     pub place: Placement,
@@ -343,6 +344,8 @@ pub struct EffectPoint {
     pub file: u32,
     pub toward_camera: u32,
     pub group: i32,
+    /// The animation a frame-animated picture starts on.
+    pub animation: u32,
 }
 
 /// An area's effects: the names of its (up to) four effect files, and its effect points.
@@ -378,6 +381,7 @@ pub fn parse_effects(d: &[u8]) -> Result<AreaEffects> {
                 file: u32_at(d, data + 8)?,
                 toward_camera: u32_at(d, data + 0x18)?,
                 group: u32_at(d, data + 0x1C)? as i32,
+                animation: u32_at(d, data + 0x20)?,
             });
         }
     }

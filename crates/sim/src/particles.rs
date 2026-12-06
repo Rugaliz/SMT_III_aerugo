@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::effects::{EffectMesh, cos, cross, normalized_xyz, sin, turn_about};
+use crate::effects::{EffectMesh, color_multiply, cos, cross, normalized_xyz, sin, turn_about};
 use crate::rng::Rng;
 
 /// The particle files' header, and the kinds of effect ported: plain particles (sprites of the effect's size) and
@@ -13,6 +13,25 @@ const HEADER: usize = 16;
 const PLAIN: u32 = 0;
 const PARTICLES: u32 = 1;
 const OWN_SPRITES: u32 = 3;
+/// The Exp header's sprite kinds drawn with a picture of the file's own (its index in the place's picture list): plain
+/// sprites, and sprites cut from the picture frame by frame.
+const PICTURE_SPRITES: u32 = 0;
+const FRAME_SPRITES: u32 = 1;
+/// Frame-animated sprites: a header (where the picture block is, how many animations), animations of 20 bytes (where
+/// their frames are, a colour table, flags, the frame count, the mode word) and frames of 24 bytes.
+const ANIMATION: usize = 20;
+const ANIMATION_FRAME: usize = 24;
+/// Animation flags: the first animation's flags pick what is drawn (none: it alone; else both when 0x40, the second
+/// when 0x80, else the first); the mode word's flags: several animations at once, a colour table, stopping at the end.
+const ANIMATION_PAIR: u32 = 0xC0;
+const ANIMATION_BOTH: u32 = 0x40;
+const ANIMATION_SECOND: u32 = 0x80;
+const MODE_SEVERAL: u32 = 0x1000_0000;
+const MODE_COLORS: u32 = 1;
+const MODE_STOP: u32 = 0x10;
+/// A picture block: its code (at 8 in a 16-byte block) and where its index is.
+const PICTURE_CODE: &[u8; 4] = b"TMX0";
+const PICTURE_INDEX: usize = 15;
 /// Where the particle block starts (plain particles have no sprite header), and offsets in it.
 const SPRITE_HEADER: usize = 16;
 const COLOR_ANIM: usize = 72;
@@ -39,7 +58,15 @@ const ROT: usize = 176;
 const SMOKE: u32 = 1;
 const SPARK: u32 = 2;
 const SPHERE_SPIRAL: u32 = 4;
+const SPIRAL: u32 = 0;
+const SPHERE_SMOKE: u32 = 5;
+const SPARK2: u32 = 7;
+const NOP: u32 = 9;
+const SPHERE_ATOM: u32 = 8;
 const SPARK_OFFSET: u32 = 10;
+/// Sphere-atom particles of type 0 leave the effect's point evenly around an upright circle; of type 1, from random
+/// spots inside the sphere, random ways.
+const ATOM_CIRCLE: u8 = 0;
 /// Spark particles of type 0 fly out from a circle; of type 1, at random, every way from the effect's point; of type 2,
 /// at random, back to it from where their flight would end (type 1 in fixed ways and type 3 are not ported).
 const SPARK_CIRCLE: u8 = 0;
@@ -54,28 +81,29 @@ const DEGREE: f32 = 0.017_453_292;
 const TURN: f32 = 6.283_185_5;
 const SPRITE_COLOR: u32 = 0x8080_8080;
 
-fn u32_at(d: &[u8], o: usize) -> Result<u32> {
+pub(crate) fn u32_at(d: &[u8], o: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(d.get(o..o + 4).context("particle file too short")?.try_into()?))
 }
 
-fn f32_at(d: &[u8], o: usize) -> Result<f32> {
+pub(crate) fn f32_at(d: &[u8], o: usize) -> Result<f32> {
     Ok(f32::from_bits(u32_at(d, o)?))
 }
 
-fn byte_at(d: &[u8], o: usize) -> Result<u8> {
+pub(crate) fn byte_at(d: &[u8], o: usize) -> Result<u8> {
     d.get(o).copied().context("particle file too short")
 }
 
-type M4 = [[f32; 4]; 4];
+pub(crate) type M4 = [[f32; 4]; 4];
 
-const IDENTITY: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+pub(crate) const IDENTITY: M4 =
+    [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
-fn mul(a: &M4, b: &M4) -> M4 {
+pub(crate) fn mul(a: &M4, b: &M4) -> M4 {
     std::array::from_fn(|r| std::array::from_fn(|c| (0..4).map(|k| a[r][k] * b[k][c]).sum()))
 }
 
 /// The original applies its matrices transposed.
-fn apply(m: &M4, v: [f32; 4]) -> [f32; 4] {
+pub(crate) fn apply(m: &M4, v: [f32; 4]) -> [f32; 4] {
     std::array::from_fn(|i| (0..4).map(|j| m[j][i] * v[j]).sum())
 }
 
@@ -85,7 +113,7 @@ fn apply_xyz(m: &M4, v: [f32; 3]) -> [f32; 3] {
 }
 
 /// The rotation matrix of a quaternion.
-fn rotation(q: [f32; 4]) -> M4 {
+pub(crate) fn rotation(q: [f32; 4]) -> M4 {
     let [x, y, z, w] = q;
     [
         [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w), 0.0],
@@ -105,7 +133,7 @@ fn plus_minus(rng: &mut Rng) -> f32 {
 }
 
 /// A random factor between 1 - r and 1.
-fn spread(rng: &mut Rng, r: f32) -> f32 {
+pub(crate) fn spread(rng: &mut Rng, r: f32) -> f32 {
     rng.next_f32() * r + (1.0 - r)
 }
 
@@ -216,11 +244,15 @@ enum Kind {
         accele: f32,
         up_r: f32,
         amplitude_r: f32,
+        /// Sphere smoke: starting anywhere inside a sphere of `radius`, each axis spread by this (else on a flat disc).
+        sphere_r: Option<f32>,
     },
     /// Sparks: from a circle of `radius` (evenly, or at random spots), flying out by `spread` and up at `speed`,
     /// speeding up by `accele` percent a frame and falling by `gravity` hundredths; or (types 1 and 2) every way.
     Spark {
         kind: u8,
+        /// The arc circle sparks spread over (a full turn; Spark2: its angle).
+        arc: f32,
         repeat: bool,
         timing: u32,
         random: bool,
@@ -231,9 +263,28 @@ enum Kind {
         accele: f32,
         speed_r: f32,
     },
+    /// Particles turning about the effect's point on a circle of `simulations` spots, their radius easing from
+    /// `radius` (spread by `radius_r`) toward `radius_e` (spread by `radius_e_r`) over the life, rising by `up` (growing
+    /// by `accele` percent a frame).
+    Spiral {
+        repeat: bool,
+        radius: f32,
+        simulations: u32,
+        up: f32,
+        roll: f32,
+        radius_e: f32,
+        accele: f32,
+        radius_r: f32,
+        radius_e_r: f32,
+    },
+    /// One sprite held at the effect's point in the first colour (set up again every frame).
+    Nop,
     /// Sparks flying out every way from the effect's point (kept as an offset from it, so they follow it when it moves)
     /// at `speed`, speeding up by `accele` percent a frame and falling by `gravity` hundredths.
     SparkOffset { repeat: bool, timing: u32, gravity: f32, speed: f32, accele: f32, speed_r: f32 },
+    /// Particles bouncing inside a sphere around the effect's point at `speed` (growing by `accele` percent a frame);
+    /// the sphere's radius goes from `radius` to `radius_e` over the life once (kept in the first particle).
+    SphereAtom { kind: u8, repeat: bool, timing: u32, radius: f32, radius_e: f32, speed: f32, accele: f32 },
     SphereSpiral {
         axis_random: bool,
         repeat: bool,
@@ -249,9 +300,12 @@ enum Kind {
 impl Kind {
     fn repeats(&self) -> bool {
         match *self {
+            Self::Nop => true,
             Self::Smoke { repeat, .. }
             | Self::Spark { repeat, .. }
             | Self::SparkOffset { repeat, .. }
+            | Self::SphereAtom { repeat, .. }
+            | Self::Spiral { repeat, .. }
             | Self::SphereSpiral { repeat, .. } => repeat,
         }
     }
@@ -269,6 +323,27 @@ struct Particle {
     val: [f32; 4],
 }
 
+/// The picture sprites are drawn with: a general one (by number), one of the place's own pictures (by index in its
+/// list, until resolved to a file), or a picture file.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Picture {
+    General(u32),
+    Own(u32),
+    File { bundle: String, path: String },
+}
+
+/// The index of the first picture block from `from` (16-byte blocks; none: 0).
+fn picture_index(d: &[u8], from: usize) -> u32 {
+    let mut at = from.next_multiple_of(16) + 8;
+    while at + 4 <= d.len() {
+        if &d[at..at + 4] == PICTURE_CODE {
+            return d.get(at - 8 + PICTURE_INDEX).copied().map_or(0, u32::from);
+        }
+        at += 16;
+    }
+    0
+}
+
 /// A sprite to draw: position (original units), size, turn and colour.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Sprite {
@@ -276,15 +351,226 @@ pub struct Sprite {
     pub size: f32,
     pub rot: f32,
     pub color: u32,
+    /// Its frame of the batch's (when it has frames).
+    pub frame: usize,
+}
+
+/// A frame cut from a sprite picture: its half size and how far its centre stands from the sprite's point (both per
+/// unit of the sprite's size), and its corners in the picture (sixteenths of a pixel, from the top left; none: the
+/// whole picture).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SpriteFrame {
+    pub half: [f32; 2],
+    pub offset: [f32; 2],
+    pub corners: Option<[[f32; 2]; 2]>,
+    /// Added to the sprite's turn.
+    pub turn: f32,
+}
+
+/// The frames of an animation drawn on the sprites.
+#[derive(Clone, Debug, PartialEq)]
+struct Animation {
+    frames: Vec<SpriteFrame>,
+}
+
+impl Animation {
+    /// The frame a sprite shows at particle age `age`: the original sets the key to the age, then steps it once.
+    fn frame(&self, age: i32) -> usize {
+        let n = self.frames.len() as i32;
+        let next = age % n + 1;
+        (if next < n { next } else { 0 }) as usize
+    }
+}
+
+/// The animations of frame-animated sprites at `at` (their data's start), and the blend mode they draw with for the
+/// particles' mode.
+/// One animation of frame-animated sprites as the file holds it: its frames, how long each is held, the picture each is
+/// cut from (by number), its colours (when it has a table), its flags and its mode word.
+#[derive(Clone, Debug, PartialEq)]
+struct AnimationData {
+    frames: Vec<SpriteFrame>,
+    waits: Vec<i32>,
+    textures: Vec<u32>,
+    colors: Option<Vec<u32>>,
+    attr: u32,
+    flags: u32,
+}
+
+/// The animations of frame-animated sprites whose data starts at `at`.
+fn read_animations(d: &[u8], at: usize) -> Result<Vec<AnimationData>> {
+    let count = u32_at(d, at + 4)? as usize;
+    ensure!(count > 0, "frame-animated sprites without animations");
+    (0..count)
+        .map(|i| {
+            let o = at + 8 + ANIMATION * i;
+            let [frames_at, colors_at, attr, times, flags] =
+                [u32_at(d, o)?, u32_at(d, o + 4)?, u32_at(d, o + 8)?, u32_at(d, o + 12)?, u32_at(d, o + 16)?];
+            ensure!(times > 0, "an animation without frames");
+            let (mut frames, mut waits, mut textures) = (Vec::new(), Vec::new(), Vec::new());
+            for k in 0..times as usize {
+                let o = at + frames_at as usize + ANIMATION_FRAME * k;
+                let h = |j: usize| -> Result<i16> {
+                    Ok(i16::from_le_bytes([byte_at(d, o + 2 * j)?, byte_at(d, o + 2 * j + 1)?]))
+                };
+                let f = |j: usize| -> Result<f32> { h(j).map(f32::from) };
+                let (sx, sy, cx, cy) = (f(0)?, f(1)?, f(2)?, f(3)?);
+                frames.push(SpriteFrame {
+                    half: [sx * 0.5, sy * 0.5],
+                    offset: [sx * 0.5 - cx, sy * 0.5 - cy],
+                    corners: Some([[f(4)?, f(5)?], [f(6)?, f(7)?]]),
+                    turn: f32_at(d, o + 20)?,
+                });
+                textures.push(h(8)?.max(0) as u32);
+                waits.push(i32::from(h(9)?));
+            }
+            let colors = if flags & MODE_COLORS != 0 {
+                let at = at + colors_at as usize;
+                Some((0..times as usize).map(|k| u32_at(d, at + 4 * k)).collect::<Result<_>>()?)
+            } else {
+                None
+            };
+            Ok(AnimationData { frames, waits, textures, colors, attr, flags })
+        })
+        .collect()
+}
+
+/// The animation particles' frame-animated sprites draw (by the first animation's flags), and the blend mode they draw
+/// with for the particles' mode.
+fn parse_animations(d: &[u8], at: usize, mode: u16) -> Result<(Vec<Animation>, u16)> {
+    let anims = read_animations(d, at)?;
+    let first = &anims[0];
+    ensure!(
+        first.flags & MODE_SEVERAL == 0,
+        "frame-animated sprites of several animations at once are not ported"
+    );
+    let drawn: Vec<usize> = match first.attr {
+        f if f & ANIMATION_PAIR == 0 => vec![0],
+        f if f & ANIMATION_BOTH != 0 => vec![0, 1],
+        f if f & ANIMATION_SECOND != 0 => vec![1],
+        _ => vec![0],
+    };
+    let mut out = Vec::new();
+    for i in drawn {
+        let a = anims.get(i).context("frame-animated sprites missing an animation")?;
+        ensure!(a.colors.is_none(), "frame-animated sprites with colour tables are not ported");
+        // (Stopping ends the whole sprite set at once, not each sprite.)
+        ensure!(a.flags & MODE_STOP == 0, "frame-animated sprites that stop are not ported");
+        out.push(Animation { frames: a.frames.clone() });
+    }
+    ensure!(out.len() == 1, "frame-animated sprites drawing two animations are not ported");
+    // The particles' mode replaces the animation's blend: 2 add, 3 subtract, else alpha.
+    Ok((out, if matches!(mode, 2 | 3) { mode } else { 1 }))
+}
+
+/// A frame-animated picture standing at a point (an effect of its own): its animations, the place's picture its
+/// pictures are counted from, the animation shown, its frame and how long that is still held, and whether it still
+/// runs (an animation may stop at its end).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameBillboard {
+    anims: Vec<AnimationData>,
+    first_picture: u32,
+    number: usize,
+    key: usize,
+    wait: i32,
+    running: bool,
+    pictures: Vec<Picture>,
+}
+
+impl FrameBillboard {
+    /// A frame-animated picture file; it shows animation 0.
+    pub fn parse(d: &[u8]) -> Result<Self> {
+        let anims = read_animations(d, 0)?;
+        let tmxofs = u32_at(d, 0)? as usize;
+        let mut b = Self {
+            anims,
+            first_picture: picture_index(d, tmxofs + 4),
+            number: 0,
+            key: 0,
+            wait: 0,
+            running: true,
+            pictures: Vec::new(),
+        };
+        b.set_number(0)?;
+        Ok(b)
+    }
+
+    /// Show animation `n` from its start (only single animations are ported).
+    pub fn set_number(&mut self, n: usize) -> Result<()> {
+        let a = self.anims.get(n).context("no such animation")?;
+        ensure!(
+            a.flags & MODE_SEVERAL == 0 && a.attr & ANIMATION_PAIR == 0,
+            "frame-animated pictures of several animations are not ported"
+        );
+        (self.number, self.key, self.wait, self.running) = (n, 0, a.waits[0], true);
+        Ok(())
+    }
+
+    pub fn number(&self) -> usize {
+        self.number
+    }
+
+    /// The place's picture list, resolved to files (a frame's picture is its number after the file's first; past the
+    /// list's end, the list's first).
+    pub fn set_pictures(&mut self, pictures: Vec<Picture>) {
+        self.pictures = pictures;
+    }
+
+    /// One tick: the frame steps on (each held for its wait), then the picture is drawn at `pos`.
+    pub fn draw(&mut self, pos: [f32; 3]) -> Option<SpriteBatch> {
+        if !self.running {
+            return None;
+        }
+        let a = &self.anims[self.number];
+        let times = a.frames.len();
+        if self.wait > 0 {
+            self.wait -= 1;
+        } else {
+            self.key += 1;
+            if self.key >= times {
+                if a.flags & MODE_STOP != 0 {
+                    self.running = false;
+                    self.key = times - 1;
+                } else {
+                    self.key = 0;
+                }
+            }
+            self.wait = a.waits[self.key];
+        }
+        let color = a.colors.as_ref().map_or(SPRITE_COLOR, |c| c[self.key]);
+        let mode = if a.flags & 2 != 0 {
+            2
+        } else if a.flags & 4 != 0 {
+            3
+        } else {
+            1
+        };
+        let index = (a.textures[self.key] + self.first_picture) as usize;
+        let picture =
+            self.pictures.get(index).or(self.pictures.first()).cloned().unwrap_or(Picture::Own(index as u32));
+        Some(SpriteBatch {
+            picture,
+            mode,
+            sprites: vec![Sprite {
+                pos,
+                size: 1.0,
+                rot: 0.0,
+                color: color_multiply(SPRITE_COLOR, color),
+                frame: 0,
+            }],
+            frames: vec![a.frames[self.key]],
+        })
+    }
 }
 
 /// The sprites of one effect this tick: the general sprite picture they use, their blend mode (1 alpha, 2 add, 3
 /// subtract) and the sprites.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpriteBatch {
-    pub picture: u32,
+    pub picture: Picture,
     pub mode: u16,
     pub sprites: Vec<Sprite>,
+    /// Frames cut from the picture (none: the whole picture).
+    pub frames: Vec<SpriteFrame>,
 }
 
 /// The ribbon one particle leaves: its points, as pairs either side of where it was (newest first), their colours,
@@ -305,13 +591,42 @@ struct Ribbons {
     lists: Vec<RibbonList>,
 }
 
+/// A strip of point pairs (a ribbon or a polygon ring) as a mesh: quads between pairs, each point's colour (rgb a
+/// 255th, alpha a 128th) times the list's colour (128 is one; its alpha times `alpha_ratio` when that is not 0);
+/// nothing when it has no quad or the list's colour has no alpha.
+pub(crate) fn strip_mesh(
+    points: &[[f32; 3]],
+    colors: &[u32],
+    color: u32,
+    mode: u16,
+    alpha_ratio: f32,
+) -> Option<EffectMesh> {
+    let faces = points.len().saturating_sub(2) / 2;
+    if points.is_empty() || color < 0x100_0000 || faces == 0 {
+        return None;
+    }
+    let mut blend = to_float(color);
+    if alpha_ratio != 0.0 {
+        blend[3] *= alpha_ratio;
+    }
+    let colors = colors[..points.len()]
+        .iter()
+        .map(|&c| {
+            let rgb = |i: usize| (c >> (8 * i) & 0xFF) as f32 * 0.003_921_569 * blend[i];
+            [rgb(0), rgb(1), rgb(2), ((c >> 24) as f32 * 0.007_812_5 * blend[3]).min(1.0)]
+        })
+        .collect();
+    let indices = (0..faces as u32).flat_map(|f| RIBBON_FACE.map(|i| i + 2 * f)).collect();
+    Some(EffectMesh { material: mode, positions: points.to_vec(), colors, indices })
+}
+
 /// Colour bytes as fractions (128 is one).
-fn to_float(c: u32) -> [f32; 4] {
+pub(crate) fn to_float(c: u32) -> [f32; 4] {
     std::array::from_fn(|i| (c >> (8 * i) & 0xFF) as f32 * 0.007_812_5)
 }
 
 /// Fractions back to bytes (128 is one; cut down to a byte).
-fn to_bytes(v: [f32; 4]) -> u32 {
+pub(crate) fn to_bytes(v: [f32; 4]) -> u32 {
     (0..4).fold(0, |out, i| out | (((v[i] * 128.0) as i32 as u32) & 0xFF) << (8 * i))
 }
 
@@ -369,25 +684,13 @@ impl Ribbons {
     /// The ribbons as meshes.
     fn draw(&self, out: &mut Vec<EffectMesh>) {
         for l in &self.lists {
-            let faces = l.count.saturating_sub(2) / 2;
-            if l.count == 0 || l.color < 0x100_0000 || faces == 0 {
-                continue;
-            }
-            let blend = to_float(l.color);
-            let colors = l.colors[..l.count]
-                .iter()
-                .map(|&c| {
-                    let rgb = |i: usize| (c >> (8 * i) & 0xFF) as f32 * 0.003_921_569 * blend[i];
-                    [rgb(0), rgb(1), rgb(2), ((c >> 24) as f32 * 0.007_812_5 * blend[3]).min(1.0)]
-                })
-                .collect();
-            let indices = (0..faces as u32).flat_map(|f| RIBBON_FACE.map(|i| i + 2 * f)).collect();
-            out.push(EffectMesh {
-                material: self.mode,
-                positions: l.points[..l.count].to_vec(),
-                colors,
-                indices,
-            });
+            out.extend(strip_mesh(
+                &l.points[..l.count.min(l.points.len())],
+                &l.colors,
+                l.color,
+                self.mode,
+                0.0,
+            ));
         }
     }
 }
@@ -402,8 +705,9 @@ pub struct ParticleEffect {
     pos: [f32; 3],
     scale: [f32; 2],
     frame: i32,
-    picture: u32,
+    picture: Picture,
     mode: u16,
+    animation: Option<Animation>,
     color: ColorAnim,
     scl: f32,
     rot_s: f32,
@@ -418,20 +722,30 @@ pub struct ParticleEffect {
     particles: Vec<Particle>,
 }
 
+impl Default for Picture {
+    fn default() -> Self {
+        Self::General(0)
+    }
+}
+
 impl ParticleEffect {
     /// A particle file (its own bytes).
     pub fn parse(d: &[u8]) -> Result<Self> {
         let (major, minor) = (u32_at(d, 0)?, u32_at(d, 4)?);
         ensure!(matches!(major, PLAIN | PARTICLES), "particle files of major kind {major} are not ported");
         let plain = major == PLAIN;
-        if !plain {
-            let (kind, size) = (u32_at(d, HEADER)?, u32_at(d, HEADER + 4)?);
-            ensure!(
-                kind == OWN_SPRITES && size == 0,
-                "particle effects of kind {kind} (size {size}) are not ported"
-            );
-        }
-        let b = if plain { HEADER } else { HEADER + SPRITE_HEADER };
+        // Exp files: sprites of the general pictures (kind 3, no data) or with a picture of their own (its data first).
+        let (b, own) = if plain {
+            (HEADER, None)
+        } else {
+            let (kind, size) = (u32_at(d, HEADER)?, u32_at(d, HEADER + 4)? as usize);
+            let at = HEADER + SPRITE_HEADER;
+            match (kind, size) {
+                (OWN_SPRITES, 0) => (at, None),
+                (PICTURE_SPRITES | FRAME_SPRITES, _) => (at + size, Some(picture_index(d, at))),
+                _ => bail!("particle effects of kind {kind} (size {size}) are not ported"),
+            }
+        };
         let number = u32_at(d, b + 32)? as usize;
         let frame = u32_at(d, b + 36)? as i32;
         let mut color = ColorAnim::parse(d, b + COLOR_ANIM)?;
@@ -455,6 +769,20 @@ impl ParticleEffect {
                 accele: f(5)?,
                 up_r: f(6)?,
                 amplitude_r: f(7)?,
+                sphere_r: None,
+            },
+            SPHERE_SMOKE => Kind::Smoke {
+                repeat: byte_at(d, s)? != 0,
+                timing: u32_at(d, s + 4)?,
+                radius: f(0)?,
+                up: f(1)?,
+                angle: f(2)?,
+                amplitude: f(3)?,
+                amplitude_s: f(4)?,
+                accele: f(5)?,
+                up_r: f(6)?,
+                amplitude_r: f(7)?,
+                sphere_r: Some(f(8)?),
             },
             SPARK => {
                 let (kind, random) = (byte_at(d, s)?, byte_at(d, s + 8)? != 0);
@@ -464,6 +792,7 @@ impl ParticleEffect {
                 );
                 Kind::Spark {
                     kind,
+                    arc: TURN,
                     repeat: byte_at(d, s + 1)? != 0,
                     timing: u32_at(d, s + 4)?,
                     random,
@@ -490,6 +819,45 @@ impl ParticleEffect {
                     speed_r: f32_at(d, s + 32)?,
                 }
             }
+            SPARK2 => {
+                // Only type 0 sets its sparks up (along an arc); the angle is in degrees outside battles.
+                let kind = byte_at(d, s)?;
+                ensure!(kind == SPARK_CIRCLE, "spark2 particles of type {kind} are not ported");
+                Kind::Spark {
+                    kind,
+                    arc: f32_at(d, s + 36)? * DEGREE,
+                    repeat: byte_at(d, s + 1)? != 0,
+                    timing: u32_at(d, s + 4)?,
+                    random: false,
+                    radius: f32_at(d, s + 12)?,
+                    spread: f32_at(d, s + 16)?,
+                    gravity: f32_at(d, s + 20)?,
+                    speed: f32_at(d, s + 24)?,
+                    accele: f32_at(d, s + 28)?,
+                    speed_r: f32_at(d, s + 32)?,
+                }
+            }
+            SPIRAL => Kind::Spiral {
+                repeat: byte_at(d, s + 1)? != 0,
+                radius: f32_at(d, s + 8)?,
+                simulations: u32_at(d, s + 12)?.max(1),
+                up: f32_at(d, s + 16)?,
+                roll: f32_at(d, s + 20)?,
+                radius_e: f32_at(d, s + 24)?,
+                accele: f32_at(d, s + 28)?,
+                radius_r: f32_at(d, s + 32)?,
+                radius_e_r: f32_at(d, s + 36)?,
+            },
+            NOP => Kind::Nop,
+            SPHERE_ATOM => Kind::SphereAtom {
+                kind: byte_at(d, s)?,
+                repeat: byte_at(d, s + 1)? != 0,
+                timing: u32_at(d, s + 4)?,
+                radius: f(0)?,
+                radius_e: f(1)?,
+                speed: f(2)?,
+                accele: f(3)?,
+            },
             SPHERE_SPIRAL => Kind::SphereSpiral {
                 axis_random: byte_at(d, s)? == 1,
                 repeat: byte_at(d, s + 1)? != 0,
@@ -515,6 +883,17 @@ impl ParticleEffect {
         };
         let scale = [f32_at(d, b + 16)?, f32_at(d, b + 20)?];
         ensure!(!plain || scale[0] == scale[1], "plain particles of unequal sides are not ported");
+        let mode = u16::from_le_bytes([byte_at(d, b + 44)?, byte_at(d, b + 45)?]);
+        let (animation, mode) = if !plain && u32_at(d, HEADER)? == FRAME_SPRITES {
+            let (mut a, mode) = parse_animations(d, HEADER + SPRITE_HEADER, mode)?;
+            (a.pop(), mode)
+        } else {
+            (None, mode)
+        };
+        // A Nop effect grows nothing (its expansion is set to its size) and shows only its first particle.
+        let nop = kind == Kind::Nop;
+        // A sphere atom keeps its sphere's radius in the first particle (every particle starts with it).
+        let sphere_radius = if let Kind::SphereAtom { radius, .. } = kind { radius } else { 0.0 };
         let mut file_rot = IDENTITY;
         for (r, row) in file_rot.iter_mut().enumerate() {
             for (c, v) in row.iter_mut().enumerate() {
@@ -528,10 +907,11 @@ impl ParticleEffect {
             pos: [f32_at(d, b)?, f32_at(d, b + 4)?, f32_at(d, b + 8)?],
             scale,
             frame,
-            picture: u32_at(d, b + 40)?,
-            mode: u16::from_le_bytes([byte_at(d, b + 44)?, byte_at(d, b + 45)?]),
+            picture: own.map_or(Picture::General(u32_at(d, b + 40)?), Picture::Own),
+            mode,
+            animation,
             color,
-            scl: f32_at(d, b + EXPANSION)?,
+            scl: if nop { scale[0] } else { f32_at(d, b + EXPANSION)? },
             rot_s: f32_at(d, b + EXPANSION + 4)?,
             scl_r: f32_at(d, b + EXPANSION + 8)?,
             rot_r: f32_at(d, b + EXPANSION + 12)?,
@@ -541,8 +921,43 @@ impl ParticleEffect {
             file_rot,
             abgr: SPRITE_COLOR,
             running: true,
-            particles: vec![Particle { frame: WAITING, ..Default::default() }; number],
+            particles: (0..number)
+                .map(|n| Particle {
+                    // A Nop effect's other particles are never shown.
+                    frame: if nop && n > 0 { i32::MIN } else { WAITING },
+                    val: [0.0, sphere_radius, 0.0, 0.0],
+                    ..Default::default()
+                })
+                .collect(),
         })
+    }
+
+    /// A Nop effect's frame: its one sprite is set up again whenever its age is 0 (from the second frame on, every
+    /// frame), stands at the effect's point and stays alive (the life follows its age).
+    fn step_nop(&mut self, rng: &mut Rng) {
+        let (pos, scale, scl_r, rot_r, abgr) = (self.pos, self.scale[0], self.scl_r, self.rot_r, self.abgr);
+        let color = self.color.alpha << 24 | self.color.colors[0];
+        let Some(p) = self.particles.first_mut() else { return };
+        if p.frame == WAITING || p.frame == 0 {
+            p.frame = -1;
+            p.scale = spread(rng, scl_r) * scale;
+            p.rot = if rot_r != 0.0 { spread(rng, rot_r) * TURN } else { 0.0 };
+        }
+        p.pos = pos;
+        let age = p.frame;
+        p.frame = age + 1;
+        self.frame = age + 2;
+        let (c, e) = (to_float(color), to_float(abgr));
+        p.color = to_bytes(std::array::from_fn(|i| c[i] * e[i]));
+    }
+
+    /// The index of the place's picture the sprites use, while not yet resolved to a file.
+    pub fn own_picture(&self) -> Option<u32> {
+        if let Picture::Own(i) = self.picture { Some(i) } else { None }
+    }
+
+    pub fn set_picture(&mut self, picture: Picture) {
+        self.picture = picture;
     }
 
     /// Where the effect stands: position and rotation (a quaternion, as the original stores it).
@@ -557,12 +972,18 @@ impl ParticleEffect {
         let count = self.particles.len();
         let p = &mut self.particles[n];
         match self.kind {
-            Kind::Smoke { radius, up, amplitude, up_r, amplitude_r, timing, .. } => {
-                let r = plus_minus(rng) * radius;
-                let x = plus_minus(rng);
-                let z = plus_minus(rng);
-                let v = normalized_xyz([x, 0.0, z]);
-                let at = apply(&rot, [v[0] * r, 0.0, v[2] * r, 0.0]);
+            Kind::Smoke { radius, up, amplitude, up_r, amplitude_r, timing, sphere_r, .. } => {
+                let at = if let Some(sr) = sphere_r {
+                    let v = normalized_xyz(std::array::from_fn(|_| plus_minus(rng)));
+                    let at: [f32; 3] = std::array::from_fn(|i| spread(rng, sr) * radius * v[i]);
+                    apply(&rot, [at[0], at[1], at[2], 0.0])
+                } else {
+                    let r = plus_minus(rng) * radius;
+                    let x = plus_minus(rng);
+                    let z = plus_minus(rng);
+                    let v = normalized_xyz([x, 0.0, z]);
+                    apply(&rot, [v[0] * r, 0.0, v[2] * r, 0.0])
+                };
                 p.pos = std::array::from_fn(|i| at[i] + base[i]);
                 let x = plus_minus(rng);
                 let z = plus_minus(rng);
@@ -570,7 +991,9 @@ impl ParticleEffect {
                 let a = amplitude * spread(rng, amplitude_r);
                 p.val = [a, 0.0, 0.0, up * spread(rng, up_r)];
                 p.color = 0;
-                p.frame = -((order.next_u32() % (timing + 1)) as i32);
+                // Sphere smoke waits one frame longer.
+                let wait = (order.next_u32() % (timing + 1)) as i32;
+                p.frame = if sphere_r.is_some() { -1 - wait } else { -wait };
             }
             Kind::Spark { kind: SPARK_EVERY_WAY_IN, gravity, speed, speed_r, timing, .. } => {
                 // From the effect's point, a random way with its height turned over (not turned with the effect).
@@ -603,7 +1026,7 @@ impl ParticleEffect {
                 p.frame = -((order.next_u32() % (timing + 1)) as i32);
                 p.color = 0;
             }
-            Kind::Spark { random, radius, spread: out, gravity, speed, speed_r, timing, .. } => {
+            Kind::Spark { random, arc, radius, spread: out, gravity, speed, speed_r, timing, .. } => {
                 let fall = gravity / 100.0;
                 let (at, dir, fall) = if random {
                     let x = plus_minus(rng);
@@ -616,7 +1039,7 @@ impl ParticleEffect {
                     let k = speed * spread(rng, speed_r);
                     (at, v.map(|c| c * k), spread(rng, 0.5) * fall)
                 } else {
-                    let a = TURN / count as f32 * n as f32;
+                    let a = arc / count as f32 * n as f32;
                     let (c, s) = (cos(a), sin(a));
                     let dir = [c * out * speed, (1.0 - out) * -speed, s * out * speed];
                     ([c * radius, 0.0, s * radius], dir, fall)
@@ -638,6 +1061,35 @@ impl ParticleEffect {
                 let k = speed * spread(rng, speed_r);
                 p.dir = normalized_xyz([x, y, z]).map(|v| v * k);
                 p.frame = -((order.next_u32() % (timing + 1)) as i32);
+                p.color = 0;
+            }
+            Kind::Spiral { radius, simulations, up, radius_e, radius_r, radius_e_r, .. } => {
+                // No wait: it starts at once, at its spot on the circle.
+                p.frame = 0;
+                p.color = 0;
+                let k = n as u32 % simulations;
+                let a = if k == 0 { 0.0 } else { TURN / simulations as f32 * k as f32 };
+                let r = spread(rng, radius_r) * radius;
+                p.dir = [spread(rng, radius_e_r) * radius_e, 0.0, 0.0];
+                p.val = [a, r, up, 0.0];
+                let at = apply(&rot, [cos(a) * radius, 0.0, sin(a) * radius, 0.0]);
+                p.pos = std::array::from_fn(|i| at[i] + base[i]);
+            }
+            Kind::Nop => {}
+            Kind::SphereAtom { kind, radius, speed, timing, .. } => {
+                if kind == ATOM_CIRCLE {
+                    p.pos = base;
+                    let a = TURN / count as f32 * n as f32;
+                    p.dir = normalized_xyz([cos(a), sin(a), 0.0]);
+                } else {
+                    let v = normalized_xyz(std::array::from_fn(|_| plus_minus(rng)));
+                    let at: [f32; 3] = std::array::from_fn(|i| rng.next_f32() * radius * v[i]);
+                    let at = apply(&rot, [at[0], at[1], at[2], 0.0]);
+                    p.pos = std::array::from_fn(|i| at[i] + base[i]);
+                    p.dir = normalized_xyz(std::array::from_fn(|_| plus_minus(rng)));
+                }
+                p.frame = -((order.next_u32() % (timing + 1)) as i32);
+                p.val[0] = speed;
                 p.color = 0;
             }
             Kind::SphereSpiral { axis_random, radius, radius_r, radius_e, radius_e_r, timing, .. } => {
@@ -667,7 +1119,23 @@ impl ParticleEffect {
     /// One frame of the particles' own motion. A particle past its life starts again if the effect repeats, else stays
     /// done; the effect stops on a frame that finds every particle done.
     fn step(&mut self, rng: &mut Rng, order: &mut Rng, look: [f32; 3]) {
+        if self.kind == Kind::Nop {
+            self.step_nop(rng);
+            return;
+        }
         let (life, repeat) = (self.frame, self.kind.repeats());
+        // A sphere atom's radius moves toward its end, by an even step a frame, stopping there.
+        if let Kind::SphereAtom { radius, radius_e, .. } = self.kind
+            && let Some(first) = self.particles.first_mut()
+        {
+            let (step, now) = ((radius_e - radius) / life as f32, first.val[1]);
+            if step >= 0.0 && now < radius_e {
+                first.val[1] = (now + step).min(radius_e);
+            } else if step < 0.0 && now > radius_e {
+                first.val[1] = (now + step).max(radius_e);
+            }
+        }
+        let atom_radius = self.particles.first().map_or(0.0, |p| p.val[1]);
         let mut done = 0;
         for n in 0..self.particles.len() {
             if self.particles[n].frame == WAITING {
@@ -705,6 +1173,30 @@ impl ParticleEffect {
                         p.dir[1] += p.val[3];
                         (0..3).for_each(|i| p.val[i] += p.dir[i]);
                         p.pos = std::array::from_fn(|i| base[i] + p.val[i]);
+                    }
+                    Kind::Spiral { radius, roll, accele, .. } => {
+                        p.val[0] += roll * DEGREE;
+                        p.val[1] = (p.val[1] + (p.dir[0] - radius) / life as f32).max(0.0);
+                        p.val[3] += p.val[2];
+                        let (a, r) = (p.val[0], p.val[1]);
+                        let off = apply(&rot, [cos(a) * r, p.val[3], sin(a) * r, 0.0]);
+                        p.pos = std::array::from_fn(|i| base[i] + off[i]);
+                        p.val[2] *= accele / 100.0 + 1.0;
+                    }
+                    Kind::Nop => {}
+                    Kind::SphereAtom { accele, .. } => {
+                        let speed = p.val[0];
+                        (0..3).for_each(|i| p.pos[i] += p.dir[i] * speed);
+                        p.val[0] = speed * (accele / 100.0 + 1.0);
+                        // Out of the sphere: bounce off its wall and stand on it.
+                        let out: [f32; 3] = std::array::from_fn(|i| p.pos[i] - base[i]);
+                        if length(out) > atom_radius {
+                            let way = normalized_xyz(out);
+                            let inward = normalized_xyz(out.map(|v| -v));
+                            let t = 2.0 * (0..3).map(|i| inward[i] * -p.dir[i]).sum::<f32>();
+                            p.dir = normalized_xyz(std::array::from_fn(|i| inward[i] * t + p.dir[i]));
+                            p.pos = std::array::from_fn(|i| base[i] + way[i] * atom_radius);
+                        }
                     }
                     Kind::SphereSpiral { roll, .. } => {
                         let r = p.val[3] + length(p.dir);
@@ -770,11 +1262,22 @@ impl ParticleEffect {
         } else {
             self.step(rng, order, look);
         }
-        let mut batch = SpriteBatch { picture: self.picture, mode: self.mode, sprites: Vec::new() };
+        let frames = self.animation.as_ref().map_or_else(Vec::new, |a| a.frames.clone());
+        let mut batch =
+            SpriteBatch { picture: self.picture.clone(), mode: self.mode, sprites: Vec::new(), frames };
+        let anim = self.animation.clone();
+        let frame_of = |age: i32| anim.as_ref().map_or(0, |a| a.frame(age));
         if self.plain {
             // Plain particles: the effect's size, unturned.
             for p in self.particles.iter().filter(|p| (0..self.frame).contains(&p.frame)) {
-                batch.sprites.push(Sprite { pos: p.pos, size: self.scale[0], rot: 0.0, color: p.color });
+                let frame = frame_of(p.frame);
+                batch.sprites.push(Sprite {
+                    pos: p.pos,
+                    size: self.scale[0],
+                    rot: 0.0,
+                    color: p.color,
+                    frame,
+                });
             }
             if let Some(r) = &self.ribbons {
                 r.draw(meshes);
@@ -787,7 +1290,8 @@ impl ParticleEffect {
         let mut sign = 1.0;
         for p in &mut self.particles {
             if (0..self.frame).contains(&p.frame) {
-                batch.sprites.push(Sprite { pos: p.pos, size: p.scale, rot: p.rot, color: p.color });
+                let frame = frame_of(p.frame);
+                batch.sprites.push(Sprite { pos: p.pos, size: p.scale, rot: p.rot, color: p.color, frame });
                 p.scale = (p.scale + growth).max(0.0);
                 p.rot += sign * spin;
             }
@@ -816,6 +1320,79 @@ mod tests {
         assert_eq!(c.at(50), 0x2000_0000 | 0x64_2300);
         assert_eq!(c.at(98), 0x1000_0000 | 0x64_2300);
         assert_eq!(c.at(101), 0);
+    }
+
+    /// `sparks()` turned into kind `minor` with the settings `values` (offset, value) after zeroed ones.
+    fn kind_file(minor: u32, values: &[(usize, f32)]) -> Vec<u8> {
+        let mut d = sparks();
+        d[4..8].copy_from_slice(&minor.to_le_bytes());
+        let s = HEADER + SPRITE_HEADER + 336;
+        d.resize(s + 48, 0);
+        d[s..s + 48].fill(0);
+        for &(o, v) in values {
+            d[s + o..s + o + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+        }
+        d
+    }
+
+    #[test]
+    fn nop_effects_hold_one_sprite_at_their_point() {
+        let mut e = ParticleEffect::parse(&kind_file(NOP, &[])).unwrap();
+        e.place([1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0]);
+        let (mut rng, mut order) = (Rng::seeded(1), Rng::seeded(2));
+        for _ in 0..5 {
+            let b = e.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut Vec::new()).unwrap();
+            assert_eq!(b.sprites.len(), 1);
+            assert_eq!(b.sprites[0].pos, [1.0, 2.0, 3.0]);
+            // The first colour (0x80808080 less its alpha byte) with the animation's alpha 0, times the effect's grey.
+            assert_eq!(b.sprites[0].color, 0x0080_8080);
+        }
+    }
+
+    #[test]
+    fn spirals_turn_about_the_point_and_sparks2_spread_over_an_arc() {
+        // Spiral: radius 10 easing to 0 over the life of 3, 4 spots, turning 90 degrees a frame, not rising.
+        let d = kind_file(SPIRAL, &[(8, 10.0), (20, 90.0)]);
+        let mut d = d;
+        d[HEADER + SPRITE_HEADER + 336 + 12..][..4].copy_from_slice(&4u32.to_le_bytes());
+        let mut e = ParticleEffect::parse(&d).unwrap();
+        e.place([0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+        let (mut rng, mut order) = (Rng::seeded(1), Rng::seeded(2));
+        e.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut Vec::new()).unwrap();
+        // Particle 1 started a quarter turn round and turned another quarter: half a turn, at radius 10 - 10/3.
+        let p = e.particles[1].pos;
+        assert!((p[0] + 20.0 / 3.0).abs() < 1e-3 && p[2].abs() < 1e-3, "{p:?}");
+        // Spark2: four sparks over a 90-degree arc, a quarter of it apart.
+        let d = kind_file(SPARK2, &[(12, 10.0), (24, 1.0), (36, 90.0)]);
+        let mut e = ParticleEffect::parse(&d).unwrap();
+        e.place([0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+        e.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut Vec::new()).unwrap();
+        let a = e.particles[1].pos;
+        let want = 22.5f32.to_radians();
+        assert!((a[2].atan2(a[0]) - want).abs() < 1e-2, "{a:?}");
+    }
+
+    #[test]
+    fn frame_pictures_hold_frames_for_their_wait_and_may_stop() {
+        // Header (no picture block), one animation of two frames (held 1 and 0 ticks) that stops at its end.
+        let mut d = vec![0u8; 28 + 2 * ANIMATION_FRAME];
+        let put = |d: &mut Vec<u8>, o: usize, v: u32| d[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        put(&mut d, 4, 1);
+        for (k, v) in [28, 0, 0, 2, MODE_STOP].into_iter().enumerate() {
+            put(&mut d, 8 + 4 * k, v);
+        }
+        d[28 + 18] = 1;
+        let mut b = FrameBillboard::parse(&d).unwrap();
+        let key = |b: &mut FrameBillboard| b.draw([0.0; 3]).map(|_| b.key);
+        assert_eq!([key(&mut b), key(&mut b), key(&mut b), key(&mut b)], [Some(0), Some(1), Some(1), None]);
+    }
+
+    #[test]
+    fn animation_frames_follow_the_age_one_step_on() {
+        let a = Animation { frames: vec![SpriteFrame::default(); 4] };
+        assert_eq!([0, 1, 2, 3, 4, 7].map(|age| a.frame(age)), [1, 2, 3, 0, 1, 0]);
+        let one = Animation { frames: vec![SpriteFrame::default()] };
+        assert_eq!(one.frame(9), 0);
     }
 
     #[test]
@@ -855,6 +1432,61 @@ mod tests {
             put(&mut d, s + o, v.to_bits());
         }
         d
+    }
+
+    #[test]
+    fn sphere_smoke_starts_inside_a_sphere_and_waits_a_frame_longer() {
+        let mut d = sparks();
+        d[4..8].copy_from_slice(&SPHERE_SMOKE.to_le_bytes());
+        let s = HEADER + SPRITE_HEADER + 336;
+        d.resize(s + 44, 0);
+        d[s..s + 44].fill(0);
+        // Radius 50, rising 2 a frame, no sway; the radius spread 0.5.
+        for (o, v) in [(8, 50.0f32), (12, -2.0), (40, 0.5)] {
+            d[s + o..s + o + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+        }
+        let mut e = ParticleEffect::parse(&d).unwrap();
+        e.place([0.0, -100.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
+        let (mut rng, mut order) = (Rng::seeded(1), Rng::seeded(2));
+        // Timing 0: every particle waits exactly one frame, so nothing moves yet.
+        e.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut Vec::new()).unwrap();
+        assert!(e.particles.iter().all(|p| p.frame == 0));
+        let start: Vec<[f32; 3]> = e.particles.iter().map(|p| p.pos).collect();
+        assert!(start.iter().any(|p| p[1] != -100.0));
+        assert!(start.iter().all(|p| length([p[0], p[1] + 100.0, p[2]]) <= 50.0));
+        e.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut Vec::new()).unwrap();
+        for (p, s) in e.particles.iter().zip(&start) {
+            assert!((p.pos[1] - (s[1] - 2.0)).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn sphere_atoms_bounce_inside_a_shrinking_sphere() {
+        let mut d = sparks();
+        d[4..8].copy_from_slice(&SPHERE_ATOM.to_le_bytes());
+        let s = HEADER + SPRITE_HEADER + 336;
+        d[s..s + 24].fill(0);
+        for (o, v) in [(8, 10.0f32), (12, 0.0), (16, 6.0)] {
+            d[s + o..s + o + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+        }
+        let mut e = ParticleEffect::parse(&d).unwrap();
+        e.place([0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+        let (mut rng, mut order) = (Rng::seeded(1), Rng::seeded(2));
+        e.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut Vec::new()).unwrap();
+        // The radius steps from 10 toward 0 over the life of 3; a particle that went past it stands on it, bounced
+        // back (each leaves the centre on an upright circle).
+        let r = 10.0 - 10.0 / 3.0;
+        assert!((e.particles[0].val[1] - r).abs() < 1e-4);
+        for p in &e.particles {
+            assert!((length(p.pos) - 6.0).abs() < 1e-4 && p.pos[2] == 0.0, "{:?}", p.pos);
+        }
+        e.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut Vec::new()).unwrap();
+        let r = r - 10.0 / 3.0;
+        for p in &e.particles {
+            assert!((length(p.pos) - r).abs() < 1e-3, "{:?}", p.pos);
+            // Bounced: heading back in.
+            assert!((0..3).map(|i| p.pos[i] * p.dir[i]).sum::<f32>() < 0.0);
+        }
     }
 
     #[test]

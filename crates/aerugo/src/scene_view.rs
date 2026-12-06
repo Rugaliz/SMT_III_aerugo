@@ -15,6 +15,7 @@ use aerugo_scene::generated::{
 use aerugo_scene::math::{Mat4, quat_euler, quat_mul, quat_y};
 use aerugo_scene::model::TextureRef;
 use aerugo_scene::{Material, Model, ModelInstance};
+use aerugo_sim::particles::{Picture, SpriteFrame};
 use aerugo_sim::scene::{self, FieldModel, SceneState, SceneView, Shadow, Unit};
 use aerugo_sim::sky::{self, FilterColors};
 use aerugo_unity::{ObjRef, Texture2D, TextureFormat};
@@ -87,7 +88,7 @@ pub struct SceneScreen {
     distortion: Option<TextureId>,
     ripple_wave: Option<TextureId>,
     /// The general sprite pictures by number: texture and size.
-    pictures: HashMap<u32, Option<(TextureId, [u32; 2])>>,
+    pictures: HashMap<Picture, Option<(TextureId, [u32; 2])>>,
     /// The sky filter rows loaded last.
     /// The sky filters' colours, read once.
     sky: Option<Vec<FilterColors>>,
@@ -678,57 +679,74 @@ fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
 const VERTEX_COLOR_MODE: f32 = 2.0;
 
 impl SceneScreen {
-    /// A general sprite picture and its size.
-    fn picture(&mut self, gfx: &mut Gfx, n: u32) -> Option<(TextureId, [u32; 2])> {
-        if let Some(p) = self.pictures.get(&n) {
+    /// A sprite picture (a general one, or a picture file) and its size.
+    fn picture(&mut self, gfx: &mut Gfx, picture: &Picture) -> Option<(TextureId, [u32; 2])> {
+        if let Some(p) = self.pictures.get(picture) {
             return *p;
         }
-        let name = GENERAL_PICTURES.get(n as usize);
-        let p = name.and_then(|name| {
+        let file = match picture {
+            Picture::General(n) => {
+                GENERAL_PICTURES.get(*n as usize).map(|n| ("bill".to_owned(), format!("dds3data/bill/{n}")))
+            }
+            Picture::File { bundle, path } => Some((bundle.clone(), path.clone())),
+            Picture::Own(_) => None,
+        };
+        let p = file.and_then(|(bundle, path)| {
             let mut assets = self.assets.borrow_mut();
-            let r = assets.find_file("bill", &format!("dds3data/bill/{name}"), "tga")?;
+            let r = assets.find_file(&bundle, &path, "tga")?;
             let t = assets
-                .bundle("bill")
+                .bundle(&bundle)
                 .and_then(|b| b.texture2d(r))
-                .inspect_err(|e| log::error!("{name}: {e:#}"))
+                .inspect_err(|e| log::error!("{path}: {e:#}"))
                 .ok()?;
             let id = gfx.upload_scene_texture(&t, Sampling { wrap: t.wrap, point: t.point });
-            id.inspect_err(|e| log::error!("{name}: {e:#}")).ok().map(|id| (id, [t.width, t.height]))
+            id.inspect_err(|e| log::error!("{path}: {e:#}")).ok().map(|id| (id, [t.width, t.height]))
         });
         if p.is_none() {
-            log::warn!("sprite picture {n} is missing");
+            log::warn!("sprite picture {picture:?} is missing");
         }
-        self.pictures.insert(n, p);
+        self.pictures.insert(picture.clone(), p);
         p
     }
 
     /// The particles' sprites: quads facing the camera, turned by each sprite's turn, in their picture's size.
     fn add_sprites(&mut self, gfx: &mut Gfx, b: &mut Builder, scene: &SceneState) {
         for batch in &scene.sprite_batches {
-            let Some((texture, [w, h])) = self.picture(gfx, batch.picture) else { continue };
+            let Some((texture, [w, h])) = self.picture(gfx, &batch.picture) else { continue };
             let material = batch.mode + TEXTURED_MATERIALS;
             let Some(&(src, dst, op, depth_write, queue)) = EFFECT_MATERIALS.get(usize::from(material))
             else {
                 log::warn!("sprite mode {} is not ported", batch.mode);
                 continue;
             };
-            let half = [(w >> 1) as f32 * PICTURE_SCALE, (h >> 1) as f32 * PICTURE_SCALE];
+            // The whole picture, or the sprite's frame cut from it (its corners in sixteenths of a pixel).
+            let whole = SpriteFrame {
+                half: [(w >> 1) as f32 * PICTURE_SCALE, (h >> 1) as f32 * PICTURE_SCALE],
+                ..SpriteFrame::default()
+            };
+            let (pw, ph) = (w as f32 * 16.0, h as f32 * 16.0);
             let base = b.frame.vertices.len() as u32;
             let mut indices = Vec::new();
             let mut centre = [0.0; 3];
             for (k, s) in batch.sprites.iter().enumerate() {
-                let (z, c) = (scene::sin(s.rot * 0.5), scene::cos(s.rot * 0.5));
+                let f = batch.frames.get(s.frame).copied().unwrap_or(whole);
+                let (half, offset) = (f.half, f.offset);
+                let [[u0, v0], [u1, v1]] = f.corners.unwrap_or([[0.0, 0.0], [pw, ph]]);
+                let (u0, u1, v0, v1) = (u0 / pw, u1 / pw, 1.0 - v0 / ph, 1.0 - v1 / ph);
+                let rot = s.rot + f.turn;
+                let (z, c) = (scene::sin(rot * 0.5), scene::cos(rot * 0.5));
                 let (m00, m01, m10) = (1.0 - 2.0 * z * z, -2.0 * z * c, 2.0 * z * c);
                 let at = place(s.pos);
                 let color = std::array::from_fn(|i| (s.color >> (8 * i) & 0xFF) as f32 / 128.0);
                 let corners = [
-                    ([-1.0, -1.0], [0.0, 1.0]),
-                    ([1.0, -1.0], [1.0, 1.0]),
-                    ([1.0, 1.0], [1.0, 0.0]),
-                    ([-1.0, 1.0], [0.0, 0.0]),
+                    ([-1.0, -1.0], [u0, v0]),
+                    ([1.0, -1.0], [u1, v0]),
+                    ([1.0, 1.0], [u1, v1]),
+                    ([-1.0, 1.0], [u0, v1]),
                 ];
                 for (sign, uv) in corners {
-                    let (x, y) = (sign[0] * half[0] * s.size, sign[1] * half[1] * s.size);
+                    let x = (offset[0] + sign[0] * half[0]) * s.size;
+                    let y = (offset[1] + sign[1] * half[1]) * s.size;
                     let turned = [m00 * x + m01 * y, m10 * x + m00 * y];
                     let v = rotate(b.camera_rot, [turned[0] / UNIT, -turned[1] / UNIT, 0.0]);
                     let pos = std::array::from_fn(|i| at[i] + v[i]);
