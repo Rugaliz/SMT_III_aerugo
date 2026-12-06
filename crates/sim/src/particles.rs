@@ -1,18 +1,35 @@
-//! Particle effects of events: clouds of textured sprites (smoke rising and swaying, gas spiralling around a centre),
-//! read from an event pack's particle files. Positions are in the original's units (y down).
+//! Particle effects: clouds of textured sprites (smoke rising and swaying, gas spiralling around a centre, sparks),
+//! read from particle files, some trailing a ribbon behind each particle. Positions are in the original's units (y
+//! down).
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::effects::{cos, normalized_xyz, sin, turn_about};
+use crate::effects::{EffectMesh, cos, cross, normalized_xyz, sin, turn_about};
 use crate::rng::Rng;
 
-/// The particle files' header, and the kind of effect ported: particles drawn as sprites of their own.
+/// The particle files' header, and the kinds of effect ported: plain particles (sprites of the effect's size) and
+/// particles drawn as sprites of their own (growing and turning).
 const HEADER: usize = 16;
+const PLAIN: u32 = 0;
 const PARTICLES: u32 = 1;
 const OWN_SPRITES: u32 = 3;
-/// Where the particle block starts, and offsets in it.
-const BLOCK: usize = HEADER + 16;
+/// Where the particle block starts (plain particles have no sprite header), and offsets in it.
+const SPRITE_HEADER: usize = 16;
 const COLOR_ANIM: usize = 72;
+/// What each particle leaves behind: its type (2: a ribbon) and the ribbon's length, width and colour.
+const EFFECT: usize = 48;
+const RIBBON: u16 = 2;
+const RIBBON_LENGTH: usize = 52;
+const RIBBON_WIDTH: usize = 56;
+const RIBBON_COLOR: usize = 60;
+/// A ribbon's colours fade by their alpha.
+const ALPHA: u32 = 0xFF00_0000;
+/// The colour of a ribbon's list once reset, and the grey its particle's colour is drawn at.
+const LIST_RESET: u32 = 0x8080_8080;
+const LIST_GREY: u32 = 0x0080_8080;
+const LIST_KEEP: u32 = 0xFF80_8080;
+/// A ribbon quad between two pairs of points.
+const RIBBON_FACE: [u32; 6] = [0, 1, 3, 0, 3, 2];
 const EXPANSION: usize = 140;
 const ROT_TYPE: usize = 156;
 const STRUCT_SIZE: usize = 160;
@@ -22,8 +39,15 @@ const ROT: usize = 176;
 const SMOKE: u32 = 1;
 const SPARK: u32 = 2;
 const SPHERE_SPIRAL: u32 = 4;
-/// Spark particles of this type fly out from a circle (the others are not ported).
+const SPARK_OFFSET: u32 = 10;
+/// Spark particles of type 0 fly out from a circle; of type 1, at random, every way from the effect's point; of type 2,
+/// at random, back to it from where their flight would end (type 1 in fixed ways and type 3 are not ported).
 const SPARK_CIRCLE: u8 = 0;
+const SPARK_EVERY_WAY_IN: u8 = 1;
+const SPARK_BACK: u8 = 2;
+/// Offset sparks of this type, at random, fly out every way from the effect's point and follow it (the others are not
+/// ported; no file uses them).
+const SPARK_EVERY_WAY: u8 = 1;
 /// A particle waiting to start (again).
 const WAITING: i32 = -0xFFF_FFFF;
 const DEGREE: f32 = 0.017_453_292;
@@ -148,6 +172,10 @@ impl ColorAnim {
         let step =
             |a: u32, b: u32, i: usize| ((b >> (8 * i) & 0xFF) as f32 - (a >> (8 * i) & 0xFF) as f32) / h;
         self.add[0] = std::array::from_fn(|i| step(self.colors[0], self.colors[1], i));
+        if self.kind == 2 {
+            return;
+        }
+        self.add[1] = std::array::from_fn(|i| step(self.colors[1], self.colors[2], i));
     }
 
     fn at(&self, frame: i32) -> u32 {
@@ -190,8 +218,9 @@ enum Kind {
         amplitude_r: f32,
     },
     /// Sparks: from a circle of `radius` (evenly, or at random spots), flying out by `spread` and up at `speed`,
-    /// speeding up by `accele` percent a frame and falling by `gravity` hundredths.
+    /// speeding up by `accele` percent a frame and falling by `gravity` hundredths; or (types 1 and 2) every way.
     Spark {
+        kind: u8,
         repeat: bool,
         timing: u32,
         random: bool,
@@ -202,6 +231,9 @@ enum Kind {
         accele: f32,
         speed_r: f32,
     },
+    /// Sparks flying out every way from the effect's point (kept as an offset from it, so they follow it when it moves)
+    /// at `speed`, speeding up by `accele` percent a frame and falling by `gravity` hundredths.
+    SparkOffset { repeat: bool, timing: u32, gravity: f32, speed: f32, accele: f32, speed_r: f32 },
     SphereSpiral {
         axis_random: bool,
         repeat: bool,
@@ -217,9 +249,10 @@ enum Kind {
 impl Kind {
     fn repeats(&self) -> bool {
         match *self {
-            Self::Smoke { repeat, .. } | Self::Spark { repeat, .. } | Self::SphereSpiral { repeat, .. } => {
-                repeat
-            }
+            Self::Smoke { repeat, .. }
+            | Self::Spark { repeat, .. }
+            | Self::SparkOffset { repeat, .. }
+            | Self::SphereSpiral { repeat, .. } => repeat,
         }
     }
 }
@@ -254,10 +287,118 @@ pub struct SpriteBatch {
     pub sprites: Vec<Sprite>,
 }
 
+/// The ribbon one particle leaves: its points, as pairs either side of where it was (newest first), their colours,
+/// how many there are, and the list's colour (the particle's alpha over grey).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RibbonList {
+    points: Vec<[f32; 3]>,
+    colors: Vec<u32>,
+    count: usize,
+    color: u32,
+}
+
+/// Ribbons behind the particles: width, blend mode, and each particle's list.
+#[derive(Clone, Debug, PartialEq)]
+struct Ribbons {
+    width: f32,
+    mode: u16,
+    lists: Vec<RibbonList>,
+}
+
+/// Colour bytes as fractions (128 is one).
+fn to_float(c: u32) -> [f32; 4] {
+    std::array::from_fn(|i| (c >> (8 * i) & 0xFF) as f32 * 0.007_812_5)
+}
+
+/// Fractions back to bytes (128 is one; cut down to a byte).
+fn to_bytes(v: [f32; 4]) -> u32 {
+    (0..4).fold(0, |out, i| out | (((v[i] * 128.0) as i32 as u32) & 0xFF) << (8 * i))
+}
+
+/// The colours of `pairs` pairs of points from `color`, its alpha fading to nothing along them.
+fn fade(colors: &mut [u32], color: u32, pairs: usize) {
+    let step = to_float(color & ALPHA).map(|v| v * (1.0 / pairs as f32));
+    let mut c = to_float(color);
+    for k in 0..pairs {
+        let b = to_bytes(c);
+        colors[2 * k] = b;
+        colors[2 * k + 1] = b;
+        c = std::array::from_fn(|i| c[i] - step[i]);
+    }
+}
+
+impl Ribbons {
+    fn new(number: usize, length: u16, width: f32, color: u32, mode: u16) -> Self {
+        let points = ((usize::from(length) * 2) & !1) + 2;
+        let mut list = RibbonList {
+            points: vec![[0.0; 3]; points],
+            colors: vec![0; points],
+            count: 0,
+            color: LIST_RESET,
+        };
+        fade(&mut list.colors, color, points / 2);
+        Self { width, mode, lists: vec![list; number] }
+    }
+
+    fn reset(&mut self, n: usize) {
+        let l = &mut self.lists[n];
+        (l.count, l.color) = (0, LIST_RESET);
+    }
+
+    /// Particle `n` moved from `old` to `new` in colour `abgr`, seen along `look`: a pair of points either side of
+    /// `old`, across its motion and the view.
+    fn set(&mut self, n: usize, (old, new): ([f32; 3], [f32; 3]), abgr: u32, look: [f32; 3]) {
+        let way: [f32; 3] = std::array::from_fn(|i| new[i] - old[i]);
+        let across = normalized_xyz(cross(way, look)).map(|v| v * self.width);
+        let l = &mut self.lists[n];
+        let points = l.points.len();
+        l.points.copy_within(0..points - 2, 2);
+        if l.count < points {
+            l.count += 2;
+        }
+        l.points[0] = std::array::from_fn(|i| old[i] + across[i]);
+        l.points[1] = std::array::from_fn(|i| old[i] - across[i]);
+        let pairs = l.count >> 1;
+        if pairs >= 2 {
+            let first = l.colors[0];
+            fade(&mut l.colors, first, pairs);
+        }
+        l.color = abgr & LIST_KEEP | LIST_GREY;
+    }
+
+    /// The ribbons as meshes.
+    fn draw(&self, out: &mut Vec<EffectMesh>) {
+        for l in &self.lists {
+            let faces = l.count.saturating_sub(2) / 2;
+            if l.count == 0 || l.color < 0x100_0000 || faces == 0 {
+                continue;
+            }
+            let blend = to_float(l.color);
+            let colors = l.colors[..l.count]
+                .iter()
+                .map(|&c| {
+                    let rgb = |i: usize| (c >> (8 * i) & 0xFF) as f32 * 0.003_921_569 * blend[i];
+                    [rgb(0), rgb(1), rgb(2), ((c >> 24) as f32 * 0.007_812_5 * blend[3]).min(1.0)]
+                })
+                .collect();
+            let indices = (0..faces as u32).flat_map(|f| RIBBON_FACE.map(|i| i + 2 * f)).collect();
+            out.push(EffectMesh {
+                material: self.mode,
+                positions: l.points[..l.count].to_vec(),
+                colors,
+                indices,
+            });
+        }
+    }
+}
+
 /// A particle effect.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParticleEffect {
     kind: Kind,
+    /// Sprites of the effect's size, not growing or turning.
+    plain: bool,
+    ribbons: Option<Ribbons>,
     pos: [f32; 3],
     scale: [f32; 2],
     frame: i32,
@@ -281,18 +422,21 @@ impl ParticleEffect {
     /// A particle file (its own bytes).
     pub fn parse(d: &[u8]) -> Result<Self> {
         let (major, minor) = (u32_at(d, 0)?, u32_at(d, 4)?);
-        ensure!(major == PARTICLES, "particle files of major kind {major} are not ported");
-        let (kind, size) = (u32_at(d, HEADER)?, u32_at(d, HEADER + 4)?);
-        ensure!(
-            kind == OWN_SPRITES && size == 0,
-            "particle effects of kind {kind} (size {size}) are not ported"
-        );
-        let b = BLOCK;
+        ensure!(matches!(major, PLAIN | PARTICLES), "particle files of major kind {major} are not ported");
+        let plain = major == PLAIN;
+        if !plain {
+            let (kind, size) = (u32_at(d, HEADER)?, u32_at(d, HEADER + 4)?);
+            ensure!(
+                kind == OWN_SPRITES && size == 0,
+                "particle effects of kind {kind} (size {size}) are not ported"
+            );
+        }
+        let b = if plain { HEADER } else { HEADER + SPRITE_HEADER };
         let number = u32_at(d, b + 32)? as usize;
         let frame = u32_at(d, b + 36)? as i32;
         let mut color = ColorAnim::parse(d, b + COLOR_ANIM)?;
         ensure!(
-            matches!(color.kind, 1 | 2),
+            matches!(color.kind, 1..=3),
             "particle colour animations of kind {} are not ported",
             color.kind
         );
@@ -313,14 +457,33 @@ impl ParticleEffect {
                 amplitude_r: f(7)?,
             },
             SPARK => {
-                let kind = byte_at(d, s)?;
-                ensure!(kind == SPARK_CIRCLE, "spark particles of type {kind} are not ported");
+                let (kind, random) = (byte_at(d, s)?, byte_at(d, s + 8)? != 0);
+                ensure!(
+                    kind == SPARK_CIRCLE || (matches!(kind, SPARK_EVERY_WAY_IN | SPARK_BACK) && random),
+                    "spark particles of type {kind} (random {random}) are not ported"
+                );
                 Kind::Spark {
+                    kind,
                     repeat: byte_at(d, s + 1)? != 0,
                     timing: u32_at(d, s + 4)?,
-                    random: byte_at(d, s + 8)? != 0,
+                    random,
                     radius: f32_at(d, s + 12)?,
                     spread: f32_at(d, s + 16)?,
+                    gravity: f32_at(d, s + 20)?,
+                    speed: f32_at(d, s + 24)?,
+                    accele: f32_at(d, s + 28)?,
+                    speed_r: f32_at(d, s + 32)?,
+                }
+            }
+            SPARK_OFFSET => {
+                let (kind, random) = (byte_at(d, s)?, byte_at(d, s + 8)? != 0);
+                ensure!(
+                    kind == SPARK_EVERY_WAY && random,
+                    "offset spark particles of type {kind} (random {random}) are not ported"
+                );
+                Kind::SparkOffset {
+                    repeat: byte_at(d, s + 1)? != 0,
+                    timing: u32_at(d, s + 4)?,
                     gravity: f32_at(d, s + 20)?,
                     speed: f32_at(d, s + 24)?,
                     accele: f32_at(d, s + 28)?,
@@ -339,6 +502,19 @@ impl ParticleEffect {
             },
             k => bail!("particles of kind {k} are not ported"),
         };
+        let ribbons = match u16::from_le_bytes([byte_at(d, b + EFFECT)?, byte_at(d, b + EFFECT + 1)?]) {
+            0 => None,
+            RIBBON => {
+                let length =
+                    u16::from_le_bytes([byte_at(d, b + RIBBON_LENGTH)?, byte_at(d, b + RIBBON_LENGTH + 1)?]);
+                let mode = u16::from_le_bytes([byte_at(d, b + 44)?, byte_at(d, b + 45)?]);
+                let (width, color) = (f32_at(d, b + RIBBON_WIDTH)?, u32_at(d, b + RIBBON_COLOR)?);
+                Some(Ribbons::new(number, length, width, color, mode))
+            }
+            t => bail!("particle effects of type {t} are not ported"),
+        };
+        let scale = [f32_at(d, b + 16)?, f32_at(d, b + 20)?];
+        ensure!(!plain || scale[0] == scale[1], "plain particles of unequal sides are not ported");
         let mut file_rot = IDENTITY;
         for (r, row) in file_rot.iter_mut().enumerate() {
             for (c, v) in row.iter_mut().enumerate() {
@@ -347,8 +523,10 @@ impl ParticleEffect {
         }
         Ok(Self {
             kind,
+            plain,
+            ribbons,
             pos: [f32_at(d, b)?, f32_at(d, b + 4)?, f32_at(d, b + 8)?],
-            scale: [f32_at(d, b + 16)?, f32_at(d, b + 20)?],
+            scale,
             frame,
             picture: u32_at(d, b + 40)?,
             mode: u16::from_le_bytes([byte_at(d, b + 44)?, byte_at(d, b + 45)?]),
@@ -394,6 +572,37 @@ impl ParticleEffect {
                 p.color = 0;
                 p.frame = -((order.next_u32() % (timing + 1)) as i32);
             }
+            Kind::Spark { kind: SPARK_EVERY_WAY_IN, gravity, speed, speed_r, timing, .. } => {
+                // From the effect's point, a random way with its height turned over (not turned with the effect).
+                p.pos = base;
+                let x = plus_minus(rng);
+                let y = -plus_minus(rng);
+                let z = plus_minus(rng);
+                let k = speed * spread(rng, speed_r);
+                p.dir = normalized_xyz([x, y, z]).map(|v| v * k);
+                p.val[2] = gravity / 100.0;
+                p.frame = -((order.next_u32() % (timing + 1)) as i32);
+                p.color = 0;
+            }
+            Kind::Spark { kind: SPARK_BACK, gravity, speed, speed_r, accele, timing, .. } => {
+                // Where a random flight would end after the life, flying back the other way (unturned: the original
+                // also resets the effect's turn here, which these sparks never use).
+                let (fall, k) = (gravity / 100.0, accele / 100.0 + 1.0);
+                let v = normalized_xyz(std::array::from_fn(|_| plus_minus(rng)));
+                let speed = speed * spread(rng, speed_r);
+                let mut step = v.map(|c| c * speed);
+                p.dir = step.map(|c| -c);
+                let mut at = base;
+                for _ in 0..life.max(1) {
+                    (0..3).for_each(|i| at[i] += step[i]);
+                    step = step.map(|c| c * k);
+                    step[1] += fall;
+                }
+                p.pos = at;
+                p.val[2] = -fall;
+                p.frame = -((order.next_u32() % (timing + 1)) as i32);
+                p.color = 0;
+            }
             Kind::Spark { random, radius, spread: out, gravity, speed, speed_r, timing, .. } => {
                 let fall = gravity / 100.0;
                 let (at, dir, fall) = if random {
@@ -419,6 +628,18 @@ impl ParticleEffect {
                 p.frame = -((order.next_u32() % (timing + 1)) as i32);
                 p.color = 0;
             }
+            Kind::SparkOffset { gravity, speed, speed_r, timing, .. } => {
+                // The offset starts at the effect's point; the way is random, its height turned over.
+                p.val = [0.0, 0.0, 0.0, gravity / 100.0];
+                p.pos = base;
+                let x = plus_minus(rng);
+                let y = -plus_minus(rng);
+                let z = plus_minus(rng);
+                let k = speed * spread(rng, speed_r);
+                p.dir = normalized_xyz([x, y, z]).map(|v| v * k);
+                p.frame = -((order.next_u32() % (timing + 1)) as i32);
+                p.color = 0;
+            }
             Kind::SphereSpiral { axis_random, radius, radius_r, radius_e, radius_e_r, timing, .. } => {
                 p.color = 0;
                 p.frame = -((order.next_u32() % (timing + 1)) as i32);
@@ -438,11 +659,14 @@ impl ParticleEffect {
         }
         p.scale = spread(rng, scl_r) * scale;
         p.rot = if rot_r != 0.0 { spread(rng, rot_r) * TURN } else { 0.0 };
+        if let Some(r) = &mut self.ribbons {
+            r.reset(n);
+        }
     }
 
     /// One frame of the particles' own motion. A particle past its life starts again if the effect repeats, else stays
     /// done; the effect stops on a frame that finds every particle done.
-    fn step(&mut self, rng: &mut Rng, order: &mut Rng) {
+    fn step(&mut self, rng: &mut Rng, order: &mut Rng, look: [f32; 3]) {
         let (life, repeat) = (self.frame, self.kind.repeats());
         let mut done = 0;
         for n in 0..self.particles.len() {
@@ -451,6 +675,7 @@ impl ParticleEffect {
             }
             let (rot, base, abgr, color) = (self.rot, self.pos, self.abgr, self.color);
             let p = &mut self.particles[n];
+            let old = p.pos;
             if p.frame >= 0 {
                 p.color = multiply(color.at(p.frame), abgr);
                 match self.kind {
@@ -465,12 +690,21 @@ impl ParticleEffect {
                         (0..3).for_each(|i| p.pos[i] += m[i]);
                         p.val[3] = (accele / 100.0 + 1.0) * up;
                     }
-                    Kind::Spark { accele, .. } => {
+                    Kind::Spark { kind, accele, .. } => {
                         let k = accele / 100.0 + 1.0;
                         p.dir = p.dir.map(|v| v * k);
                         p.dir[1] += p.val[2];
+                        // Only circle sparks fly turned with the effect.
+                        let rot = if kind == SPARK_CIRCLE { rot } else { IDENTITY };
                         let m = apply(&rot, [p.dir[0], p.dir[1], p.dir[2], 0.0]);
                         (0..3).for_each(|i| p.pos[i] += m[i]);
+                    }
+                    Kind::SparkOffset { accele, .. } => {
+                        let k = accele / 100.0 + 1.0;
+                        p.dir = p.dir.map(|v| v * k);
+                        p.dir[1] += p.val[3];
+                        (0..3).for_each(|i| p.val[i] += p.dir[i]);
+                        p.pos = std::array::from_fn(|i| base[i] + p.val[i]);
                     }
                     Kind::SphereSpiral { roll, .. } => {
                         let r = p.val[3] + length(p.dir);
@@ -480,12 +714,20 @@ impl ParticleEffect {
                         p.pos = std::array::from_fn(|i| p.dir[i] + base[i]);
                     }
                 }
+                let (new, color) = (p.pos, p.color);
+                if let Some(r) = &mut self.ribbons {
+                    r.set(n, (old, new), color, look);
+                }
             }
+            let p = &mut self.particles[n];
             let mut next = p.frame + 1;
             if next >= life {
                 if repeat {
                     next = WAITING;
                 } else {
+                    if let Some(r) = &mut self.ribbons {
+                        r.reset(n);
+                    }
                     done += 1;
                     if done >= self.particles.len() {
                         self.running = false;
@@ -496,8 +738,14 @@ impl ParticleEffect {
         }
     }
 
-    /// One tick: the particles move (the first tick runs the warm-up frames instead) and their sprites are drawn.
-    pub fn draw(&mut self, rng: &mut Rng, order: &mut Rng) -> Option<SpriteBatch> {
+    /// One tick: the particles move (the first tick runs the warm-up frames instead) and their sprites are drawn, their
+    /// ribbons (seen along `look`, from the camera to what it looks at) into `meshes`.
+    pub fn draw(
+        &mut self,
+        (rng, order): (&mut Rng, &mut Rng),
+        look: [f32; 3],
+        meshes: &mut Vec<EffectMesh>,
+    ) -> Option<SpriteBatch> {
         if !self.running {
             return None;
         }
@@ -506,7 +754,7 @@ impl ParticleEffect {
         let flip = if self.alternate { -1.0 } else { 1.0 };
         if self.warm_up != 0 {
             for _ in 0..self.warm_up {
-                self.step(rng, order);
+                self.step(rng, order, look);
             }
             for _ in 0..self.warm_up {
                 let mut sign = 1.0;
@@ -520,9 +768,22 @@ impl ParticleEffect {
             }
             self.warm_up = 0;
         } else {
-            self.step(rng, order);
+            self.step(rng, order, look);
         }
         let mut batch = SpriteBatch { picture: self.picture, mode: self.mode, sprites: Vec::new() };
+        if self.plain {
+            // Plain particles: the effect's size, unturned.
+            for p in self.particles.iter().filter(|p| (0..self.frame).contains(&p.frame)) {
+                batch.sprites.push(Sprite { pos: p.pos, size: self.scale[0], rot: 0.0, color: p.color });
+            }
+            if let Some(r) = &self.ribbons {
+                r.draw(meshes);
+            }
+            return Some(batch);
+        }
+        if let Some(r) = &self.ribbons {
+            r.draw(meshes);
+        }
         let mut sign = 1.0;
         for p in &mut self.particles {
             if (0..self.frame).contains(&p.frame) {
@@ -557,6 +818,21 @@ mod tests {
         assert_eq!(c.at(101), 0);
     }
 
+    #[test]
+    fn three_colour_animations_go_through_the_middle_colour() {
+        let mut c = ColorAnim {
+            kind: 3,
+            colors: [0x8000_0010, 0x8000_0030, 0x8000_0000],
+            alpha: 0x40,
+            ..Default::default()
+        };
+        c.set_table(20);
+        // Halfway the middle colour, then on to the last.
+        assert_eq!(c.at(0) & 0xFF_FFFF, 0x10);
+        assert_eq!(c.at(10) & 0xFF_FFFF, 0x30);
+        assert_eq!(c.at(15) & 0xFF_FFFF, 0x18);
+    }
+
     /// A particle file of sparks: four from a circle of radius 10, living 3 frames, not repeating.
     fn sparks() -> Vec<u8> {
         let mut d = vec![0u8; 32 + 336 + 40];
@@ -564,7 +840,7 @@ mod tests {
         put(&mut d, 0, PARTICLES);
         put(&mut d, 4, SPARK);
         put(&mut d, HEADER, OWN_SPRITES);
-        let b = BLOCK;
+        let b = HEADER + SPRITE_HEADER;
         put(&mut d, b + 16, 1.0f32.to_bits());
         put(&mut d, b + 32, 4);
         put(&mut d, b + 36, 3);
@@ -582,20 +858,73 @@ mod tests {
     }
 
     #[test]
+    fn sparks_of_other_types_fly_out_every_way_or_back_to_the_point() {
+        let mut d = sparks();
+        let s = HEADER + SPRITE_HEADER + 336;
+        d[s] = SPARK_EVERY_WAY_IN;
+        d[s + 8] = 1;
+        let mut e = ParticleEffect::parse(&d).unwrap();
+        // Turned a quarter: these sparks do not turn with the effect.
+        e.place([5.0, 0.0, 0.0], [0.0, 0.70710677, 0.0, 0.70710677]);
+        let (mut rng, mut order) = (Rng::seeded(1), Rng::seeded(2));
+        e.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut Vec::new()).unwrap();
+        for p in &e.particles {
+            let moved: [f32; 3] = std::array::from_fn(|i| p.pos[i] - [5.0, 0.0, 0.0][i]);
+            assert!((length(moved) - length(p.dir)).abs() < 1e-3, "{:?}", (p.pos, p.dir));
+        }
+        // Type 2 starts where the flight ends and comes back: one step after the start it is nearer.
+        d[s] = SPARK_BACK;
+        let mut e = ParticleEffect::parse(&d).unwrap();
+        e.place([0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+        e.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut Vec::new()).unwrap();
+        let far = e.particles.iter().map(|p| length(p.pos)).fold(0.0, f32::max);
+        e.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut Vec::new()).unwrap();
+        assert!(e.particles.iter().map(|p| length(p.pos)).fold(0.0, f32::max) < far);
+    }
+
+    #[test]
     fn sparks_leave_a_circle_and_stop_after_their_life() {
         let mut e = ParticleEffect::parse(&sparks()).unwrap();
         e.place([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
         let (mut rng, mut order) = (Rng::seeded(1), Rng::seeded(2));
-        e.draw(&mut rng, &mut order).unwrap();
+        let mut meshes = Vec::new();
+        let mut draw = |e: &mut ParticleEffect| e.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut meshes);
+        draw(&mut e).unwrap();
         // Evenly around the circle, then one step out (spread 0.5) and up (y down) at speed 2.
         let p = e.particles[1];
         assert!((p.pos[0] - 0.0).abs() < 1e-3 && (p.pos[2] - 11.0).abs() < 1e-3, "{:?}", p.pos);
         assert!((p.pos[1] + 1.0).abs() < 1e-3, "{:?}", p.pos);
-        e.draw(&mut rng, &mut order).unwrap();
-        e.draw(&mut rng, &mut order).unwrap();
+        draw(&mut e).unwrap();
+        draw(&mut e).unwrap();
         // Not repeating: every particle is done after its life, and the effect stops.
         assert!(e.particles.iter().all(|p| p.frame >= 3));
-        assert_eq!(e.draw(&mut rng, &mut order), None);
+        assert_eq!(draw(&mut e), None);
+    }
+
+    #[test]
+    fn ribbons_trail_their_particle_and_fade_along() {
+        // Three pairs of points; the colour's alpha (128) fades a third each pair.
+        let mut r = Ribbons::new(1, 2, 1.0, 0x8040_2010, 2);
+        assert_eq!(r.lists[0].points.len(), 6);
+        assert_eq!(r.lists[0].colors[..2], [0x8040_2010, 0x8040_2010]);
+        assert_eq!(r.lists[0].colors[2] >> 24, 0x55);
+        // Moving along x, seen along z: the pair stands either side along y, at the old place.
+        for x in 0..4 {
+            let x = x as f32;
+            r.set(0, ([x, 0.0, 0.0], [x + 1.0, 0.0, 0.0]), 0x6012_3456, [0.0, 0.0, 1.0]);
+        }
+        let l = &r.lists[0];
+        assert_eq!((l.count, l.color), (6, 0x6080_8080));
+        assert_eq!(l.points[0], [3.0, -1.0, 0.0]);
+        assert_eq!(l.points[3], [2.0, 1.0, 0.0]);
+        let mut meshes = Vec::new();
+        r.draw(&mut meshes);
+        assert_eq!(meshes[0].indices, vec![0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4]);
+        assert_eq!((meshes[0].material, meshes[0].colors.len()), (2, 6));
+        r.reset(0);
+        meshes.clear();
+        r.draw(&mut meshes);
+        assert!(meshes.is_empty());
     }
 
     #[test]

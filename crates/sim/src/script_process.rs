@@ -234,6 +234,7 @@ mod cmd {
     pub const MOVE_LIGHT: u16 = 198;
     pub const DISTORTION_OFF: u16 = 243;
     pub const MAP_SEEN: u16 = 273;
+    pub const MAP_UNSEEN: u16 = 274;
     pub const CAST_SHADOW: u16 = 291;
     pub const LIFT_ENTRY: u16 = 512;
     pub const LEAVE_LIFT: u16 = 513;
@@ -1350,8 +1351,19 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 }
                 true
             }
-            // Controllers' rumbling and the map are not ported.
-            cmd::RUMBLE | cmd::MAP_SEEN => true,
+            // Controllers' rumbling is not ported.
+            cmd::RUMBLE => true,
+            // Field (0: this one), area (0: this one), block (0: none).
+            cmd::MAP_SEEN | cmd::MAP_UNSEEN => {
+                let [field, area, block] = [0, 1, 2].map(|n| work.int_arg(self, n));
+                let f = self.ctx.field();
+                let field = if field == 0 { f.field } else { field };
+                let area = if area == 0 { f.area } else { area };
+                if block != 0 {
+                    self.ctx.global().automap.set(field, area, block, index == cmd::MAP_SEEN);
+                }
+                true
+            }
             _ if self.scene_command(index, work) => true,
             _ => {
                 if self.ctx.unported_commands().insert(index) {

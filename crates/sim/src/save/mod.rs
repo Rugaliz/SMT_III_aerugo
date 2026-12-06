@@ -4,6 +4,7 @@ pub mod cipher;
 
 use anyhow::{Context, Result, ensure};
 
+use crate::automap::{self, AutoMap};
 use crate::blocks::{self, Block, Blocks};
 use crate::global::{self, EVENT_FLAG_WORDS, GlobalWork, ITEMS, MAGATAMA, Moon, Unit};
 use crate::names::PEOPLE;
@@ -51,6 +52,14 @@ mod at {
     pub const UNITS: usize = 2694;
     pub const BLOCKS: usize = 8026;
     pub const TREASURE: usize = 50266;
+    /// The automap: fields 10 to 39, 40 to 47, 60 and 61 (the last missing from slots of old versions); blocks 33 to 64
+    /// at the same places in the later version's part.
+    pub const AUTOMAP: usize = 46426;
+    pub const AUTOMAP_HIGH: usize = 89870;
+    pub const AUTOMAP_EXTRA: usize = 90894;
+    pub const EXTRA_AUTOMAP: usize = 0;
+    pub const EXTRA_AUTOMAP_HIGH: usize = 3840;
+    pub const EXTRA_AUTOMAP_EXTRA: usize = 4864;
     pub const TREASURE_HIGH: usize = 50306;
     pub const SPELLS: usize = 2686;
     pub const DIGGING: usize = 50302;
@@ -115,6 +124,8 @@ pub struct Header {
 pub struct Slot {
     pub header: Header,
     data: Vec<u8>,
+    /// The later version's part of the slot (empty when the file has none).
+    extra: Vec<u8>,
 }
 
 /// Where a game was suspended.
@@ -223,7 +234,11 @@ impl SaveFile {
             .enumerate()
             .map(|(i, data)| {
                 let extra = d.get(start + i * EXTRA_BYTES..).and_then(|d| d.get(..EXTRA_BYTES));
-                Slot { header: Header::read(&data, extra), data }
+                Slot {
+                    header: Header::read(&data, extra),
+                    data,
+                    extra: extra.map(<[u8]>::to_vec).unwrap_or_default(),
+                }
             })
             .collect();
         let suspended = slots.pop().context("save file too short")?;
@@ -238,6 +253,25 @@ impl SaveFile {
     pub fn suspended(&self) -> Option<&Slot> {
         Some(&self.suspended).filter(|s| s.header.play_time > 0)
     }
+}
+
+/// A set of automap blocks at `places` (main, high and extra fields) of `d`; what `d` does not hold stays covered.
+fn automap_blocks(d: &[u8], places: [usize; 3]) -> automap::Blocks {
+    let mut b = automap::Blocks::default();
+    let read = |fields: &mut Vec<[u32; automap::AREAS]>, at: usize| {
+        for (f, areas) in fields.iter_mut().enumerate() {
+            for (a, w) in areas.iter_mut().enumerate() {
+                let o = at + 4 * (f * automap::AREAS + a);
+                if let Some(v) = d.get(o..o + 4) {
+                    *w = u32::from_le_bytes(v.try_into().unwrap_or_default());
+                }
+            }
+        }
+    };
+    read(&mut b.main, places[0]);
+    read(&mut b.high, places[1]);
+    read(&mut b.extra, places[2]);
+    b
 }
 
 impl Header {
@@ -297,6 +331,14 @@ impl Slot {
                 .collect(),
         );
         g.treasure.copy_from_slice(&d[at::TREASURE..at::TREASURE + global::TREASURE_BYTES]);
+        g.automap = AutoMap {
+            low: automap_blocks(d, [at::AUTOMAP, at::AUTOMAP_HIGH, at::AUTOMAP_EXTRA]),
+            high: automap_blocks(
+                &self.extra,
+                [at::EXTRA_AUTOMAP, at::EXTRA_AUTOMAP_HIGH, at::EXTRA_AUTOMAP_EXTRA],
+            ),
+        };
+        log::debug!("automap: {} blocks uncovered", g.automap.uncovered());
         g.treasure_high
             .copy_from_slice(&d[at::TREASURE_HIGH..at::TREASURE_HIGH + global::TREASURE_HIGH_BYTES]);
         g.party = (0..UNITS)

@@ -229,12 +229,14 @@ pub struct FieldFace {
     pub corners: Vec<[f32; 3]>,
 }
 
-/// The names an area face gives: a floor (two decimal digits as nibbles, low one tens), a place, and an area.
+/// The names an area face gives: a floor (two decimal digits as nibbles, low one tens), a place, and an area; and
+/// the automap block it uncovers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FaceNames {
     pub floor: u8,
     pub place: u16,
     pub area: u8,
+    pub block: u8,
 }
 
 /// The shape of an area on the ground, around its point.
@@ -282,6 +284,9 @@ const TABLE_EVENTS: u32 = 6;
 const TABLE_PATHS: u32 = 9;
 const TABLE_POINTS: u32 = 10;
 const TABLE_LIGHTS: u32 = 12;
+const TABLE_EFFECTS: u32 = 11;
+/// Where an area's four effect file names are, in its area data.
+const EFFECT_NAMES: usize = 8;
 const RECORD: usize = 0x24;
 /// Kinds of points: one with an area, and a treasure box.
 const POINT_AREA: u32 = 1;
@@ -294,6 +299,7 @@ const FACE_CORNERS: usize = 0x0C;
 const FACE_FLOOR: usize = 4;
 const FACE_PLACE: usize = 8;
 const FACE_AREA: usize = 11;
+const FACE_BLOCK: usize = 10;
 const TRACK_POS: u32 = 0;
 const TRACK_ROT: u32 = 2;
 const TRACK_FOVY: u32 = 4;
@@ -326,6 +332,56 @@ impl FieldLight {
         };
         (way, k)
     }
+}
+
+/// An effect an area file places at a point: its place, its kind, which of the area's effect files it shows, how far
+/// toward the camera it is drawn and the group that shows or hides it (0: none).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectPoint {
+    pub place: Placement,
+    pub kind: u32,
+    pub file: u32,
+    pub toward_camera: u32,
+    pub group: i32,
+}
+
+/// An area's effects: the names of its (up to) four effect files, and its effect points.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AreaEffects {
+    pub files: [Option<String>; 4],
+    pub points: Vec<EffectPoint>,
+}
+
+/// The effects of a field's model file.
+pub fn parse_effects(d: &[u8]) -> Result<AreaEffects> {
+    ensure!(d.get(4..8) == Some(b"FLD1"), "not a field model file");
+    let area = u32_at(d, 0x1C)? as usize;
+    let mut out = AreaEffects::default();
+    for (i, f) in out.files.iter_mut().enumerate() {
+        let at = u32_at(d, area + EFFECT_NAMES + 4 * i)? as usize;
+        *f = if at == 0 { None } else { Some(name_at(d, at)?) };
+    }
+    let (tables, at) = (u32_at(d, 0x14)? as usize, u32_at(d, 0x18)? as usize);
+    for t in 0..tables {
+        let o = at + 12 * t;
+        let (kind, count, start) = (u32_at(d, o)?, u32_at(d, o + 4)? as usize, u32_at(d, o + 8)? as usize);
+        if kind != TABLE_EFFECTS {
+            continue;
+        }
+        for i in 0..count {
+            let r = start + RECORD * i;
+            let data = u32_at(d, r + 0x20)? as usize;
+            ensure!(u32_at(d, r + 0x10)? != 0, "effect point {i} has no place");
+            out.points.push(EffectPoint {
+                place: FieldObjects::placement(d, r)?,
+                kind: u32_at(d, data + 4)?,
+                file: u32_at(d, data + 8)?,
+                toward_camera: u32_at(d, data + 0x18)?,
+                group: u32_at(d, data + 0x1C)? as i32,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// The lights of a field's model file, and the paths they move along.
@@ -489,6 +545,7 @@ impl FieldObjects {
                 floor: *d.get(o + FACE_FLOOR).context("collision face")?,
                 place: u16_at(d, o + FACE_PLACE)?,
                 area: *d.get(o + FACE_AREA).context("collision face")?,
+                block: *d.get(o + FACE_BLOCK).context("collision face")?,
             };
             let mut face = FieldFace { attributes: u32_at(d, o)?, names, corners: Vec::new() };
             for c in 0..corners {

@@ -331,6 +331,11 @@ impl Walk {
         (self.body.place, self.body.area)
     }
 
+    /// The automap blocks of the area faces the last step went over.
+    pub fn blocks(&self) -> &[u8] {
+        &self.body.blocks
+    }
+
     pub fn shown(&self) -> Vec3 {
         self.shown
     }

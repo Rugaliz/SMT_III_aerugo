@@ -4,8 +4,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::effects::{Effect, EffectMesh};
+use crate::effects::{Effect, EffectMesh, normalized_xyz};
 use crate::event_models::event_model;
+use crate::flash::FlashShape;
 use crate::lips::{LipEvent, Lips, Mouth, Speech, parse_times};
 use crate::particles::{ParticleEffect, SpriteBatch};
 use crate::quake::Quake;
@@ -797,6 +798,8 @@ pub struct SceneState {
     pub following: bool,
     /// The field is the overview.
     pub overview: bool,
+    /// The alpha power the treasure boxes' glows are drawn with (the materials' own when none).
+    pub glow_power: Option<f32>,
     /// The area's script started last.
     pub script: String,
     /// Depth of field and bloom in an area.
@@ -841,8 +844,11 @@ pub struct SceneState {
     effect_count: u32,
     /// Particle effects by number, the random numbers that time their particles, and their sprites this tick.
     particles: Vec<(i32, ParticleEffect)>,
-    /// Effect files scripts placed (their numbers shared with the particle effects').
+    /// Effect files scripts placed, and flash shapes the field placed (their numbers shared with the particle effects').
     script_effects: Vec<(i32, ScriptEffect)>,
+    flashes: Vec<(i32, FlashShape)>,
+    /// Particle effects the area places at its points.
+    area_particles: Vec<AreaParticles>,
     particle_count: i32,
     /// Kinds of effect parts reported as not ported.
     unported_parts: HashSet<u32>,
@@ -1842,9 +1848,45 @@ impl SceneState {
         }
     }
 
-    /// Remove particle effect or script effect `n`.
+    /// Run particle effect `p` from now on; returns its number.
+    pub fn add_particle_effect(&mut self, p: ParticleEffect) -> i32 {
+        self.particle_count += 1;
+        self.particles.push((self.particle_count, p));
+        self.particle_count
+    }
+
+    /// Run particle effect `effect` of the area at `pos` turned by `rot`, drawn `toward_camera` units toward the camera;
+    /// returns its index.
+    pub fn add_area_particles(
+        &mut self,
+        effect: ParticleEffect,
+        pos: [f32; 3],
+        rot: [f32; 4],
+        toward_camera: f32,
+    ) -> usize {
+        let p = AreaParticles { effect, base: pos, pos, rot, toward_camera, shown: true };
+        self.area_particles.push(p);
+        self.area_particles.len() - 1
+    }
+
+    /// Show or hide the area's particle effect `i` (hidden ones stand still).
+    pub fn show_area_particles(&mut self, i: usize, shown: bool) {
+        if let Some(p) = self.area_particles.get_mut(i) {
+            p.shown = shown;
+        }
+    }
+
+    /// Run flash shape `f` from now on; returns its number.
+    pub fn add_flash(&mut self, f: FlashShape) -> i32 {
+        self.particle_count += 1;
+        self.flashes.push((self.particle_count, f));
+        self.particle_count
+    }
+
+    /// Remove particle effect, script effect or flash shape `n`.
     pub fn remove_effect_object(&mut self, n: i32) {
         self.particles.retain(|(k, _)| *k != n);
+        self.flashes.retain(|(k, _)| *k != n);
         self.script_effects.retain(|(k, _)| *k != n);
     }
 
@@ -1866,19 +1908,38 @@ impl SceneState {
 
     fn draw_effects(&mut self) {
         self.sprite_batches.clear();
-        for (_, p) in &mut self.particles {
-            self.sprite_batches.extend(p.draw(&mut self.effect_rng, &mut self.particle_rng));
-        }
         self.effect_meshes.clear();
-        if self.effects_placed.is_empty() && self.script_effects.is_empty() {
-            return;
-        }
         // From the camera to what it looks at: its forward way as drawn (the view turns by (x, -y, z, w), `turned`
         // by the inverse of its rotation), back in the original's axes (y down).
         let way = self.camera().map_or([0.0, 0.0, 1.0], |c| {
             let f = turned([-c.rot[0], c.rot[1], -c.rot[2], c.rot[3]], [0.0, 0.0, 1.0]);
             [f[0], -f[1], f[2]]
         });
+        for (_, p) in &mut self.particles {
+            let rngs = (&mut self.effect_rng, &mut self.particle_rng);
+            self.sprite_batches.extend(p.draw(rngs, way, &mut self.effect_meshes));
+        }
+        for (_, f) in &mut self.flashes {
+            self.effect_meshes.extend(f.draw(&mut self.effect_rng, way));
+        }
+        let eye = self.camera().map(|c| c.pos);
+        for p in &mut self.area_particles {
+            p.effect.place(p.pos, p.rot);
+            // The place drawn next tick: drawn toward the camera as it stands now.
+            if p.toward_camera != 0.0
+                && let Some(eye) = eye
+            {
+                let away = normalized_xyz(std::array::from_fn(|i| p.base[i] - eye[i]));
+                p.pos = std::array::from_fn(|i| p.base[i] - away[i] * p.toward_camera);
+            }
+            if p.shown {
+                let rngs = (&mut self.effect_rng, &mut self.particle_rng);
+                self.sprite_batches.extend(p.effect.draw(rngs, way, &mut self.effect_meshes));
+            }
+        }
+        if self.effects_placed.is_empty() && self.script_effects.is_empty() {
+            return;
+        }
         let rngs = (&mut self.effect_rng, &mut self.particle_rng);
         for (_, e) in &mut self.effects_placed {
             e.draw((&mut *rngs.0, &mut *rngs.1), way, &mut self.effect_meshes, &mut self.sprite_batches);
@@ -1891,6 +1952,18 @@ impl SceneState {
             }
         }
     }
+}
+
+/// A particle effect the area placed: its point's place, where it is drawn (toward the camera from there), how far, and
+/// whether its group shows it.
+#[derive(Clone, Debug, PartialEq)]
+struct AreaParticles {
+    effect: ParticleEffect,
+    base: [f32; 3],
+    pos: [f32; 3],
+    rot: [f32; 4],
+    toward_camera: f32,
+    shown: bool,
 }
 
 /// An effect file a script placed: its data, where it stands, and the cut it runs once started.
@@ -2261,6 +2334,8 @@ pub fn clear_field<C: SceneHost + ?Sized>(ctx: &mut C) {
     scene.effects_placed.clear();
     scene.effect_meshes.clear();
     scene.particles.clear();
+    scene.area_particles.clear();
+    scene.flashes.clear();
     scene.sprite_batches.clear();
 }
 

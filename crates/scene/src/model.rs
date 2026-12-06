@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::animator::{Animator, Controller, Target};
 use crate::clip::{Clip, FloatCurve, crc32};
-use crate::math::{Mat4, Quat, Vec3};
+use crate::math::{Mat4, Quat, Vec3, look_rotation, quat_conj, quat_mul};
 use crate::mesh::Mesh;
 use crate::particles::{ParticleState, ParticleSystem};
 
@@ -104,6 +104,8 @@ pub struct Model {
     pub materials: Vec<Material>,
     /// Animators: object and controller.
     pub animators: Vec<(usize, Rc<Controller>)>,
+    /// Objects a glow script keeps turned to the camera.
+    pub facing: Vec<usize>,
 }
 
 struct Loader<'a> {
@@ -120,6 +122,9 @@ struct Loader<'a> {
     transforms: HashMap<i64, usize>,
     /// Skinned renderers' bone transform ids, resolved at the end.
     bones: Vec<(usize, Vec<i64>)>,
+    /// Object index by game object id, and objects scripts turn to the camera (by id, resolved at the end).
+    game_objects: HashMap<i64, usize>,
+    facing: Vec<i64>,
 }
 
 /// The bundle a file is in and its index in it.
@@ -202,6 +207,8 @@ impl Model {
             materials: HashMap::new(),
             transforms: HashMap::new(),
             bones: Vec::new(),
+            game_objects: HashMap::new(),
+            facing: Vec::new(),
         };
         l.game_object(root.path_id, None)?;
         for (o, ids) in std::mem::take(&mut l.bones) {
@@ -210,6 +217,7 @@ impl Model {
                 r.bones = bones;
             }
         }
+        l.model.facing = l.facing.iter().filter_map(|id| l.game_objects.get(id).copied()).collect();
         l.model.name = l.model.nodes.first().map(|n| n.name.clone()).unwrap_or_default();
         Ok(l.model)
     }
@@ -249,6 +257,7 @@ impl Loader<'_> {
         let q = &t["m_LocalRotation"];
         let at = self.model.nodes.len();
         self.transforms.insert(tid, at);
+        self.game_objects.insert(id, at);
         self.model.nodes.push(Node {
             name: go["m_Name"].as_str().unwrap_or("").to_string(),
             parent,
@@ -274,6 +283,10 @@ impl Loader<'_> {
                 "MonoBehaviour" => {
                     self.model.nodes[at].flip_images =
                         list(&v["Images"]).iter().filter_map(|t| self.own.texture(t)).collect();
+                    // A glow script: the object it names faces the camera.
+                    if let Some(id) = local(&v["hikari_obj"]) {
+                        self.facing.push(id);
+                    }
                 }
                 _ => {}
             }
@@ -563,6 +576,45 @@ impl ModelInstance {
                     }
                 }
             }
+        }
+    }
+
+    /// Turn the objects glow scripts name to face `camera` (their forward to it, up as near `up`), as their script
+    /// does every frame.
+    pub fn face_camera(&mut self, camera: Vec3, up: Vec3) {
+        if self.model.facing.is_empty() {
+            return;
+        }
+        let model = self.model.clone();
+        for &n in &model.facing {
+            let Some(parent) = model.nodes[n].parent else { continue };
+            let at = self.world()[n].point([0.0; 3]);
+            let way = [camera[0] - at[0], camera[1] - at[1], camera[2] - at[2]];
+            let Some(look) = look_rotation(way, up) else { continue };
+            self.locals[n].1 = quat_mul(quat_conj(self.world_rotation(parent)), look);
+        }
+    }
+
+    /// Set a value of the materials drawn by the first object under each object glow scripts turn (as those scripts
+    /// set the glow's alpha power).
+    pub fn set_facing_float(&mut self, name: &str, value: f32) {
+        let model = self.model.clone();
+        for &n in &model.facing {
+            let Some(child) = model.nodes.iter().position(|c| c.parent == Some(n)) else { continue };
+            if let Some(r) = &model.nodes[child].renderer {
+                for &m in &r.materials {
+                    self.materials[m].set_float(name, value);
+                }
+            }
+        }
+    }
+
+    /// The rotation of object `n` in the world.
+    fn world_rotation(&self, n: usize) -> Quat {
+        let own = if n == 0 { self.root.unwrap_or(self.locals[0]).1 } else { self.locals[n].1 };
+        match self.model.nodes[n].parent {
+            Some(p) => quat_mul(self.world_rotation(p), own),
+            None => own,
         }
     }
 

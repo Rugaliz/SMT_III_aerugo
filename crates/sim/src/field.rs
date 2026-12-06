@@ -2,10 +2,12 @@
 
 use std::rc::Rc;
 
+use crate::automap;
 use crate::blocks;
 use crate::collision::Collision;
 use crate::demon_search::{self, Search};
 use crate::event::{self, EventHost};
+use crate::field_effects::{self, AreaEffectGroups};
 use crate::field_files::{
     self, DOOR_AFTER_EVENT, Door, LEADS_TO_EVENT, LEADS_TO_FIELD, LEADS_TO_LIFT, Lift, Look, LookExtra,
     LookPack, LookView, MESSAGE_LINES, Sky,
@@ -15,12 +17,14 @@ use crate::global::{MOON_MOVES, MOON_SHOWN};
 use crate::ground::{self, Area, Touch};
 use crate::input::Check;
 use crate::lift::{self, Ride, RideEnd, Sway};
+use crate::name_tags;
+use crate::names::NameKind;
 use crate::overview::Overview;
 use crate::people::{self, Person, PersonKind};
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::save::Place;
 use crate::scene::{self, FieldModel, OwnLight};
-use crate::scene_files::FieldObjects;
+use crate::scene_files::{self, AreaEffects, FieldObjects};
 use crate::script::Script;
 use crate::script_process::{self, ScriptProcessHost};
 use crate::sequence::{self, CallData, SequenceHooks};
@@ -247,6 +251,8 @@ pub struct FieldState {
     models: Vec<AreaModel>,
     /// The area's treasure boxes and people.
     pub boxes: Vec<TreasureBox>,
+    /// The area's placed effects, by group.
+    pub effect_groups: AreaEffectGroups,
     pub people: Vec<Person>,
 }
 
@@ -309,6 +315,7 @@ impl Default for FieldState {
             talk: Talk::default(),
             models: Vec::new(),
             boxes: Vec::new(),
+            effect_groups: AreaEffectGroups::default(),
             people: Vec::new(),
         }
     }
@@ -622,9 +629,16 @@ pub fn leave_by<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, n: i32)
     }
 }
 
-/// Message variable kinds: an item's name and a magatama's.
+/// Message variable kinds: names of a demon, an item, a skill, a terminal (and a small one), a race, a magatama, and
+/// the player's nickname.
+const VARIABLE_DEMON: i32 = 1;
 const VARIABLE_ITEM: i32 = 3;
+const VARIABLE_SKILL: i32 = 5;
+const VARIABLE_TERMINAL: i32 = 6;
+const VARIABLE_SMALL_TERMINAL: i32 = 7;
+const VARIABLE_RACE: i32 = 8;
 const VARIABLE_MAGATAMA: i32 = 9;
+const VARIABLE_NICKNAME: i32 = 10;
 /// Items of downloadable content 10, named as another item without it.
 const CONTENT_ITEMS: [i32; 5] = [0x59, 0x5A, 0x5B, 0x5C, 0x5D];
 const ITEMS_CONTENT: i32 = 10;
@@ -632,8 +646,25 @@ const STAND_IN_ITEM: i32 = 0x5E;
 
 /// The text of a message variable of kind `kind` with value `n`.
 pub fn variable_text<C: ScriptProcessHost>(ctx: &mut C, kind: i32, n: i32) -> Option<String> {
+    let plain = ctx.global().flag(name_tags::EDITION_FLAG);
     match kind {
         0 => Some(n.to_string()),
+        VARIABLE_DEMON => match name_tags::demon_tag(n, plain) {
+            Some(tag) => Some(ctx.localized(&tag)),
+            None => {
+                log::warn!("demon {n} has no name");
+                None
+            }
+        },
+        VARIABLE_SKILL => Some(ctx.localized(&name_tags::skill_tag(n, plain))),
+        VARIABLE_TERMINAL => Some(ctx.localized(&format!("<NMLNM_L{n:04}>"))),
+        VARIABLE_SMALL_TERMINAL => Some(ctx.localized(&format!("<SMLNM_L{n:04}>"))),
+        VARIABLE_RACE => Some(ctx.localized(&name_tags::race_tag(n, plain))),
+        VARIABLE_NICKNAME => {
+            let names = ctx.global().names.clone();
+            let language = ctx.text_language();
+            Some(names.text(NameKind::Nick, 0, language, &|id| ctx.localized(id)))
+        }
         VARIABLE_ITEM => {
             let content_item = CONTENT_ITEMS.contains(&n) && !ctx.has_content(ITEMS_CONTENT);
             let n = if content_item { STAND_IN_ITEM } else { n };
@@ -825,6 +856,8 @@ fn check_ground<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) {
                 (None, Some(script)) => start_area_script(ctx, s, i, &script),
                 (None, None) => {}
             },
+            // Leaving a ball ends only its own script (others of the same name, as the boxes' share, run on).
+            Touch::Outside if ctx.field().areas[i].is_ball() => end_own_script(ctx, s, i),
             Touch::Outside => {
                 if find_door(ctx, &name).is_none()
                     && let Some(script) = script
@@ -1081,6 +1114,15 @@ fn end_area_script<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, area
     ctx.field().areas[area].process = None;
     ctx.scene().script.clear();
     if let Some(id) = s.find_by_name(script) {
+        s.kill(ctx, id, 0);
+    }
+}
+
+/// End the script process area `area` started, if it still runs.
+fn end_own_script<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, area: usize) {
+    if let Some(id) = ctx.field().areas[area].process.take()
+        && s.exists(id)
+    {
         s.kill(ctx, id, 0);
     }
 }
@@ -1640,6 +1682,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
         tick_ride(ctx);
         tick_leaves(ctx);
         tick_models(ctx);
+        field_effects::tick(ctx);
     }
     let phase = ctx.field().phase;
     match phase {
@@ -1696,6 +1739,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
                 treasure::tick(ctx, running);
             }
             camera(ctx);
+            talk::show_bodies(ctx);
             talk::draw(ctx);
             return None;
         }
@@ -1806,6 +1850,12 @@ fn walk<C: ScriptProcessHost>(ctx: &mut C) {
     let w = &mut ctx.field().walk;
     let change = w.tick_player(&input, free);
     let (pos, shown, heading) = (w.pos, w.shown(), w.heading);
+    // Floors that name an automap block uncover it.
+    let blocks = w.blocks().to_vec();
+    let (field, area) = (ctx.field().field, ctx.field().area);
+    for b in blocks {
+        automap::walked_onto(&mut ctx.global().automap, field, area, i32::from(b));
+    }
     if let Some(u) = ctx.scene().player_unit() {
         u.shown = true;
         u.stand(pos, heading);
@@ -1944,6 +1994,15 @@ fn enter<C: EventHost>(ctx: &mut C) {
         }
         None => 0,
     };
+    let effects = file(ctx, field, &format!("{name}.f1")).map(|d| scene_files::parse_effects(&d));
+    let effects = match effects {
+        Some(Ok(e)) => e,
+        Some(Err(e)) => {
+            log::error!("effects of area {name}: {e:#}");
+            AreaEffects::default()
+        }
+        None => AreaEffects::default(),
+    };
     let models = file(ctx, field, &format!("{name}.f1")).map(|d| field_files::area_models(&d));
     ctx.field().models = match models {
         Some(Ok(m)) => m.into_iter().map(AreaModel::new).collect(),
@@ -1963,6 +2022,7 @@ fn enter<C: EventHost>(ctx: &mut C) {
     let model = FieldModel { bundle: k.clone(), dir: format!("field/f/{k}"), prefab: name };
     scene::place_area(ctx, objects, model);
     set_up_models(ctx, field, area);
+    field_effects::place(ctx, field, &effects, |ctx, name| file(ctx, field, name));
     let first = ctx.global().flag(FIRST_LOOK_FLAG);
     let overview = is_overview(field);
     let prefab = match field {
@@ -1979,6 +2039,7 @@ fn enter<C: EventHost>(ctx: &mut C) {
         ctx.scene().place_player(pos, rot);
     }
     ctx.scene().overview = overview;
+    ctx.scene().glow_power = treasure::GLOW_FIELDS.contains(&field).then_some(treasure::GLOW_POWER);
     set_sky(ctx, sky, 0);
     let doors = load_doors(ctx, field);
     let looks = file(ctx, field, &format!("{k}.inf")).map(|d| {

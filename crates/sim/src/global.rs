@@ -35,6 +35,8 @@ pub struct GlobalWork {
     pub party: Vec<Unit>,
     /// What scripts switched on and off in each area of each field.
     pub blocks: Blocks,
+    /// What the automap has uncovered.
+    pub automap: crate::automap::AutoMap,
     /// Treasures taken: a bit per treasure number, below 0x100 and from 0x100 on.
     pub treasure: [u8; TREASURE_BYTES],
     pub treasure_high: [u8; TREASURE_HIGH_BYTES],
@@ -170,6 +172,7 @@ impl Default for GlobalWork {
             spells: 0,
             party: Vec::new(),
             blocks: Blocks::default(),
+            automap: crate::automap::AutoMap::default(),
             treasure: [0; TREASURE_BYTES],
             treasure_high: [0; TREASURE_HIGH_BYTES],
         }

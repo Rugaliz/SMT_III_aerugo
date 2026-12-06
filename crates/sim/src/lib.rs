@@ -3,6 +3,7 @@
 //! The logic runs at a fixed tick ([`tick::GAME_TICK_HZ`]) and is deterministic for given inputs.
 //! This crate has no graphics, audio or window dependencies.
 
+pub mod automap;
 pub mod blocks;
 mod bolt_table;
 pub mod collision;
@@ -18,6 +19,7 @@ pub mod event;
 pub mod event_models;
 pub mod fade;
 pub mod field;
+pub mod field_effects;
 pub mod field_files;
 pub mod field_music;
 pub mod flash;
@@ -34,6 +36,7 @@ pub mod mode_select;
 pub mod movie;
 pub mod name_entry;
 pub mod name_entry_tables;
+pub mod name_tags;
 pub mod names;
 pub mod overview;
 pub mod particles;

@@ -438,6 +438,11 @@ impl SceneScreen {
         transparency: Option<f32>,
         flip: Option<usize>,
     ) {
+        // Glows turn to the camera (their up as near the view's), at the scene's alpha power if it sets one.
+        m.face_camera(b.camera, rotate(b.camera_rot, [0.0, 1.0, 0.0]));
+        if let Some(p) = b.scene.glow_power {
+            m.set_facing_float("_AlfPower", p);
+        }
         let world = m.world();
         let model = m.model.clone();
         // See-through alphas reach the objects below (parents come first).

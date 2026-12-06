@@ -53,6 +53,45 @@ pub fn quat_euler(angles: Vec3, order: u8) -> Quat {
     q
 }
 
+/// The inverse of a unit quaternion.
+pub fn quat_conj(q: Quat) -> Quat {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+fn cross3(a: Vec3, b: Vec3) -> Vec3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn normalize3(v: Vec3) -> Option<Vec3> {
+    let n = v.iter().map(|c| c * c).sum::<f32>().sqrt();
+    (n > f32::EPSILON).then(|| v.map(|c| c / n))
+}
+
+/// The rotation whose forward (+z) is `forward` and whose up is as near `up` as can be (the engine's look rotation:
+/// right = up × forward, then up = forward × right). None when `forward` is nothing or along `up`.
+pub fn look_rotation(forward: Vec3, up: Vec3) -> Option<Quat> {
+    let f = normalize3(forward)?;
+    let r = normalize3(cross3(up, f))?;
+    let u = cross3(f, r);
+    // Columns r, u, f to a quaternion.
+    let (m00, m11, m22) = (r[0], u[1], f[2]);
+    let trace = m00 + m11 + m22;
+    let q = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        [(u[2] - f[1]) / s, (f[0] - r[2]) / s, (r[1] - u[0]) / s, 0.25 * s]
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+        [0.25 * s, (u[0] + r[1]) / s, (f[0] + r[2]) / s, (u[2] - f[1]) / s]
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+        [(u[0] + r[1]) / s, 0.25 * s, (f[1] + u[2]) / s, (f[0] - r[2]) / s]
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+        [(f[0] + r[2]) / s, (f[1] + u[2]) / s, 0.25 * s, (r[1] - u[0]) / s]
+    };
+    Some(quat_normalize(q))
+}
+
 /// Normalized linear interpolation along the shorter arc.
 pub fn quat_nlerp(a: Quat, b: Quat, t: f32) -> Quat {
     let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
@@ -195,6 +234,16 @@ impl Mat4 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn look_rotations_turn_forward_to_the_way() {
+        let near = |a: Quat, b: Quat| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+        assert!(near(look_rotation([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]).unwrap(), [0.0, 0.0, 0.0, 1.0]));
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(near(look_rotation([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap(), [0.0, h, 0.0, h]));
+        assert!(near(look_rotation([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]).unwrap(), [0.0, 1.0, 0.0, 0.0]));
+        assert!(look_rotation([0.0, 1.0, 0.0], [0.0, 1.0, 0.0]).is_none());
+    }
+
     use super::*;
 
     fn close(a: &[f32], b: &[f32]) {

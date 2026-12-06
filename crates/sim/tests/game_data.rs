@@ -49,3 +49,109 @@ fn demon_appearance_effect_draws_all_its_parts() {
     assert!(bolt);
     assert_eq!(pictures, HashSet::from([0, 7]));
 }
+
+#[test]
+fn area_effects_place_brazier_flames_and_smoke() {
+    let Some(d) = text_asset("f024", "dds3data/fld/f/f024/f024_001.f1.bytes") else {
+        eprintln!("AERUGO_GAME_DIR not set, skipping");
+        return;
+    };
+    let e = aerugo_sim::scene_files::parse_effects(&d).expect("area effects");
+    let names: Vec<_> = e.files.iter().map(|f| f.as_deref()).collect();
+    assert_eq!(names[..3], [Some("F01.D3P"), Some("F02.D3P"), Some("F03.D3P")]);
+    assert_eq!(e.points.len(), 36);
+    assert!(e.points.iter().all(|p| p.kind == 2 && p.file < 3 && p.group == 0));
+    // Every file is a particle effect the port draws; the flames' sparks leave from the point, unturned.
+    for name in ["F01.D3P", "F02.D3P", "F03.D3P"] {
+        let d = text_asset("f024", &format!("dds3data/fld/f/f024/{name}.bytes")).expect("effect file");
+        let mut p =
+            aerugo_sim::particles::ParticleEffect::parse(&d).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        let at = [100.0, -200.0, 300.0];
+        p.place(at, [0.0, 0.70710677, 0.0, 0.70710677]);
+        let (mut rng, mut order) = (Rng::seeded(1), Rng::seeded(2));
+        let b = p.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut Vec::new()).expect("running");
+        if name != "F03.D3P" {
+            let near = b.sprites.iter().filter(|s| (0..3).all(|i| (s.pos[i] - at[i]).abs() < 60.0)).count();
+            assert!(near > 0, "{name}: no spark near its point");
+        }
+    }
+}
+
+#[test]
+fn trap_smoke_bursts_out_follows_its_point_and_ends() {
+    let Some(d) = text_asset("f_bin", "dds3data/fld/f/bin/F_SMOKE.D3P.bytes") else {
+        eprintln!("AERUGO_GAME_DIR not set, skipping");
+        return;
+    };
+    let mut p = aerugo_sim::particles::ParticleEffect::parse(&d).expect("offset sparks");
+    p.place([0.0, -80.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
+    let (mut rng, mut order) = (Rng::seeded(1), Rng::seeded(2));
+    let mut draw = |p: &mut aerugo_sim::particles::ParticleEffect| {
+        p.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut Vec::new())
+    };
+    // The first tick runs the warm-up: every puff is already out, general picture 5.
+    let b = draw(&mut p).expect("running");
+    assert_eq!((b.picture, b.sprites.len()), (5, 100));
+    let far = |b: &aerugo_sim::particles::SpriteBatch, c: [f32; 3]| {
+        b.sprites
+            .iter()
+            .map(|s| (0..3).map(|i| (s.pos[i] - c[i]).powi(2)).sum::<f32>().sqrt())
+            .fold(0.0, f32::max)
+    };
+    assert!(far(&b, [0.0, -80.0, 0.0]) > 30.0);
+    // Moving the point takes the puffs along.
+    p.place([1000.0, -80.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
+    let b = draw(&mut p).expect("running");
+    assert!(far(&b, [1000.0, -80.0, 0.0]) < 300.0);
+    // Not repeating: gone after its life.
+    let left = (0..20).filter_map(|_| draw(&mut p)).count();
+    assert!(left < 20 && draw(&mut p).is_none(), "{left}");
+}
+
+#[test]
+fn treasure_flash_is_a_sphere_of_strips_that_ends() {
+    let Some(d) = text_asset("f_bin", "dds3data/fld/f/bin/takara_get.PCF.bytes") else {
+        eprintln!("AERUGO_GAME_DIR not set, skipping");
+        return;
+    };
+    let proc = aerugo_sim::effect_files::Procedure::parse(&d, 0).expect("a procedure");
+    assert_eq!(proc.kind, aerugo_sim::flash::SPHERE);
+    let shape = aerugo_sim::flash::parse(proc.kind, &d, proc.records[0][1] as usize)
+        .unwrap()
+        .expect("sphere settings");
+    let mut rng = Rng::seeded(1);
+    let mut f = aerugo_sim::flash::FlashShape::new(shape, &mut rng);
+    // Strips start within the wait, live their life once (no repeat), and are gone after both.
+    let drawn: Vec<_> = (0..90).map(|_| f.draw(&mut rng, [0.0, 0.0, 1.0])).collect();
+    let most = drawn.iter().flatten().map(|m| m.positions.len() / 5).max().unwrap_or(0);
+    assert!(most > 20 && most <= 40, "{most} strips at once");
+    assert!(drawn.iter().flatten().all(|m| m.material == 2));
+    assert!(drawn[80..].iter().all(Option::is_none));
+}
+
+#[test]
+fn treasure_sparkle_orbits_with_ribbons() {
+    let Some(d) = text_asset("f_bin", "dds3data/fld/f/bin/TAKARA.D3P.bytes") else {
+        eprintln!("AERUGO_GAME_DIR not set, skipping");
+        return;
+    };
+    let mut p =
+        aerugo_sim::particles::ParticleEffect::parse(&d).expect("plain sphere-spiral particles with ribbons");
+    p.place([0.0, -80.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
+    let (mut rng, mut order) = (Rng::seeded(1), Rng::seeded(2));
+    let (mut sprites, mut ribbons) = (0, 0);
+    for _ in 0..200 {
+        let mut meshes = Vec::new();
+        let b = p.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut meshes).expect("repeating");
+        // The general picture 0, added, at the effect's own size.
+        assert_eq!((b.picture, b.mode), (0, 2));
+        assert!(b.sprites.iter().all(|s| (s.size - 2.0).abs() < 1e-3 && s.rot == 0.0));
+        sprites += b.sprites.len();
+        for m in &meshes {
+            assert_eq!(m.material, 2);
+            assert!(m.positions.len() <= 28 && m.indices.iter().all(|&i| (i as usize) < m.positions.len()));
+        }
+        ribbons += meshes.len();
+    }
+    assert!(sprites > 0 && ribbons > 0, "{sprites} sprites, {ribbons} ribbons");
+}

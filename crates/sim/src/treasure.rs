@@ -1,9 +1,14 @@
 //! Treasure boxes: placed at points of an area, each with a treasure number that picks what it holds and whether it
 //! was taken. Walking up to one starts the field's box script, which reads the box, marks it taken and opens it.
 
+use anyhow::{Context, Result};
+
+use crate::effect_files::Procedure;
 use crate::field::{FieldHost, FieldState};
+use crate::flash::{self, FlashShape};
 use crate::global::{GlobalHost, GlobalWork};
 use crate::ground::Area;
+use crate::particles::ParticleEffect;
 use crate::rng::Rng;
 use crate::scene::{self, SceneHost};
 use crate::scene_files::Placement;
@@ -51,6 +56,18 @@ const MODELS: [&str; 4] = ["itembox1", "itembox2", "itembox3", "itembox1"];
 /// The motion parameter of a box: closed (as made), opening, open.
 const OPENING: i32 = 2;
 const OPEN: i32 = 3;
+/// Closed boxes of these kinds sparkle (the sparkle's file, in the field files' bundle), this far above the box.
+const SPARKLING: [i32; 2] = [0, 3];
+const SPARKLE_FILE: (&str, &str) = ("f_bin", "dds3data/fld/f/bin/TAKARA.D3P.bytes");
+const SPARKLE_RISE: f32 = 80.0;
+/// Opening boxes flash where they sparkle while they open, but boxes of these kinds give off smoke instead (both files
+/// in the field files' bundle).
+const FLASH_FILE: (&str, &str) = ("f_bin", "dds3data/fld/f/bin/takara_get.PCF.bytes");
+const SMOKING: [i32; 2] = [2, 3];
+const SMOKE_FILE: (&str, &str) = ("f_bin", "dds3data/fld/f/bin/F_SMOKE.D3P.bytes");
+/// In these fields the boxes' glows are drawn at this alpha power.
+pub const GLOW_FIELDS: std::ops::RangeInclusive<i32> = 1..=8;
+pub const GLOW_POWER: f32 = 0.25;
 /// The chance (percent) a box holds something, by moon phase.
 const CHANCES: [i32; 9] = [0, 12, 25, 37, 50, 62, 75, 87, 100];
 const ROLL: u32 = 100;
@@ -72,6 +89,10 @@ pub struct TreasureBox {
     unit: i32,
     phase: Phase,
     open_next: bool,
+    /// Its sparkle (a particle effect's number) while closed, and its flash or smoke (an effect object's number) while
+    /// opening.
+    sparkle: Option<i32>,
+    opening: Option<i32>,
     pub(crate) point: usize,
     pub(crate) pos: [f32; 3],
     pub(crate) rot: [f32; 4],
@@ -108,12 +129,16 @@ pub fn place_boxes<C: FieldHost + SceneHost + GlobalHost>(
         } else {
             Phase::Closed
         };
+        let sparkle =
+            (phase == Phase::Closed && SPARKLING.contains(&b.kind)).then(|| sparkle(ctx, pos)).flatten();
         let f = ctx.field();
         f.boxes.push(TreasureBox {
             number: *number,
             unit,
             phase,
             open_next: false,
+            sparkle,
+            opening: None,
             point: *index,
             pos,
             rot: point.rot,
@@ -122,9 +147,50 @@ pub fn place_boxes<C: FieldHost + SceneHost + GlobalHost>(
         f.add_area(Area::ball(AREA_NAME, pos, REACH, SCRIPT, *number));
         walls.push((pos, WALL_HALF, WALL_HEIGHT, NO_PERSON));
     }
-    if !ctx.field().boxes.is_empty() {
-        log::warn!("treasure boxes: their sparkle, glow and the taking effect are not ported");
+}
+
+/// A box's sparkle above `pos`; its effect number.
+fn sparkle<C: SceneHost>(ctx: &mut C, pos: [f32; 3]) -> Option<i32> {
+    particles(ctx, SPARKLE_FILE, pos, "sparkle")
+}
+
+/// Particle effect `file` (in `bundle`) at the sparkle's place above `pos`; its number.
+fn particles<C: SceneHost>(
+    ctx: &mut C,
+    (bundle, file): (&str, &str),
+    pos: [f32; 3],
+    what: &str,
+) -> Option<i32> {
+    let d = ctx.scene_file(bundle, file)?;
+    match ParticleEffect::parse(&d) {
+        Ok(mut p) => {
+            p.place([pos[0], pos[1] - SPARKLE_RISE, pos[2]], [0.0, 0.0, 0.0, 1.0]);
+            Some(ctx.scene().add_particle_effect(p))
+        }
+        Err(e) => {
+            log::warn!("treasure box {what}: {e:#}");
+            None
+        }
     }
+}
+
+/// A box's flash above `pos`; its number.
+fn flash<C: SceneHost>(ctx: &mut C, pos: [f32; 3]) -> Option<i32> {
+    let d = ctx.scene_file(FLASH_FILE.0, FLASH_FILE.1)?;
+    let scene = ctx.scene();
+    let made = flash_shape(&d, scene.effect_rng()).map(|mut f| {
+        f.pos = [pos[0], pos[1] - SPARKLE_RISE, pos[2]];
+        scene.add_flash(f)
+    });
+    made.map_err(|e| log::warn!("treasure box flash: {e:#}")).ok()
+}
+
+/// The flash shape of the first record of procedure file `d`.
+fn flash_shape(d: &[u8], rng: &mut Rng) -> Result<FlashShape> {
+    let proc = Procedure::parse(d, 0)?;
+    let record = proc.records.first().context("no records")?;
+    let shape = flash::parse(proc.kind, d, record[1] as usize).context("not a flash shape")??;
+    Ok(FlashShape::new(shape, rng))
 }
 
 /// Open the box of treasure `number` (when closed).
@@ -139,13 +205,29 @@ pub fn tick<C: FieldHost + SceneHost>(ctx: &mut C, running: bool) {
     for i in 0..ctx.field().boxes.len() {
         let b = ctx.field().boxes[i].clone();
         let next = match b.phase {
-            Phase::Closed if b.open_next => Phase::Opened,
+            Phase::Closed if b.open_next => {
+                // Opening ends the sparkle and starts the flash or the smoke.
+                if let Some(n) = b.sparkle {
+                    ctx.scene().remove_effect_object(n);
+                    ctx.field().boxes[i].sparkle = None;
+                }
+                ctx.field().boxes[i].opening = if SMOKING.contains(&b.kind) {
+                    particles(ctx, SMOKE_FILE, b.pos, "smoke")
+                } else {
+                    flash(ctx, b.pos)
+                };
+                Phase::Opened
+            }
             Phase::Opened => {
                 ctx.scene_view().1.set_motion_parameter(b.unit, OPENING);
                 Phase::Opening
             }
             Phase::Opening if running => {
                 ctx.scene_view().1.set_motion_parameter(b.unit, OPEN);
+                if let Some(n) = b.opening {
+                    ctx.scene().remove_effect_object(n);
+                    ctx.field().boxes[i].opening = None;
+                }
                 Phase::Open
             }
             p => p,
@@ -172,6 +254,8 @@ mod tests {
             unit: 1,
             phase: Phase::Closed,
             open_next: false,
+            sparkle: None,
+            opening: None,
             point: 0,
             pos: [0.0; 3],
             rot: [0.0, 0.0, 0.0, 1.0],

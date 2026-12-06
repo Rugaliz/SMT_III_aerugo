@@ -363,6 +363,20 @@ fn view(t: &Focus, boxed: bool) -> ([f32; 3], [f32; 3]) {
     ([s * reach + x, eye_y, c * reach + z], target)
 }
 
+/// Thought bodies (not hidden by their block) vanish while they talk, past the overview, and come back after.
+pub fn show_bodies<C: ScriptProcessHost>(ctx: &mut C) {
+    let (field, area) = (ctx.field().field, ctx.field().area);
+    for i in 0..ctx.field().people.len() {
+        let p = ctx.field().people[i].clone();
+        if p.body != THOUGHT_BODY
+            || p.block != 0 && ctx.global().blocks.get(field, (field, area), Kind::PersonOff, p.block)
+        {
+            continue;
+        }
+        ctx.scene().show_unit(p.unit, !(p.talking && field > LAST_PLAIN_FIELD));
+    }
+}
+
 /// One tick of what is drawn for a talking thought body: its form fades in, then breathes, and the screen wavers.
 pub fn draw<C: ScriptProcessHost>(ctx: &mut C) {
     let f = ctx.field();

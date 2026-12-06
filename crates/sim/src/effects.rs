@@ -198,7 +198,7 @@ fn channels(c: u32) -> [f32; 4] {
 }
 
 /// The random numbers effects draw.
-fn plus_minus(rng: &mut Rng) -> f32 {
+pub(crate) fn plus_minus(rng: &mut Rng) -> f32 {
     let f = rng.next_f32();
     (f - 0.5) + (f - 0.5)
 }
@@ -706,7 +706,7 @@ impl Effect {
                 Some(Shape::Flash(f)) => {
                     f.pos = at;
                     f.color = COLOR;
-                    out.extend(f.draw(rng));
+                    out.extend(f.draw(rng, view));
                 }
                 Some(Shape::Bolts(b)) => {
                     b.set_position(at);
@@ -715,7 +715,7 @@ impl Effect {
                 }
                 Some(Shape::Particles(p)) => {
                     p.place(at, turned);
-                    sprites.extend(p.draw(rng, order));
+                    sprites.extend(p.draw((&mut *rng, &mut *order), view, out));
                 }
                 None => {}
             }

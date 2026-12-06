@@ -201,7 +201,7 @@ fn other_axes(axis: usize) -> [usize; 2] {
 }
 
 /// What a body checked against the collision found last.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Body {
     old: Vec3,
     /// The floor and the slope it is on.
@@ -210,6 +210,8 @@ pub struct Body {
     /// The name of the place it is on (found anew by every check), and of the area it last walked into.
     pub place: Option<u8>,
     pub area: Option<u8>,
+    /// The automap blocks of the area faces the last check moved it over.
+    pub blocks: Vec<u8>,
 }
 
 /// A name's number, if it is one.
@@ -227,6 +229,7 @@ impl Body {
         } else if a & PLACE_NAME != 0 {
             self.place = name(u32::from(f.names.place));
         } else if a & BEFORE_NAMES == 0 && a & AREA_NAME != 0 {
+            self.blocks.push(f.names.block);
             if f.names.area != 0 {
                 self.area = name(u32::from(f.names.area));
             }
@@ -291,6 +294,7 @@ impl Collision {
     /// Move a body to `to` (the feet). Where it ends up when it touches something.
     pub fn check(&self, body: &mut Body, to: Vec3) -> Option<Vec3> {
         (body.floor, body.slope, body.place) = (None, None, None);
+        body.blocks.clear();
         let mut pos = to;
         pos[1] -= BODY_HEIGHT;
         let way = sub(pos, body.old);
