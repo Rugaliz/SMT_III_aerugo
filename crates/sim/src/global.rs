@@ -31,8 +31,14 @@ pub struct GlobalWork {
     /// Macca, and the spells in effect (Estoma, Riberama, Liftoma, Lightoma: bits 1, 2, 4, 8).
     pub macca: i32,
     pub spells: u32,
-    /// The units of the party's stock (the hero and demons).
+    /// The units of the party's stock (the hero and demons), how many demons the stock holds, and the stock's
+    /// order (units by index) with its length.
     pub party: Vec<Unit>,
+    pub max_stock: i32,
+    pub stock_list: [i32; crate::party::UNITS],
+    pub stock_count: i32,
+    /// The demons registered in the compendium.
+    pub compendium: crate::party::Compendium,
     /// What scripts switched on and off in each area of each field.
     pub blocks: Blocks,
     /// What the automap has uncovered.
@@ -40,6 +46,8 @@ pub struct GlobalWork {
     /// Treasures taken: a bit per treasure number, below 0x100 and from 0x100 on.
     pub treasure: [u8; TREASURE_BYTES],
     pub treasure_high: [u8; TREASURE_HIGH_BYTES],
+    /// How far the party walked toward the next random encounter.
+    pub encounters: crate::encounter::Counters,
 }
 
 /// Bytes of treasure bits, the first number of the second set, and the treasures whose taking also sets an event flag
@@ -77,14 +85,31 @@ impl GlobalWork {
     }
 }
 
-/// A unit of the party's stock: its state bits (1 in use, 2 summoned), demon number, stats (strength, ..., luck) and
-/// the skills it knows.
+/// A unit of the party's stock: its state bits (1 in use, 2 summoned, 0x400 a unique demon), demon number, life and
+/// magic (now and most), bad status, experience and level, stats (strength, -, magic, vitality, agility, luck) and
+/// what skills and the spirits add to them, its unique number, the skills it knows, the stats its level-ups added, the
+/// skills and attributes it inherited, and the demon (and its experience) it was before it changed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Unit {
     pub flag: u32,
     pub id: u16,
+    pub hp: u16,
+    pub max_hp: u16,
+    pub mp: u16,
+    pub max_mp: u16,
+    pub bad_status: u16,
+    pub exp: u32,
+    pub level: u16,
     pub stats: [i8; 6],
+    pub skill_stats: [i8; 6],
+    pub unique: u16,
     pub skills: Vec<i32>,
+    pub spirit_stats: [i8; 6],
+    pub level_stats: [i8; 6],
+    pub inherited: [u16; 24],
+    pub inherited_kinds: [u8; 24],
+    pub before: u16,
+    pub before_exp: u32,
 }
 
 /// The most macca the party carries.
@@ -171,10 +196,15 @@ impl Default for GlobalWork {
             macca: 0,
             spells: 0,
             party: Vec::new(),
+            max_stock: 0,
+            stock_list: [0; crate::party::UNITS],
+            stock_count: 0,
+            compendium: crate::party::Compendium::default(),
             blocks: Blocks::default(),
             automap: crate::automap::AutoMap::default(),
             treasure: [0; TREASURE_BYTES],
             treasure_high: [0; TREASURE_HIGH_BYTES],
+            encounters: crate::encounter::Counters::default(),
         }
     }
 }

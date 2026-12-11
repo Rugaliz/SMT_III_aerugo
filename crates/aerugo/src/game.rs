@@ -15,6 +15,7 @@ use aerugo_sim::mode_select::{self, GameStateOp, ModeSelect, ModeSelectHost, Mod
 use aerugo_sim::movie::{MovieBackend, MovieHost, MovieManager};
 use aerugo_sim::name_entry::{NameEntry, NameEntryHost, NameEntryView};
 use aerugo_sim::names::{NameKind, Names};
+use aerugo_sim::party;
 use aerugo_sim::save::SaveFile;
 use aerugo_sim::scene::{SceneHost, SceneState, SceneView};
 use aerugo_sim::script_process::ScriptProcessHost;
@@ -639,8 +640,8 @@ impl ScriptProcessHost for Game {
     fn sounds(&mut self) -> (&mut Sounds, &mut dyn SoundBackend) {
         (&mut self.sounds, &mut self.game_sound)
     }
-    fn config_bit(&self, bit: u32) -> bool {
-        self.settings.asked(bit) != 0
+    fn config_value(&self, n: u32) -> i32 {
+        self.settings.asked(n)
     }
     fn random(&mut self, limit: u32) -> u32 {
         self.rng.below(limit)
@@ -956,6 +957,11 @@ impl ModeSelectHost for Game {
             }
             GameStateOp::SetConfigBit { bit: DIFFICULTY_NUMBER, value } => {
                 self.settings.set_difficulty(value)
+            }
+            GameStateOp::InitUserWork => {
+                // The party; the rest of the player's work is not made yet.
+                party::new_game(&mut self.global);
+                log::info!("game state is not ported yet: {op:?} (except the party)");
             }
             op => log::info!("game state is not ported yet: {op:?}"),
         }

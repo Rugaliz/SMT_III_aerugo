@@ -229,14 +229,15 @@ pub struct FieldFace {
     pub corners: Vec<[f32; 3]>,
 }
 
-/// The names an area face gives: a floor (two decimal digits as nibbles, low one tens), a place, and an area; and
-/// the automap block it uncovers.
+/// The names an area face gives: a floor (two decimal digits as nibbles, low one tens), a place, and an area; the
+/// automap block it uncovers; and the encounter pack it puts in force.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FaceNames {
     pub floor: u8,
     pub place: u16,
     pub area: u8,
     pub block: u8,
+    pub encounters: i16,
 }
 
 /// The shape of an area on the ground, around its point.
@@ -300,6 +301,7 @@ const FACE_FLOOR: usize = 4;
 const FACE_PLACE: usize = 8;
 const FACE_AREA: usize = 11;
 const FACE_BLOCK: usize = 10;
+const FACE_ENCOUNTERS: usize = 0x1E;
 const TRACK_POS: u32 = 0;
 const TRACK_ROT: u32 = 2;
 const TRACK_FOVY: u32 = 4;
@@ -550,6 +552,7 @@ impl FieldObjects {
                 place: u16_at(d, o + FACE_PLACE)?,
                 area: *d.get(o + FACE_AREA).context("collision face")?,
                 block: *d.get(o + FACE_BLOCK).context("collision face")?,
+                encounters: u16_at(d, o + FACE_ENCOUNTERS)? as i16,
             };
             let mut face = FieldFace { attributes: u32_at(d, o)?, names, corners: Vec::new() };
             for c in 0..corners {

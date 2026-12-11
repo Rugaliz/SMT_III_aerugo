@@ -67,6 +67,11 @@ impl Overview {
         (self.body.place, self.body.area)
     }
 
+    /// The encounter pack of the encounter area the last step was on (0: none).
+    pub fn encounter_area(&self) -> i32 {
+        self.body.encounters
+    }
+
     /// The mark at `pos`; `arriving`: it grows to its size first.
     pub fn new(collision: Collision, pos: Vec3, arriving: bool) -> Self {
         let mut o = Self { collision, pos, old: pos, shown: pos, size: 1.0, ..Self::default() };

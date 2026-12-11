@@ -88,6 +88,7 @@ mod tests {
             id: 0x40,
             stats: [0, 0, 0, 0, 0, luck],
             skills: vec![1, SEARCH_SKILL],
+            ..Unit::default()
         }
     }
 

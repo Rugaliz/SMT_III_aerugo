@@ -6,6 +6,7 @@ use crate::automap;
 use crate::blocks;
 use crate::collision::Collision;
 use crate::demon_search::{self, Search};
+use crate::encounter;
 use crate::event::{self, EventHost};
 use crate::field_effects::{self, AreaEffectGroups};
 use crate::field_files::{
@@ -85,8 +86,9 @@ const CAMERA_AT_DOOR: u8 = 3;
 /// Ticks doors take to open: those with leaves of kinds 5 and 6, and the others.
 const SLOW_DOOR: i32 = 0x28;
 const QUICK_DOOR: i32 = 0x14;
-/// Events numbered from here on are battles.
-const BATTLES: i32 = 1000;
+/// Door events numbered from here on (or negative: the original compares unsigned) lead into the Amala pipes, numbered
+/// from 0 at this value.
+const PIPES: i32 = 1000;
 /// The sound of a warp, and where the overview's mark is.
 const WARP_SOUND: i32 = 0x38;
 const MARK_DIR: &str = "field/wpc";
@@ -220,6 +222,9 @@ pub struct FieldState {
     arriving: bool,
     after: After,
     pub encounters: bool,
+    /// The encounter pack of the area entered, or the one a script chose (0: none). Encounter areas on the ground
+    /// override it.
+    pub encounter_pack: i32,
     pub panels: i32,
     /// The place panel: how far in it is (0 out, 1 in), the way it slides, and the lengths of the names of the
     /// field's places and areas (a name shows when its length is 2 or more).
@@ -297,6 +302,7 @@ impl Default for FieldState {
             arriving: false,
             after: After::default(),
             encounters: false,
+            encounter_pack: 0,
             panels: 0,
             panel_in: 0.0,
             panel_way: 0,
@@ -768,8 +774,8 @@ pub fn call_place<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, at: &Place) {
 /// Start the event a door leads to; the field goes on after it.
 fn start_event<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, door: &Door, field: i32) {
     let event = i32::from(door.field);
-    if event >= BATTLES {
-        return log::warn!("battles by doors are not ported");
+    if !(0..PIPES).contains(&event) {
+        return log::warn!("pipe {} from field {field}: the Amala pipes are not ported", event - PIPES);
     }
     let back = if door.area == 0 && door.back != 0 { i32::from(door.back) } else { field };
     ctx.field().next = (back, event);
@@ -1547,6 +1553,13 @@ pub fn motion_sound<C: ScriptProcessHost>(ctx: &mut C, n: i32, sub: i32) {
     sounds.play_effect_with_id(backend, id);
 }
 
+/// Stop motion sound `n`, `sub` (and music playing under its id).
+pub fn stop_motion_sound<C: ScriptProcessHost>(ctx: &mut C, n: i32, sub: i32) {
+    let id = field_music::motion_sound(n, sub);
+    let (sounds, backend) = ctx.sounds();
+    sounds.stop_sound(backend, id);
+}
+
 /// The motion sound in field 37 area 7 that marks the end of a fight there, for a look of the field's.
 const MARKING_SOUND: (i32, i32, i32) = (37, 7, 0x4C);
 
@@ -1947,6 +1960,14 @@ fn enter<C: EventHost>(ctx: &mut C) {
     ctx.field().old_field = ctx.field().field;
     ctx.field().field = field;
     ctx.field().area = area;
+    // Changing fields starts the walk toward an encounter over; the area's pack is in force (fields past the table
+    // keep the one they had).
+    if !same {
+        encounter::reset(ctx.global());
+    }
+    if let Some(p) = encounter::field_pack(ctx.global(), field, area) {
+        ctx.field().encounter_pack = p;
+    }
     let name = format!("{k}_{area:03}");
     // The field's texts, effects and voices.
     if !same {
@@ -2340,6 +2361,7 @@ fn count_steps<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>) {
     if f.uncounted > 0 {
         return;
     }
+    let walked = step;
     if f.field < OVERVIEW_FIELDS {
         step *= OVERVIEW_STEP;
     }
@@ -2370,6 +2392,40 @@ fn count_steps<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>) {
         }
     }
     ctx.field().search.last_age = moon.age;
+    // (Dante's chase, which forces a battle here once its flag is set, is not ported.)
+    random_encounter(ctx, walked);
+}
+
+/// What the port does when an encounter comes: battles are not ported yet, so it takes the original's way for
+/// encounters that are skipped (rolled and counted as usual, then started over with a grey flash).
+const SKIP_ENCOUNTERS: bool = true;
+/// The skipped encounter's flash: from this grey, over these ticks.
+const SKIPPED_FLASH: u8 = 0x80;
+const SKIPPED_FLASH_TICKS: u16 = 6;
+/// On the easiest difficulty, walking counts this much toward encounters.
+const EASIEST_WALK: f32 = 0.3;
+
+/// Walking `walked` (this tick's step) toward a random encounter, while scripts allow encounters.
+fn random_encounter<C: ScriptProcessHost>(ctx: &mut C, walked: f32) {
+    if !ctx.field().encounters {
+        return;
+    }
+    let mut length = walked;
+    if ctx.config_value(script_process::CONFIG_DIFFICULTY) == 0 {
+        length *= EASIEST_WALK;
+    }
+    let f = ctx.field();
+    let area = f.overview.as_ref().map_or_else(|| f.walk.encounter_area(), |o| o.encounter_area());
+    let pack = if area != 0 { area } else { f.encounter_pack };
+    let mut rng = ctx.scene().random;
+    let rolled = encounter::roll(ctx.global(), &mut rng, pack, length);
+    ctx.scene().random = rng;
+    let Some(rolled) = rolled else { return };
+    if SKIP_ENCOUNTERS {
+        log::warn!("encounter {} of pack {pack} (battles are not ported)", rolled.encounter);
+        encounter::reset(ctx.global());
+        ctx.fade().fade_in(SKIPPED_FLASH, SKIPPED_FLASH, SKIPPED_FLASH, SKIPPED_FLASH_TICKS);
+    }
 }
 
 /// The blocks of the area's people their bits hide.

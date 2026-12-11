@@ -14,6 +14,7 @@ use crate::global::{GlobalHost, MOON_MOVES};
 use crate::message::{MessageEnv, MessageHost, MessageManager};
 use crate::movie::{self, MovieHost};
 use crate::name_entry::{self, NameEntryHost};
+use crate::party;
 use crate::picture;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::scene::{self, SceneHost};
@@ -67,6 +68,7 @@ mod cmd {
     pub const PAD_ON: u16 = 97;
     pub const ENCOUNTERS_ON: u16 = 110;
     pub const ENCOUNTERS_OFF: u16 = 111;
+    pub const ENCOUNTER_PACK: u16 = 540;
     pub const CALL_AREA: u16 = 152;
     pub const PANELS: u16 = 195;
     pub const MOON_PHASE: u16 = 37;
@@ -130,6 +132,24 @@ mod cmd {
     pub const QUAKE_ON: u16 = 171;
     pub const QUAKE_OFF: u16 = 172;
     pub const REMOVE_UNIT: u16 = 22;
+    /// As REMOVE_UNIT (the original frees less memory with it).
+    pub const REMOVE_UNIT_KEEP: u16 = 404;
+    pub const TRACE_PATH: u16 = 139;
+    pub const CREATE_CAMERA: u16 = 117;
+    pub const CAMERA_POSITION: u16 = 119;
+    pub const CAMERA_TURN: u16 = 218;
+    pub const SCREEN_FOVY: u16 = 109;
+    pub const UNIT_COLOR: u16 = 178;
+    /// Frees unused memory in the original.
+    pub const FREE_MEMORY: u16 = 403;
+    pub const MOTION_SOUND_STOP: u16 = 500;
+    pub const PARTY_DAMAGE: u16 = 314;
+    pub const ADD_DEMON: u16 = 225;
+    pub const UNIQUE_LEAVES: u16 = 335;
+    pub const UNIQUE_IN_STOCK: u16 = 336;
+    pub const UNIQUE_DISMISSABLE: u16 = 337;
+    pub const UNIQUE_KEPT: u16 = 338;
+    pub const UNIQUE_DEMON: u16 = 346;
     pub const BLURS_OFF: u16 = 67;
     pub const SCREEN_BLUR: u16 = 189;
     pub const BLUR_ON: u16 = 65;
@@ -259,8 +279,9 @@ const IDENTITY: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// The last cut an effect file can start.
 const LAST_EFFECT_CUT: i32 = 2;
 const CONFIG_FLAG: i32 = 0xAF2;
-/// That configuration bit.
+/// That configuration bit: the difficulty (0 the easiest).
 const CONFIG_FLAG_BIT: u32 = 9;
+pub const CONFIG_DIFFICULTY: u32 = CONFIG_FLAG_BIT;
 
 /// What script processes need from the game.
 pub trait ScriptProcessHost:
@@ -268,8 +289,8 @@ pub trait ScriptProcessHost:
 {
     /// The sound system and what plays its clips.
     fn sounds(&mut self) -> (&mut Sounds, &mut dyn SoundBackend);
-    /// A game configuration bit.
-    fn config_bit(&self, bit: u32) -> bool;
+    /// A game configuration value, by the number scripts and the game logic ask it by.
+    fn config_value(&self, n: u32) -> i32;
     /// Commands already reported as not ported (each is reported once).
     /// A random number below `limit`.
     fn random(&mut self, limit: u32) -> u32;
@@ -401,7 +422,28 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
                 let id = scene::add_unit(self.ctx, i[0], i[1]);
                 work.set_return(id);
             }
-            cmd::REMOVE_UNIT => scene::remove_unit(self.ctx, i[0]),
+            cmd::REMOVE_UNIT | cmd::REMOVE_UNIT_KEEP => scene::remove_unit(self.ctx, i[0]),
+            cmd::TRACE_PATH => self.ctx.scene().trace(i[0], i[1], i[2], i[3], i[4]),
+            cmd::CREATE_CAMERA => {
+                let id = self.ctx.scene().create_camera();
+                work.set_return(id);
+            }
+            cmd::CAMERA_POSITION => {
+                let v = self.floats(work, 1);
+                self.ctx.scene().set_camera_pos(i[0], v);
+            }
+            cmd::CAMERA_TURN => {
+                let q = [1, 2, 3, 4].map(|n| work.float_arg(self, n));
+                self.ctx.scene().set_camera_rot(i[0], q);
+            }
+            cmd::SCREEN_FOVY => {
+                let degrees = work.float_arg(self, 0);
+                self.ctx.scene().set_screen_fovy(degrees);
+            }
+            cmd::UNIT_COLOR => {
+                let rgb = [2, 3, 4].map(|n| work.float_arg(self, n));
+                self.ctx.scene().color_unit(i[0], i[1], rgb);
+            }
             cmd::SEARCH => {
                 let name = String::from_utf8_lossy(work.str_arg(0)).trim_end_matches('\0').to_string();
                 let id = self.ctx.scene().search(&name);
@@ -678,7 +720,7 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
             cmd::FLAG_CHECK => {
                 let n = work.int_arg(self, 0);
                 let v = if n == CONFIG_FLAG {
-                    !self.ctx.config_bit(CONFIG_FLAG_BIT)
+                    self.ctx.config_value(CONFIG_FLAG_BIT) == 0
                 } else {
                     self.ctx.global().flag(n)
                 };
@@ -974,6 +1016,10 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 self.ctx.field().encounters = index == cmd::ENCOUNTERS_ON;
                 true
             }
+            cmd::ENCOUNTER_PACK => {
+                self.ctx.field().encounter_pack = work.int_arg(self, 0);
+                true
+            }
             cmd::PANELS => {
                 let mode = work.int_arg(self, 0);
                 field::set_panels(self.ctx, mode);
@@ -981,6 +1027,46 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
             }
             // Files are read when they are needed.
             cmd::PRELOAD_AREA => true,
+            // Memory is the port's own business.
+            cmd::FREE_MEMORY => true,
+            cmd::PARTY_DAMAGE => {
+                let mode = work.int_arg(self, 0);
+                let difficulty = self.ctx.config_value(CONFIG_DIFFICULTY);
+                party::party_damage(self.ctx.global(), mode, difficulty);
+                true
+            }
+            cmd::ADD_DEMON => {
+                let a = [0, 1, 2].map(|n| work.int_arg(self, n));
+                party::add_demon_command(self.ctx.global(), a[0], a[1], a[2]);
+                true
+            }
+            cmd::UNIQUE_LEAVES => {
+                let unique = work.int_arg(self, 0);
+                party::unique_leaves(self.ctx.global(), unique);
+                true
+            }
+            cmd::UNIQUE_IN_STOCK => {
+                let unique = work.int_arg(self, 0);
+                let found = party::find_unique(self.ctx.global(), unique).is_some();
+                work.set_return(i32::from(found));
+                true
+            }
+            cmd::UNIQUE_DISMISSABLE | cmd::UNIQUE_KEPT => {
+                let unique = work.int_arg(self, 0);
+                party::keep_unique(self.ctx.global(), unique, index == cmd::UNIQUE_KEPT);
+                true
+            }
+            cmd::UNIQUE_DEMON => {
+                let unique = work.int_arg(self, 0);
+                let id = party::unique_id(self.ctx.global(), unique);
+                work.set_return(id);
+                true
+            }
+            cmd::MOTION_SOUND_STOP => {
+                let (n, sub) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                field::stop_motion_sound(self.ctx, n, sub);
+                true
+            }
             cmd::ADD_MACCA => {
                 let n = work.int_arg(self, 0);
                 self.ctx.global().add_macca(n);

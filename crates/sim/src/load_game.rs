@@ -245,6 +245,8 @@ fn end<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
         return 0;
     }
     ctx.global().set_flag(FLAG_LOADED);
+    // Going on from a save starts the walk toward an encounter over (the saved counts are not used).
+    crate::encounter::reset(ctx.global());
     if ctx.load_game().suspended {
         if let Some(saves) = ctx.saves() {
             field::call_place(ctx, s, &saves.suspended_at);

@@ -23,6 +23,13 @@ use crate::unit_models::unit_model;
 
 /// Vertical field of view before any camera sets one.
 const DEFAULT_FOVY: f32 = 0.753_982_3;
+/// A camera a script makes: its field of view, used only when it is selected with its own.
+const CREATED_FOVY: f32 = 0.628_318_55;
+/// The screen's field of view is set only between these (radians; the scripts give degrees).
+const SCREEN_FOVY: (f32, f32) = (5.0, 180.0);
+const DEGREE: f32 = 0.017_453_292;
+/// A model's color at first (each channel 128 of 128).
+const MODEL_COLOR: [f32; 3] = [1.0; 3];
 /// Alpha bytes over this are opaque.
 const OPAQUE: f32 = 128.0;
 /// Motions wait this many ticks to blend into the waiting motion.
@@ -458,6 +465,8 @@ enum Doing {
         way: [f32; 3],
         turn: f32,
     },
+    /// Stepping along a path, a frame of it each tick.
+    Trace(PathMotion),
 }
 
 /// A unit's own light.
@@ -605,6 +614,11 @@ pub struct Unit {
     pub transparency: Option<f32>,
     alpha: f32,
     alpha_move: Option<Move<1>>,
+    /// The model's color (1 = as made), and its change over time.
+    model_color: [f32; 3],
+    color_move: Option<Move<3>>,
+    /// The color its materials are given once a script has set one (their own until then).
+    pub color: Option<[f32; 3]>,
     start: Option<MotionStart>,
     motion: i32,
     mode: MotionMode,
@@ -900,10 +914,67 @@ impl SceneState {
     pub fn select_camera(&mut self, id: i32) {
         match self.object(id) {
             Some(&Object::Camera(c)) => {
+                // A camera a script made keeps the field of view on the screen.
+                if c >= self.objects.cameras.len() {
+                    self.cameras[c].fovy = self.still_camera_at(1.0).map_or(DEFAULT_FOVY, |v| v.fovy);
+                }
                 self.camera = Some(c);
                 self.following = false;
             }
             _ => log::warn!("camera selection: {id} is not a camera"),
+        }
+    }
+
+    /// A camera made by a script: at the origin, unturned; its id.
+    pub fn create_camera(&mut self) -> i32 {
+        let place =
+            Placement { name: String::new(), pos: [0.0; 3], rot: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3] };
+        self.cameras.push(FieldCamera { place, fovy: CREATED_FOVY });
+        self.moves.push(None);
+        self.add_object("", Object::Camera(self.cameras.len() - 1))
+    }
+
+    /// Put a camera at `pos` (the follow camera, below 0, is not moved by the game's scripts).
+    pub fn set_camera_pos(&mut self, id: i32, pos: [f32; 3]) {
+        match self.object(id) {
+            Some(&Object::Camera(c)) => self.cameras[c].place.pos = pos,
+            _ => log::warn!("camera position: {id} is not a placed camera"),
+        }
+    }
+
+    /// Turn a camera (a quaternion).
+    pub fn set_camera_rot(&mut self, id: i32, rot: [f32; 4]) {
+        match self.object(id) {
+            Some(&Object::Camera(c)) => self.cameras[c].place.rot = rot,
+            _ => log::warn!("camera turn: {id} is not a placed camera"),
+        }
+    }
+
+    /// The screen's field of view, given in degrees; the original takes it only when its radians lie between 5 and
+    /// 180, so never for a usable angle.
+    pub fn set_screen_fovy(&mut self, degrees: f32) {
+        let fovy = degrees * DEGREE;
+        if !(SCREEN_FOVY.0 < fovy && fovy < SCREEN_FOVY.1) {
+            return log::debug!("screen field of view {degrees} refused");
+        }
+        if self.following {
+            if let Some(f) = &mut self.follow {
+                f.fovy = fovy;
+            }
+        } else if let Some(c) = self.camera {
+            self.cameras[c].fovy = fovy;
+        }
+    }
+
+    /// Change a unit's color to `rgb` over `ticks` (at once with 0).
+    pub fn color_unit(&mut self, unit: i32, ticks: i32, rgb: [f32; 3]) {
+        // Colors pass through bytes.
+        let rgb = rgb.map(color_byte);
+        let Some(u) = self.unit_mut(unit) else { return };
+        if ticks == 0 {
+            (u.model_color, u.color, u.color_move) = (rgb, Some(rgb), None);
+        } else {
+            u.color_move = Some(Move { base: u.model_color, target: rgb, now: -1, max: ticks });
         }
     }
 
@@ -1439,6 +1510,26 @@ impl SceneState {
         }
     }
 
+    /// Move a unit along a path, a frame each tick (`back`: from its end to its start). `along`: the path moves it
+    /// (the other way, walking from one point of the path to the next, is not used by the game's scripts); `turn`:
+    /// how it turns (only 0, not at all, is used).
+    pub fn trace(&mut self, unit: i32, path: i32, along: i32, turn: i32, back: i32) {
+        let Some(&Object::Path(p)) = self.object(path) else {
+            return log::warn!("unit path move: {path} is not a path");
+        };
+        if along != 1 || turn != 0 || !(0..=1).contains(&back) {
+            return log::warn!("unit path move ({along}, {turn}, {back}) is not ported");
+        }
+        let mut m = PathMotion::new(p);
+        if back == 1 {
+            m.back = true;
+            m.frame = self.objects.paths[p].last_frame();
+        }
+        if let Some(u) = self.unit_mut(unit) {
+            u.doing = Doing::Trace(m);
+        }
+    }
+
     /// Turn a unit the way a point does, `turn` hundredths of the way each tick.
     pub fn turn_unit(&mut self, unit: i32, point: i32, turn: i32) {
         let Some(&Object::Point(p)) = self.object(point) else {
@@ -1712,7 +1803,7 @@ impl SceneState {
         }
         let (speech, timed) = (self.speech, self.lips.timed());
         for u in &mut self.units {
-            u.tick(view);
+            u.tick(view, &self.objects.paths);
             if u.controlled.is_none() {
                 u.tick_groups(view, speech, timed);
                 u.tick_sounds(view, &mut self.sounds);
@@ -1732,7 +1823,7 @@ impl SceneState {
         if active != self.last_camera {
             let at = |c: (Option<usize>, bool)| match c {
                 (_, true) => self.follow.map(|f| f.eye.now),
-                (c, _) => c.and_then(|c| self.objects.cameras.get(c)).map(|c| c.place.pos),
+                (c, _) => c.and_then(|c| self.cameras.get(c)).map(|c| c.place.pos),
             };
             let close = match (at(self.last_camera), at(active)) {
                 (Some(a), Some(b)) => {
@@ -2072,7 +2163,7 @@ impl Unit {
         (self.motion, self.mode, self.start) = (motion, MotionMode::Loop, None);
     }
 
-    fn tick(&mut self, view: &mut dyn SceneView) {
+    fn tick(&mut self, view: &mut dyn SceneView, paths: &[FieldPath]) {
         if let Some(c) = &mut self.light_change {
             c.now += 1;
             if c.now >= c.max {
@@ -2094,6 +2185,14 @@ impl Unit {
                 }
             }
         }
+        if let Some(m) = &mut self.color_move {
+            let (v, done) = m.step();
+            self.model_color = v.map(color_byte);
+            self.color = Some(self.model_color);
+            if done {
+                self.color_move = None;
+            }
+        }
         if self.controlled.is_some() || self.posed {
             return;
         }
@@ -2113,6 +2212,24 @@ impl Unit {
                 if self.turn_towards(way, turn) {
                     self.doing = Doing::Rest;
                 }
+            }
+            Doing::Trace(m) => {
+                let mut m = *m;
+                let Some(path) = paths.get(m.path) else {
+                    self.doing = Doing::Rest;
+                    return;
+                };
+                let last = path.last_frame();
+                if !m.arrived(last) {
+                    self.keep_moving(view);
+                    m.advance(last);
+                    if let Some(at) = path.pos.at(m.frame) {
+                        self.place.pos = at;
+                    }
+                    self.doing = Doing::Trace(m);
+                    return;
+                }
+                self.doing = Doing::Rest;
             }
             Doing::Motion(ticks) => {
                 *ticks += 1;
@@ -2211,17 +2328,22 @@ impl Unit {
 impl Unit {
     /// One tick of walking.
     fn walk(&mut self, view: &mut dyn SceneView, way: [f32; 3], step: f32, turn: f32) {
-        if let Some(s) = self.start.filter(|s| s.motion != self.motion) {
-            self.motion = s.motion;
-            view.play_motion(self.id, s.motion, s.blend as f32 / crate::GAME_TICK_HZ as f32);
-        } else if self.start.is_none() && view.motion_ended(self.id) {
-            view.play_motion(self.id, self.motion, 0.0);
-        }
+        self.keep_moving(view);
         let to = flat(way);
         self.turn_towards(to, turn);
         let dir = if turn == 0.0 { to } else { facing(self.place.rot) };
         for (p, d) in self.place.pos.iter_mut().zip(dir) {
             *p += d * step;
+        }
+    }
+
+    /// While it moves: the motion a script started begins, and the one it is in goes on.
+    fn keep_moving(&mut self, view: &mut dyn SceneView) {
+        if let Some(s) = self.start.filter(|s| s.motion != self.motion) {
+            self.motion = s.motion;
+            view.play_motion(self.id, s.motion, s.blend as f32 / crate::GAME_TICK_HZ as f32);
+        } else if self.start.is_none() && view.motion_ended(self.id) {
+            view.play_motion(self.id, self.motion, 0.0);
         }
     }
 
@@ -2238,6 +2360,11 @@ impl Unit {
         self.place.rot = quat_mul(quat_y(angle), self.place.rot);
         false
     }
+}
+
+/// A color channel as the original keeps it: in a byte, 128 being 1.
+fn color_byte(v: f32) -> f32 {
+    ((v * 128.0) as i32 & 0xFF) as f32 / 128.0
 }
 
 /// Where the light of a shadow shines from, `back` along its way (x, z) from a caster at `p`.
@@ -2483,6 +2610,9 @@ fn place_model(
         transparency: None,
         alpha: 1.0,
         alpha_move: None,
+        model_color: MODEL_COLOR,
+        color_move: None,
+        color: None,
         start: None,
         motion: 0,
         mode: MotionMode::Loop,
@@ -2671,6 +2801,9 @@ mod tests {
             transparency: None,
             alpha: 1.0,
             alpha_move: None,
+            model_color: MODEL_COLOR,
+            color_move: None,
+            color: None,
             start: None,
             motion: 0,
             mode: MotionMode::Loop,
@@ -2706,6 +2839,66 @@ mod tests {
         s.set_unit_rot(id, [0.0, -90.0, 0.0]);
         let q = quat_y(std::f32::consts::FRAC_PI_2);
         assert!(s.units[0].place.rot.iter().zip(q).all(|(a, b)| (a - b).abs() < 1e-6));
+    }
+
+    #[test]
+    fn created_cameras_keep_the_screens_field_of_view() {
+        let mut s = scene();
+        let cam01 = s.search("cam01");
+        s.select_camera(cam01);
+        let id = s.create_camera();
+        s.set_camera_pos(id, [1.0, 2.0, 3.0]);
+        s.set_camera_rot(id, [0.0, -0.53, 0.0, 0.85]);
+        s.select_camera(id);
+        let c = s.camera().unwrap();
+        assert_eq!((c.pos, c.rot, c.fovy), ([1.0, 2.0, 3.0], [0.0, -0.53, 0.0, 0.85], 0.5));
+        // Usable angles are refused.
+        s.set_screen_fovy(90.0);
+        assert_eq!(s.camera().unwrap().fovy, 0.5);
+        s.set_screen_fovy(300.0);
+        assert_eq!(s.camera().unwrap().fovy, 300.0 * DEGREE);
+    }
+
+    #[test]
+    fn unit_colors_change_through_bytes() {
+        let (mut s, mut v) = (scene(), View::default());
+        let id = s.units[0].id;
+        assert_eq!(s.units[0].color, None);
+        s.color_unit(id, 2, [0.1; 3]);
+        s.tick(&mut v);
+        assert_eq!(s.units[0].color, Some([1.0; 3]));
+        s.tick(&mut v);
+        // Half way from 128 to 12, kept in a byte.
+        assert_eq!(s.units[0].color, Some([70.0 / 128.0; 3]));
+        s.tick(&mut v);
+        assert_eq!(s.units[0].color, Some([12.0 / 128.0; 3]));
+        assert_eq!(s.units[0].color_move, None);
+        s.color_unit(id, 0, [0.6; 3]);
+        assert_eq!(s.units[0].color, Some([76.0 / 128.0; 3]));
+    }
+
+    #[test]
+    fn units_trace_paths_a_frame_each_tick() {
+        let (mut s, mut v) = (scene(), View::default());
+        s.objects.paths[0].pos = Track { keys: vec![(0.0, [0.0; 3]), (2.0, [10.0, 0.0, 20.0])] };
+        let (id, path) = (s.units[0].id, s.search("cam01_MOTION"));
+        s.trace(id, path, 1, 0, 0);
+        s.tick(&mut v);
+        assert_eq!(s.units[0].place.pos, [5.0, 0.0, 10.0]);
+        s.tick(&mut v);
+        assert_eq!(s.units[0].place.pos, [10.0, 0.0, 20.0]);
+        assert!(!s.unit_rests(id));
+        // Waiting again the tick after it reaches the end.
+        s.tick(&mut v);
+        assert!(s.unit_rests(id));
+        // Backward: from the end to the start.
+        s.trace(id, path, 1, 0, 1);
+        s.tick(&mut v);
+        assert_eq!(s.units[0].place.pos, [5.0, 0.0, 10.0]);
+        // Variants the scripts don't use are refused.
+        s.units[0].doing = Doing::Rest;
+        s.trace(id, path, 0, 0, 0);
+        assert!(s.unit_rests(id));
     }
 
     #[test]

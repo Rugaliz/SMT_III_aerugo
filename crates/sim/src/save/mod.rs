@@ -49,7 +49,11 @@ mod at {
     pub const ITEMS: usize = 7082;
     pub const MOON: usize = 2662;
     pub const MACCA: usize = 2682;
+    pub const MAX_STOCK: usize = 2690;
     pub const UNITS: usize = 2694;
+    pub const STOCK_LIST: usize = 7014;
+    pub const STOCK_COUNT: usize = 7078;
+    pub const COMPENDIUM: usize = 57470;
     pub const BLOCKS: usize = 8026;
     pub const TREASURE: usize = 50266;
     /// The automap: fields 10 to 39, 40 to 47, 60 and 61 (the last missing from slots of old versions); blocks 33 to 64
@@ -62,6 +66,9 @@ mod at {
     pub const EXTRA_AUTOMAP_EXTRA: usize = 4864;
     pub const TREASURE_HIGH: usize = 50306;
     pub const SPELLS: usize = 2686;
+    /// The distance (f32) and count (u16) toward the next random encounter.
+    pub const ENCOUNTER_DISTANCE: usize = 7638;
+    pub const ENCOUNTER_COUNT: usize = 7642;
     pub const DIGGING: usize = 50302;
     pub const MAGATAMA_WORN: usize = 7644;
     pub const MAGATAMA: usize = 7645;
@@ -80,10 +87,47 @@ const UNIT_BYTES: usize = 270;
 mod unit {
     pub const FLAG: usize = 0;
     pub const ID: usize = 4;
+    pub const HP: usize = 6;
+    pub const MAX_HP: usize = 8;
+    pub const MP: usize = 10;
+    pub const MAX_MP: usize = 12;
+    pub const BAD_STATUS: usize = 14;
+    pub const EXP: usize = 16;
+    pub const LEVEL: usize = 20;
     pub const STATS: usize = 22;
+    pub const SKILL_STATS: usize = 28;
+    pub const UNIQUE: usize = 34;
     pub const SKILL_COUNT: usize = 48;
     pub const SKILLS: usize = 52;
     pub const SKILL_SLOTS: usize = 24;
+    pub const SPIRIT_STATS: usize = 164;
+    pub const LEVEL_STATS: usize = 170;
+    pub const INHERITED: usize = 176;
+    pub const INHERITED_KINDS: usize = 224;
+    pub const BEFORE: usize = 248;
+    pub const BEFORE_EXP: usize = 258;
+}
+
+/// The compendium: its count, then its entries and where an entry keeps its fields.
+const COMPENDIUM_ENTRIES: usize = 184;
+const ENTRY_BYTES: usize = 176;
+mod entry {
+    pub const ID: usize = 0;
+    pub const MAX_HP: usize = 4;
+    pub const MAX_MP: usize = 6;
+    pub const EXP: usize = 8;
+    pub const LEVEL: usize = 12;
+    pub const STATS: usize = 14;
+    pub const SKILL_STATS: usize = 20;
+    pub const SKILL_COUNT: usize = 26;
+    pub const SKILLS: usize = 28;
+    pub const SPIRIT_STATS: usize = 76;
+    pub const LEVEL_STATS: usize = 82;
+    pub const INHERITED: usize = 88;
+    pub const INHERITED_KINDS: usize = 136;
+    pub const BEFORE: usize = 160;
+    pub const FLAG: usize = 164;
+    pub const BEFORE_EXP: usize = 172;
 }
 
 /// Items a slot has counts of, and UTF-16 units a person's names and nickname have.
@@ -346,11 +390,64 @@ impl Slot {
                 let u = at::UNITS + n * UNIT_BYTES;
                 let count =
                     usize::try_from(i32_at(d, u + unit::SKILL_COUNT)).unwrap_or(0).min(unit::SKILL_SLOTS);
+                let h = |o: usize| u16_at(d, u + o);
+                let b = |o: usize| -> [i8; 6] { std::array::from_fn(|i| d[u + o + i] as i8) };
                 Unit {
                     flag: u32_at(d, u + unit::FLAG),
-                    id: u16::from_le_bytes([d[u + unit::ID], d[u + unit::ID + 1]]),
-                    stats: std::array::from_fn(|i| d[u + unit::STATS + i] as i8),
+                    id: h(unit::ID),
+                    hp: h(unit::HP),
+                    max_hp: h(unit::MAX_HP),
+                    mp: h(unit::MP),
+                    max_mp: h(unit::MAX_MP),
+                    bad_status: h(unit::BAD_STATUS),
+                    exp: u32_at(d, u + unit::EXP),
+                    level: h(unit::LEVEL),
+                    stats: b(unit::STATS),
+                    skill_stats: b(unit::SKILL_STATS),
+                    unique: h(unit::UNIQUE),
                     skills: (0..count).map(|i| i32_at(d, u + unit::SKILLS + 4 * i)).collect(),
+                    spirit_stats: b(unit::SPIRIT_STATS),
+                    level_stats: b(unit::LEVEL_STATS),
+                    inherited: std::array::from_fn(|i| h(unit::INHERITED + 2 * i)),
+                    inherited_kinds: std::array::from_fn(|i| d[u + unit::INHERITED_KINDS + i]),
+                    before: h(unit::BEFORE),
+                    before_exp: u32_at(d, u + unit::BEFORE_EXP),
+                }
+            })
+            .collect();
+        g.max_stock = i32_at(d, at::MAX_STOCK);
+        g.stock_list = std::array::from_fn(|i| i32_at(d, at::STOCK_LIST + 4 * i));
+        g.stock_count = i32_at(d, at::STOCK_COUNT);
+        g.encounters = crate::encounter::Counters {
+            distance: f32::from_bits(u32_at(d, at::ENCOUNTER_DISTANCE)),
+            count: u16_at(d, at::ENCOUNTER_COUNT),
+            threshold: 0,
+        };
+        let c = at::COMPENDIUM;
+        let count = usize::try_from(i32_at(d, c)).unwrap_or(0).min(COMPENDIUM_ENTRIES);
+        g.compendium.entries = (0..count)
+            .map(|n| {
+                let e = c + 16 + n * ENTRY_BYTES;
+                let h = |o: usize| u16_at(d, e + o);
+                let b = |o: usize| -> [i8; 6] { std::array::from_fn(|i| d[e + o + i] as i8) };
+                let skills = usize::from(h(entry::SKILL_COUNT)).min(unit::SKILL_SLOTS);
+                Unit {
+                    flag: u32_at(d, e + entry::FLAG),
+                    id: h(entry::ID),
+                    max_hp: h(entry::MAX_HP),
+                    max_mp: h(entry::MAX_MP),
+                    exp: u32_at(d, e + entry::EXP),
+                    level: h(entry::LEVEL),
+                    stats: b(entry::STATS),
+                    skill_stats: b(entry::SKILL_STATS),
+                    skills: (0..skills).map(|i| i32::from(h(entry::SKILLS + 2 * i))).collect(),
+                    spirit_stats: b(entry::SPIRIT_STATS),
+                    level_stats: b(entry::LEVEL_STATS),
+                    inherited: std::array::from_fn(|i| h(entry::INHERITED + 2 * i)),
+                    inherited_kinds: std::array::from_fn(|i| d[e + entry::INHERITED_KINDS + i]),
+                    before: h(entry::BEFORE),
+                    before_exp: u32_at(d, e + entry::BEFORE_EXP),
+                    ..Unit::default()
                 }
             })
             .collect();
@@ -359,8 +456,13 @@ impl Slot {
             g.party
                 .iter()
                 .filter(|u| u.flag & 1 != 0)
-                .map(|u| (u.flag, u.id, u.stats, &u.skills))
+                .map(|u| (u.flag, u.id, u.level, u.hp, u.stats, &u.skills))
                 .collect::<Vec<_>>()
+        );
+        log::debug!(
+            "stock: {:?}; compendium: {} entries",
+            &g.stock_list[..usize::try_from(g.stock_count).unwrap_or(0).min(UNITS)],
+            g.compendium.entries.len()
         );
         for who in 0..PEOPLE {
             let counts = [0, 1].map(|i| usize::from(d[at::NAME_COUNTS + who * 2 + i]));

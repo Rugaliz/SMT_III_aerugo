@@ -365,6 +365,12 @@ impl Sounds {
         }
     }
 
+    /// Stop sound `id` (−1: all): its effects, and music channels playing under that id (fading out).
+    pub fn stop_sound(&mut self, b: &mut dyn SoundBackend, id: i32) {
+        self.stop_effects(b, id);
+        self.fade_out_channels(b, id, STOP_FADE);
+    }
+
     // Music.
 
     /// Play music number `n` (unless it is the current one).

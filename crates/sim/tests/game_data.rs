@@ -271,3 +271,24 @@ fn treasure_sparkle_orbits_with_ribbons() {
     }
     assert!(sprites > 0 && ribbons > 0, "{sprites} sprites, {ribbons} ribbons");
 }
+
+#[test]
+fn encounter_areas_name_packs() {
+    // f015 area 1 and f022 area 9 have encounter areas with packs of their own.
+    for (field, area, pack) in [(15, 1, 122), (22, 9, 19)] {
+        let path = format!("dds3data/fld/f/f{field:03}/f{field:03}_{area:03}.f2.bytes");
+        let Some(d) = text_asset(&format!("f{field:03}"), &path) else {
+            eprintln!("AERUGO_GAME_DIR not set, skipping");
+            return;
+        };
+        let o = aerugo_sim::scene_files::FieldObjects::parse(&d).expect("objects");
+        let packs: HashSet<i16> = o
+            .collision
+            .iter()
+            .flatten()
+            .filter(|f| f.attributes & 0x2000 != 0)
+            .map(|f| f.names.encounters)
+            .collect();
+        assert_eq!(packs, HashSet::from([pack]), "f{field:03}_{area:03}");
+    }
+}

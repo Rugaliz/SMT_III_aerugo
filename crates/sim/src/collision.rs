@@ -12,6 +12,8 @@ const SLOPE: u32 = 0x100;
 const FLOOR_NAME: u32 = 0x40;
 const PLACE_NAME: u32 = 0x1000;
 const AREA_NAME: u32 = 0x800;
+/// Areas that put an encounter pack in force.
+const ENCOUNTERS: u32 = 0x2000;
 /// Areas checked before the area names and slopes, which they rule out: encounters, footsteps, sky and water,
 /// and a kind with no effect here; and one checked between the area names and the slopes.
 const BEFORE_NAMES: u32 = 0x2000 | 0x200 | 0x8000 | 0x400;
@@ -212,6 +214,8 @@ pub struct Body {
     pub area: Option<u8>,
     /// The automap blocks of the area faces the last check moved it over.
     pub blocks: Vec<u8>,
+    /// The encounter pack of the last encounter area the last move was on (0: none; kept while not moving).
+    pub encounters: i32,
 }
 
 /// A name's number, if it is one.
@@ -228,6 +232,8 @@ impl Body {
             self.place = name((b >> 4) + (b & 0xF) * 10);
         } else if a & PLACE_NAME != 0 {
             self.place = name(u32::from(f.names.place));
+        } else if a & ENCOUNTERS != 0 {
+            self.encounters = i32::from(f.names.encounters);
         } else if a & BEFORE_NAMES == 0 && a & AREA_NAME != 0 {
             self.blocks.push(f.names.block);
             if f.names.area != 0 {
@@ -301,6 +307,7 @@ impl Collision {
         if dot(way, way).sqrt() < STILL {
             return None;
         }
+        body.encounters = 0;
         // The faces looking along the way the body moves least come last.
         let last = if way[0].abs() > way[2].abs() { 0 } else { 2 };
         let mut hit = false;
@@ -362,6 +369,7 @@ impl Collision {
         if dot(way, way).sqrt() < STILL {
             return None;
         }
+        body.encounters = 0;
         let last = if way[0].abs() > way[2].abs() { 0 } else { 2 };
         let mut hit = false;
         for pass in [false, true] {

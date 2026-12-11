@@ -344,7 +344,7 @@ impl SceneScreen {
             let color = light.map(|v| v * scene::field_light(scene.event).0);
             let l = Lighting { color, dir, ambient, ramp: 0.0, start: 0.0, field: true };
             move_parts(&mut f, scene, alpha);
-            self.add_model(gfx, &mut b, &mut f, l, None, None);
+            self.add_model(gfx, &mut b, &mut f, l, UnitLook::default(), None);
             self.field = Some(f);
         }
         for u in &scene.units {
@@ -379,7 +379,8 @@ impl SceneScreen {
                 if let Some(o) = u.light {
                     (l.color, l.dir, l.ambient, l.ramp) = (o.color, o.dir, o.ambient, o.ramp);
                 }
-                self.add_model(gfx, &mut b, &mut m.instance, l, u.transparency, Some(m.flip_ticks));
+                let look = UnitLook { transparency: u.transparency, color: u.color };
+                self.add_model(gfx, &mut b, &mut m.instance, l, look, Some(m.flip_ticks));
             }
             self.units.insert(u.id, m);
         }
@@ -436,7 +437,7 @@ impl SceneScreen {
         b: &mut Builder,
         m: &mut ModelInstance,
         light: Lighting,
-        transparency: Option<f32>,
+        look: UnitLook,
         flip: Option<usize>,
     ) {
         // Glows turn to the camera (their up as near the view's), at the scene's alpha power if it sets one.
@@ -508,7 +509,12 @@ impl SceneScreen {
                 params.view_proj = m.c;
                 queue += OVER_QUEUE;
             }
-            if let Some(a) = transparency {
+            // A color a script gave the unit, in place of its materials' own (their direct light off).
+            if let Some([r, g, b]) = look.color {
+                params.all = [r, g, b, 1.0];
+                params.main_color[3] = 0.0;
+            }
+            if let Some(a) = look.transparency {
                 if state.src != 5 {
                     (state.op, state.src, state.dst, state.depth_write) = (0, 5, 10, true);
                     queue = BLENDED_QUEUE;
@@ -950,6 +956,13 @@ fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
             [s.caster[0] / UNIT, s.caster[1] / UNIT, sin, cos]
         }),
     }
+}
+
+/// How a unit's own state changes how it is drawn: drawn see-through (alpha), and a color of its own.
+#[derive(Clone, Copy, Debug, Default)]
+struct UnitLook {
+    transparency: Option<f32>,
+    color: Option<[f32; 3]>,
 }
 
 /// Where a shadow is cast from.

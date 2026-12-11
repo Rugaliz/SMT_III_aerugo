@@ -331,6 +331,11 @@ impl Walk {
         (self.body.place, self.body.area)
     }
 
+    /// The encounter pack of the encounter area the last step was on (0: none).
+    pub fn encounter_area(&self) -> i32 {
+        self.body.encounters
+    }
+
     /// The automap blocks of the area faces the last step went over.
     pub fn blocks(&self) -> &[u8] {
         &self.body.blocks
