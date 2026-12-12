@@ -283,6 +283,14 @@ impl Game {
         for flag in numbers("AERUGO_FLAGS") {
             self.global.set_flag(flag);
         }
+        // Development: encounters lead into the battle sequence, which is not ported far enough to play.
+        self.field.battles = std::env::var("AERUGO_BATTLES").is_ok_and(|v| v == "1");
+        // Development: start with a battle (`AERUGO_BATTLE=<encounter>`).
+        if let &[encounter] = numbers("AERUGO_BATTLE").as_slice() {
+            let call = aerugo_sim::battle::Call { pack: 0, encounter };
+            sequence::call(s, aerugo_sim::battle::SEQUENCE, Some(std::rc::Rc::new(call)), 0, false);
+            return;
+        }
         match (start_place(), numbers("AERUGO_EVENT").as_slice(), self.start_slot()) {
             (Some(entry), ..) => field::call(s, entry),
             (_, &[event, field], _) => {
@@ -335,6 +343,8 @@ impl KernelHost for Game {
         }
         self.scene.speech = self.message_manager.speech(self.sounds.voice_playing());
         self.scene.tick(&mut self.scene_screen);
+        // The encounter blur runs every tick, with a scene or without.
+        self.scene.effects.tick_encounter();
         for n in std::mem::take(&mut self.scene.sounds) {
             if let Some(n) = sound::event_sound(self.scene.event, n) {
                 self.sounds.play_effect(&mut self.game_sound, n);
@@ -701,6 +711,7 @@ impl SequenceHost for Game {
             mode_select::SEQUENCE => Some(mode_select::hooks()),
             event::SEQUENCE => Some(event::hooks()),
             field::SEQUENCE => Some(field::hooks()),
+            aerugo_sim::battle::SEQUENCE => Some(aerugo_sim::battle::hooks()),
             _ => None,
         }
     }

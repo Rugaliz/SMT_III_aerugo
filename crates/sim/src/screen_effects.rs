@@ -223,6 +223,65 @@ pub struct Drawn {
     pub distortion: Distortion,
     pub filter: Filter,
     pub ripple: Ripple,
+    /// The blur looks only at the held image (the screen is not shown under it).
+    pub held: bool,
+    /// The held image takes in the field's filter, once, before the filter goes off.
+    pub hold_filter: bool,
+}
+
+/// The blur of an encounter: the field's last image is held, turned and drawn in ever closer while the battle
+/// loads, then let go of when the battle shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EncounterBlur {
+    pub on: bool,
+    /// The battle shows: the blur fades out.
+    pub fading: bool,
+    /// Ticks it has run, and its alpha while fading (128 is one).
+    count: i32,
+    alpha: i32,
+    /// A random encounter (rather than a scripted battle) started it.
+    random: bool,
+    /// The blur looks only at the held image.
+    held: bool,
+    /// The held image is to take in the field's filter.
+    hold_filter: bool,
+    /// The field's filter (and sky) is off.
+    pub filter_off: bool,
+}
+
+/// The encounter blur: its alpha when it starts fading and its step down; the alpha under which the screen shows
+/// again; the tick from which the disc and the darkening join in.
+const ENCOUNTER_ALPHA: i32 = 0x80;
+const ENCOUNTER_FADE_STEP: i32 = 4;
+const ENCOUNTER_SHOWN_BELOW: i32 = 0x71;
+const ENCOUNTER_DISC_AFTER: i32 = 20;
+/// Its layers: the blur (turn, scale, alpha), the disc (turn, scale, alpha, area), the darkening's alpha.
+const ENCOUNTER_TURN: f32 = 0.0002;
+const ENCOUNTER_SCALE: f32 = 0.99;
+const ENCOUNTER_BLUR_ALPHA: f32 = 0.05;
+const ENCOUNTER_DISC_TURN: f32 = 0.01;
+const ENCOUNTER_DISC_SCALE: f32 = 1.02;
+const ENCOUNTER_DISC_ALPHA: f32 = 1.0 / 128.0;
+const ENCOUNTER_DISC_AREA: f32 = 300.0;
+const ENCOUNTER_DARK_ALPHA: f32 = 1.0 / 64.0;
+/// Where the blur turns about until a script blur moves it.
+const BLUR_START_CENTER: [f32; 2] = [0.5, 0.5];
+
+impl EncounterBlur {
+    /// Start it (unless it runs): `random` for random encounters. Whether it started.
+    pub fn start(&mut self, random: bool) -> bool {
+        if self.on {
+            return false;
+        }
+        let (held, filter_off) = (self.held, self.filter_off);
+        *self = Self { on: true, alpha: ENCOUNTER_ALPHA, random, held, filter_off, ..Self::default() };
+        true
+    }
+
+    /// The battle shows: fade the blur out.
+    pub fn fade(&mut self) {
+        self.fading = true;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -410,6 +469,9 @@ pub struct ScreenEffects {
     /// The field's distortion for the coming tick.
     field_distortion: Option<FieldDistortion>,
     drawn: Drawn,
+    /// The blur of an encounter, and where the last blur drawn turned about (None: where it starts).
+    pub encounter: EncounterBlur,
+    blur_center: Option<[f32; 2]>,
 }
 
 impl ScreenEffects {
@@ -648,7 +710,56 @@ impl ScreenEffects {
         } else {
             Layer::default()
         };
-        self.drawn = Drawn { blur, multi, distortion, filter, ripple };
+        if blur.blend != Blend::Off {
+            self.blur_center = Some(blur.center);
+        }
+        let Drawn { held, .. } = self.drawn;
+        self.drawn = Drawn { blur, multi, distortion, filter, ripple, held, hold_filter: false };
+    }
+
+    /// One tick of the encounter blur (every tick, with a scene or not), over what the other effects drew.
+    pub fn tick_encounter(&mut self) {
+        let center = self.blur_center.unwrap_or(BLUR_START_CENTER);
+        let (d, e) = (&mut self.drawn, &mut self.encounter);
+        let blur = |alpha: f32| Layer {
+            blend: Blend::Alpha,
+            rotation: ENCOUNTER_TURN,
+            scale: ENCOUNTER_SCALE,
+            color: [1.0, 1.0, 1.0, alpha],
+            center,
+            ..Layer::default()
+        };
+        if e.on && !e.fading {
+            // From the second tick of a random encounter (the first of a scripted one) the field's filter is off.
+            if e.count == i32::from(e.random) {
+                e.filter_off = true;
+            }
+            d.blur = blur(ENCOUNTER_BLUR_ALPHA);
+            // Holding the image starts by taking in the field's filter.
+            e.hold_filter = !e.held;
+            e.held = true;
+            if e.count > ENCOUNTER_DISC_AFTER {
+                d.multi = Layer {
+                    blend: Blend::Add,
+                    rotation: ENCOUNTER_DISC_TURN,
+                    scale: ENCOUNTER_DISC_SCALE,
+                    color: [1.0, 1.0, 1.0, ENCOUNTER_DISC_ALPHA],
+                    center: [0.5, 0.5],
+                    area: ENCOUNTER_DISC_AREA,
+                    offset: [0.0; 2],
+                };
+                d.filter = Filter { blend: Blend::Alpha, color: [0.0, 0.0, 0.0, ENCOUNTER_DARK_ALPHA] };
+            }
+            e.count += 1;
+        } else if e.on && e.alpha < 1 {
+            *e = EncounterBlur { held: e.held, ..EncounterBlur::default() };
+        } else if e.on {
+            d.blur = blur(e.alpha as f32 / 128.0);
+            e.held = e.alpha >= ENCOUNTER_SHOWN_BELOW;
+            e.alpha -= ENCOUNTER_FADE_STEP;
+        }
+        d.held = e.held;
+        d.hold_filter = std::mem::take(&mut e.hold_filter);
     }
 
     fn draw_multi(&mut self, opening: bool, first: bool) -> Layer {
@@ -917,6 +1028,44 @@ fn centre(pos: [i32; 2]) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encounter_blur_holds_the_image_then_lets_go() {
+        let mut e = ScreenEffects::default();
+        assert!(e.encounter.start(true));
+        assert!(!e.encounter.start(true));
+        // First tick: the image is held, taking in the filter, which stays on until the second tick.
+        e.tick_encounter();
+        let d = *e.drawn();
+        assert!(d.held && d.hold_filter && !e.encounter.filter_off);
+        assert_eq!((d.blur.blend, d.blur.color[3], d.blur.center), (Blend::Alpha, 0.05, [0.5, 0.5]));
+        e.tick_encounter();
+        assert!(e.encounter.filter_off && !e.drawn().hold_filter);
+        // From tick 22 (count 21) the disc and the darkening join in.
+        for _ in 2..21 {
+            e.tick_encounter();
+        }
+        assert_eq!(e.drawn().multi.blend, Blend::Off);
+        e.tick_encounter();
+        assert_eq!((e.drawn().multi.blend, e.drawn().multi.area), (Blend::Add, 300.0));
+        assert_eq!(e.drawn().filter.color, [0.0, 0.0, 0.0, 1.0 / 64.0]);
+        // Fading: 32 ticks from alpha 128 down by 4; the screen shows again under 113.
+        e.encounter.fade();
+        e.tick_encounter();
+        assert_eq!(e.drawn().blur.color[3], 1.0);
+        assert!(e.drawn().held);
+        for _ in 0..4 {
+            e.tick_encounter();
+        }
+        assert_eq!(e.drawn().blur.color[3], 112.0 / 128.0);
+        assert!(!e.drawn().held);
+        for _ in 5..32 {
+            e.tick_encounter();
+        }
+        assert!(e.encounter.on);
+        e.tick_encounter();
+        assert!(!e.encounter.on && !e.encounter.filter_off);
+    }
 
     #[test]
     fn screen_blur_changes_over_ticks() {

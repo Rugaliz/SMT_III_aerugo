@@ -4,6 +4,7 @@
 //! This crate has no graphics, audio or window dependencies.
 
 pub mod automap;
+pub mod battle;
 pub mod blocks;
 mod bolt_table;
 pub mod collision;

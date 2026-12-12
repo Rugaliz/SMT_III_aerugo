@@ -140,6 +140,17 @@ pub struct ScreenBlur {
     pub haze_size: f32,
     pub filter_blend: i32,
     pub filter_color: [f32; 4],
+    /// The image is held: under the blur the previous frames show instead of the screen.
+    pub held: bool,
+}
+
+/// The held image takes in the field's filter as its target last held it (at this strength) and the fade's colour
+/// (alpha 0..1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoldFilter {
+    pub sky: Option<SkyFilter>,
+    pub filter_strength: f32,
+    pub fade: [f32; 4],
 }
 
 impl ScreenBlur {
@@ -188,6 +199,8 @@ pub struct SceneFrame {
     pub depth_of_field: Option<DepthOfField>,
     pub bloom: Option<Bloom>,
     pub blur: ScreenBlur,
+    /// Before the blur, the previous frames become the image, taking in the field's filter and the fade.
+    pub hold_filter: Option<HoldFilter>,
     pub sky_filter: Option<SkyFilter>,
     pub ripple: Option<RipplePass>,
     /// The distortion texture of the screen blur.
@@ -478,6 +491,7 @@ impl Gfx {
             module!("dof_combine.frag");
             module!("blur.frag");
             module!("ripple.frag");
+            module!("hold.frag");
             module!("present.frag");
             let align = self.min_ubo_align.max(16);
             self.scene = Some(SceneRenderer {
@@ -1261,6 +1275,24 @@ impl Gfx {
                 let (target, sources) = accumulate(cur);
                 add(self, "copy.frag", target, sources, &[])?;
             }
+            if let Some(h) = scene.hold_filter {
+                let mut p = [[0.0f32; 4]; 34];
+                if let Some(f) = &h.sky {
+                    sky_params(&mut p, f);
+                    p[33][0] = h.filter_strength;
+                }
+                p[32] = h.fade;
+                add(
+                    self,
+                    "hold.frag",
+                    (t.color[1 - cur], extent, HDR),
+                    [Source::View(t.accumulated), Source::None, Source::None],
+                    &p,
+                )?;
+                cur = 1 - cur;
+                let (target, sources) = accumulate(cur);
+                add(self, "copy.frag", target, sources, &[])?;
+            }
             if scene.blur.active() {
                 let dist = scene.distortion_texture.map_or(Source::None, Source::Texture);
                 add(
@@ -1284,21 +1316,8 @@ impl Gfx {
             p[0] = [1.0, 1.0, 1.0, scene.brightness];
             p[1][0] = scene.contrast;
             if let Some(f) = &scene.sky_filter {
-                p[1] = [scene.contrast, f.strength, f.rows_per_screen, f.color_scale];
-                for (i, c) in f.rgb.iter().enumerate() {
-                    let packed = u32::from(c[0]) << 16 | u32::from(c[1]) << 8 | u32::from(c[2]);
-                    p[2 + i / 4][i % 4] = packed as f32;
-                }
-                p[20] = [f.brighten, if f.blended { 1.0 } else { 0.0 }, 0.0, 0.0];
-                // Bytes three to a number.
-                let mut pack = |at: usize, bytes: &[u8]| {
-                    for (j, b) in bytes.chunks(3).enumerate() {
-                        let v = b.iter().rev().fold(0u32, |v, &x| v << 8 | u32::from(x));
-                        p[at + j / 4][j % 4] = v as f32;
-                    }
-                };
-                pack(21, &f.alpha);
-                pack(27, &f.lower_left);
+                sky_params(&mut p, f);
+                p[1][0] = scene.contrast;
             }
             let format = self.sc.format;
             let view = t.color[cur];
@@ -1613,8 +1632,28 @@ pub(crate) struct PreparedScene {
     pub(crate) present: Option<PostPass>,
 }
 
-fn blur_params(b: &ScreenBlur) -> [[f32; 4]; 17] {
-    let mut p = [[0.0; 4]; 17];
+/// The sky filter's grid as `sky_grid.glsl` reads it (p1 from y on, p2..p31).
+fn sky_params(p: &mut [[f32; 4]], f: &SkyFilter) {
+    p[1] = [p[1][0], f.strength, f.rows_per_screen, f.color_scale];
+    for (i, c) in f.rgb.iter().enumerate() {
+        let packed = u32::from(c[0]) << 16 | u32::from(c[1]) << 8 | u32::from(c[2]);
+        p[2 + i / 4][i % 4] = packed as f32;
+    }
+    p[20] = [f.brighten, if f.blended { 1.0 } else { 0.0 }, 0.0, 0.0];
+    // Bytes three to a number.
+    let mut pack = |at: usize, bytes: &[u8]| {
+        for (j, b) in bytes.chunks(3).enumerate() {
+            let v = b.iter().rev().fold(0u32, |v, &x| v << 8 | u32::from(x));
+            p[at + j / 4][j % 4] = v as f32;
+        }
+    };
+    pack(21, &f.alpha);
+    pack(27, &f.lower_left);
+}
+
+fn blur_params(b: &ScreenBlur) -> [[f32; 4]; 18] {
+    let mut p = [[0.0; 4]; 18];
+    p[17] = [if b.held { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
     p[0] = [b.blur_blend as f32, b.blur_rotation, b.blur_scale, 0.0];
     p[1] = b.blur_color;
     p[2] = [b.blur_center[0], b.blur_center[1], 0.0, 0.0];

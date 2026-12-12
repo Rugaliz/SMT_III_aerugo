@@ -159,7 +159,17 @@ pub struct Choice {
 
 /// The music of `field`, area `area` (from 0), for music id `id`, coming from field `old`.
 pub fn choose(g: &GlobalWork, field: i32, area: i32, old: i32, id: i32) -> Option<Choice> {
-    if (field, area) == SILENT_PLACE {
+    choose_for(g, field, area, old, id, false)
+}
+
+/// As [`choose`], for the music that goes on after a battle: the silent place and the other piece are not
+/// considered.
+pub fn choose_resumed(g: &GlobalWork, field: i32, area: i32, old: i32, id: i32) -> Option<Choice> {
+    choose_for(g, field, area, old, id, true)
+}
+
+fn choose_for(g: &GlobalWork, field: i32, area: i32, old: i32, id: i32, resume: bool) -> Option<Choice> {
+    if (field, area) == SILENT_PLACE && !resume {
         return None;
     }
     let mut music = special_music(id);
@@ -179,7 +189,7 @@ pub fn choose(g: &GlobalWork, field: i32, area: i32, old: i32, id: i32) -> Optio
             sounds = bank(BANK_AREAS);
             number = sounds + kept;
         }
-    } else {
+    } else if !resume {
         let (f, a, set, clear, from) = OTHER_PIECE;
         if field == f && area == a && set.iter().all(|&n| g.flag(n)) && !g.flag(clear) && !from.contains(&old)
         {

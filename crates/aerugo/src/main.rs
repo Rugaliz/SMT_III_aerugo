@@ -408,11 +408,16 @@ fn main() -> Result<()> {
             contrast: CONTRAST_LEVELS[levels(false)[1]],
             shadows: game.settings.graphics[SHADOWS] == SETTING_ON,
         };
-        let scene = if view.is_some() || game.name_entry.running() {
+        let mut scene = if view.is_some() || game.name_entry.running() {
             None
         } else {
             game.scene_screen.frame(&mut gfx, &game.scene, steps.alpha, steps.ticks > 0, look)
         };
+        // The image an encounter holds takes in the fade's colour (alpha 0x80 is full).
+        if let Some(h) = scene.as_mut().and_then(|s| s.hold_filter.as_mut()) {
+            let [r, g, b, a] = game.fade.layer();
+            h.fade = [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, f32::from(a) / 128.0];
+        }
         let items: Vec<DrawItem> = match &view {
             Some(v) => v.sprites(&gfx).into_iter().map(DrawItem::Sprite).collect(),
             None => {

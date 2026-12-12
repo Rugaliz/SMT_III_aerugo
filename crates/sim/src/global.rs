@@ -48,6 +48,8 @@ pub struct GlobalWork {
     pub treasure_high: [u8; TREASURE_HIGH_BYTES],
     /// How far the party walked toward the next random encounter.
     pub encounters: crate::encounter::Counters,
+    /// Which variant of the battle music comes next (moves on with each result screen; not saved).
+    pub battle_music: u32,
 }
 
 /// Bytes of treasure bits, the first number of the second set, and the treasures whose taking also sets an event flag
@@ -205,6 +207,7 @@ impl Default for GlobalWork {
             treasure: [0; TREASURE_BYTES],
             treasure_high: [0; TREASURE_HIGH_BYTES],
             encounters: crate::encounter::Counters::default(),
+            battle_music: 0,
         }
     }
 }

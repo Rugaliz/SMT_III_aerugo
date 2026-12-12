@@ -164,7 +164,7 @@ fn turn_between(a: f32, b: f32) -> f32 {
 }
 
 /// The nearest of `n` directions (degrees).
-fn snapped(a: f32, n: i32) -> f32 {
+pub fn snapped(a: f32, n: i32) -> f32 {
     let a = wrapped(a);
     let step = 360.0 / n as f32;
     let mut best = (0.0, f32::MAX);
@@ -223,6 +223,27 @@ impl Walk {
         };
         w.reset_camera();
         w
+    }
+
+    /// Back in the area as it was left: walking from `pos` again, with `old`'s camera as it was.
+    pub fn restored(old: &Walk, collision: Collision, pos: Vec3, heading: f32) -> Self {
+        Self {
+            collision,
+            direction: -1,
+            pos,
+            shown: pos,
+            heading,
+            heading_goal: heading,
+            motion: motion::IDLE,
+            changed: motion::IDLE,
+            camera: old.camera,
+            camera_goal: old.camera_goal,
+            tilt: old.tilt,
+            eye: old.eye,
+            target: old.target,
+            fixed: old.fixed,
+            ..Self::default()
+        }
     }
 
     /// Put the player somewhere, as scripts do.

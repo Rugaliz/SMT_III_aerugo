@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use crate::automap;
+use crate::battle;
 use crate::blocks;
 use crate::collision::Collision;
 use crate::demon_search::{self, Search};
@@ -225,6 +226,16 @@ pub struct FieldState {
     /// The encounter pack of the area entered, or the one a script chose (0: none). Encounter areas on the ground
     /// override it.
     pub encounter_pack: i32,
+    /// Encounters lead to battles (a development switch: battles are not ported far enough to play).
+    pub battles: bool,
+    /// The battle the field is leaving for, and whether the last one came from walking.
+    pub battle: Option<battle::Call>,
+    pub random_battle: bool,
+    /// The field is being rebuilt as it was left (after a battle), until the next ordinary entry; the player's
+    /// place, rotation and heading when it was left; the heading to take once rebuilt.
+    pub restoring: bool,
+    left_at: Option<([f32; 3], [f32; 4], f32)>,
+    restore_heading: Option<f32>,
     pub panels: i32,
     /// The place panel: how far in it is (0 out, 1 in), the way it slides, and the lengths of the names of the
     /// field's places and areas (a name shows when its length is 2 or more).
@@ -303,6 +314,12 @@ impl Default for FieldState {
             after: After::default(),
             encounters: false,
             encounter_pack: 0,
+            battles: false,
+            battle: None,
+            random_battle: false,
+            restoring: false,
+            left_at: None,
+            restore_heading: None,
             panels: 0,
             panel_in: 0.0,
             panel_way: 0,
@@ -1640,16 +1657,27 @@ fn fade_music_out<C: ScriptProcessHost>(ctx: &mut C) {
 }
 
 fn start<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, back: bool, data: Option<CallData>) -> i32 {
-    if back {
-        log::warn!("returning to the field is not ported");
-    }
-    let Some(entry) = data.as_ref().and_then(|d| d.downcast_ref::<Entry>()).cloned() else {
-        log::error!("field entered without a place");
-        return 1;
-    };
-    log::info!("field {} area {} at {}", entry.field, entry.area, entry.point);
     let f = ctx.field();
-    f.entry = entry;
+    if back {
+        // Rebuilt as it was left: the same entry, the player where they stood. The rotation is given half a turn
+        // the other way, as placing the player adds one; no entry script.
+        let Some((pos, rot, heading)) = f.left_at else {
+            log::error!("field rebuilt without a place it was left at");
+            return 1;
+        };
+        log::info!("field {} area {} rebuilt", f.entry.field, f.entry.area);
+        f.entry.place = Some((pos, scene::quat_mul(scene::quat_y(std::f32::consts::PI), rot)));
+        f.entry.script = None;
+        (f.restoring, f.restore_heading) = (true, Some(heading));
+    } else {
+        let Some(entry) = data.as_ref().and_then(|d| d.downcast_ref::<Entry>()).cloned() else {
+            log::error!("field entered without a place");
+            return 1;
+        };
+        log::info!("field {} area {} at {}", entry.field, entry.area, entry.point);
+        (f.entry, f.restoring, f.restore_heading) = (entry, false, None);
+    }
+    let f = ctx.field();
     f.phase = 0;
     s.start(PROCESS, PRIORITY, 0, 0, Some(ProcessFn(run::<C>)), None, None);
     if s.find_by_name(SKY_PROCESS).is_none() {
@@ -1659,6 +1687,11 @@ fn start<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, back: bool, data: Opti
 }
 
 fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
+    // Where the player stood and how they faced, for rebuilding the field as it was.
+    if let Some(u) = ctx.scene().player_unit() {
+        let (pos, rot, heading) = (u.place.pos, scene::quat_normalized(u.place.rot), u.heading());
+        ctx.field().left_at = Some((pos, rot, heading));
+    }
     s.kill_by_name(ctx, PROCESS, 1);
     s.kill_by_name(ctx, SKY_PROCESS, 1);
     s.kill_by_name(ctx, PROMPT_PROCESS, 1);
@@ -1685,7 +1718,7 @@ fn check<C: EventHost>(_: &mut C, _: &mut Scheduler<C>) -> i32 {
     0
 }
 
-fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<ProcessFn<C>> {
+fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<ProcessFn<C>> {
     if sequence::next_sequence(s) != -1 {
         return None;
     }
@@ -1698,6 +1731,15 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
         field_effects::tick(ctx);
     }
     let phase = ctx.field().phase;
+    // A rebuilt field: the player faces the nearest of eight ways to how they faced when it was left (at the start
+    // of this tick, so whatever the area's script did to the facing before is undone).
+    if phase == 3
+        && let Some(h) = ctx.field().restore_heading.take()
+        && ctx.field().overview.is_none()
+        && let Some(u) = ctx.scene().player_unit()
+    {
+        u.place.rot = scene::quat_y(walk::snapped(h, 8) * HALF_TURN / 180.0);
+    }
     match phase {
         0 => {
             let k = key(ctx.field().entry.field);
@@ -1722,7 +1764,11 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
         2 => run_start_script(ctx, s),
         3 => {
             ctx.field().starting = false;
-            play_music(ctx);
+            if ctx.field().restoring {
+                continue_music(ctx);
+            } else {
+                play_music(ctx);
+            }
         }
         5 => {
             let train = (ctx.field().field, ctx.field().area) == TRAIN;
@@ -1742,6 +1788,12 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
             }
             talk::hold_player(ctx);
             count_steps(ctx, s);
+            // An encounter: its blur starts and the field leaves for the battle (no walking this tick).
+            if ctx.field().battle.is_some() {
+                ctx.scene().effects.encounter.start(true);
+                ctx.field().phase = 7;
+                return None;
+            }
             walk(ctx);
             if ctx.field().pad {
                 check_ground(ctx, s);
@@ -1754,6 +1806,10 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<
             camera(ctx);
             talk::show_bodies(ctx);
             talk::draw(ctx);
+            return None;
+        }
+        7..=9 => {
+            leave_for_battle(ctx, s, id);
             return None;
         }
         _ => {}
@@ -1961,11 +2017,11 @@ fn enter<C: EventHost>(ctx: &mut C) {
     ctx.field().field = field;
     ctx.field().area = area;
     // Changing fields starts the walk toward an encounter over; the area's pack is in force (fields past the table
-    // keep the one they had).
+    // keep the one they had; a rebuilt field keeps its pack).
     if !same {
         encounter::reset(ctx.global());
     }
-    if let Some(p) = encounter::field_pack(ctx.global(), field, area) {
+    if let Some(p) = encounter::field_pack(ctx.global(), field, area).filter(|_| !ctx.field().restoring) {
         ctx.field().encounter_pack = p;
     }
     let name = format!("{k}_{area:03}");
@@ -2121,6 +2177,16 @@ fn enter<C: EventHost>(ctx: &mut C) {
     } else {
         ctx.field().overview = None;
         let Entry { camera_mode, camera, .. } = ctx.field().entry.clone();
+        if ctx.field().restoring {
+            // A rebuilt field keeps its camera as it was.
+            let w = Walk::restored(&ctx.field().walk, collision, pos, heading);
+            let scene = ctx.scene();
+            scene.follow = Some(w.camera_view());
+            scene.select_follow_camera();
+            let f = ctx.field();
+            (f.walk, f.pad) = (w, false);
+            return;
+        }
         let scene = ctx.scene();
         let mut w = Walk::new(collision, pos, heading);
         if camera_mode == CAMERA_FIXED {
@@ -2194,9 +2260,18 @@ pub fn set_sky<C: ScriptProcessHost>(ctx: &mut C, index: i32, ticks: i32) {
 fn run_start_script<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) {
     let f = ctx.field();
     let after = f.after.flags & AFTER_SCRIPT != 0 && !f.after.script.is_empty();
+    // A door's script first, then the entry's own, then the area's.
     let name = match f.entry.script {
+        _ if after => {
+            let name = f.after.script.clone();
+            // It runs once, unless the next door is to be gone through.
+            if f.after.flags & AFTER_DOOR == 0 {
+                f.after.script.clear();
+                f.after.flags &= !AFTER_SCRIPT;
+            }
+            name
+        }
         Some(script) => script.into(),
-        None if after => f.after.script.clone(),
         None => f.start_script.clone(),
     };
     let field = f.field;
@@ -2258,6 +2333,28 @@ fn play_music<C: ScriptProcessHost>(ctx: &mut C) {
     let (sounds, backend) = ctx.sounds();
     sounds.play_music(backend, number);
 }
+
+/// A rebuilt field's music goes on from where it was stopped.
+fn continue_music<C: ScriptProcessHost>(ctx: &mut C) {
+    let f = ctx.field();
+    let (field, area, old, id) = (f.field, f.area - 1, f.old_field, f.music);
+    let Some(choice) = field_music::choose_resumed(ctx.global(), field, area, old, id) else { return };
+    let number = match choice.music {
+        Some(Special::Number(n)) => n,
+        Some(Special::Named(name)) => ctx.sounds().0.music_number(name),
+        None => return,
+    };
+    ctx.field().music = choice.kept;
+    ctx.field().last_music = number;
+    let (sounds, backend) = ctx.sounds();
+    sounds.continue_music_number(backend, number, CONTINUE_FADE);
+}
+
+/// Seconds the music that goes on fades in over.
+const CONTINUE_FADE: f32 = 1.0;
+/// Half a turn, as the original works out a rebuilt field's facing.
+#[expect(clippy::approx_constant, reason = "the original uses this rounded value")]
+const HALF_TURN: f32 = 3.14;
 
 /// The process that keeps the place panel up to date.
 const ADDRESS_PROCESS: &str = "Address";
@@ -2393,12 +2490,9 @@ fn count_steps<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>) {
     }
     ctx.field().search.last_age = moon.age;
     // (Dante's chase, which forces a battle here once its flag is set, is not ported.)
-    random_encounter(ctx, walked);
+    random_encounter(ctx, s, walked);
 }
 
-/// What the port does when an encounter comes: battles are not ported yet, so it takes the original's way for
-/// encounters that are skipped (rolled and counted as usual, then started over with a grey flash).
-const SKIP_ENCOUNTERS: bool = true;
 /// The skipped encounter's flash: from this grey, over these ticks.
 const SKIPPED_FLASH: u8 = 0x80;
 const SKIPPED_FLASH_TICKS: u16 = 6;
@@ -2406,7 +2500,7 @@ const SKIPPED_FLASH_TICKS: u16 = 6;
 const EASIEST_WALK: f32 = 0.3;
 
 /// Walking `walked` (this tick's step) toward a random encounter, while scripts allow encounters.
-fn random_encounter<C: ScriptProcessHost>(ctx: &mut C, walked: f32) {
+fn random_encounter<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, walked: f32) {
     if !ctx.field().encounters {
         return;
     }
@@ -2421,11 +2515,50 @@ fn random_encounter<C: ScriptProcessHost>(ctx: &mut C, walked: f32) {
     let rolled = encounter::roll(ctx.global(), &mut rng, pack, length);
     ctx.scene().random = rng;
     let Some(rolled) = rolled else { return };
-    if SKIP_ENCOUNTERS {
+    // Battles are not ported far enough to play: unless they are asked for (a development switch), the port takes
+    // the original's way for encounters that are skipped (rolled and counted as usual, then started over with a
+    // grey flash).
+    if !ctx.field().battles {
         log::warn!("encounter {} of pack {pack} (battles are not ported)", rolled.encounter);
         encounter::reset(ctx.global());
         ctx.fade().fade_in(SKIPPED_FLASH, SKIPPED_FLASH, SKIPPED_FLASH, SKIPPED_FLASH_TICKS);
+        return;
     }
+    log::info!("encounter {} of pack {pack}", rolled.encounter);
+    // The player stops, the field's scripts end, and the field leaves for the battle.
+    script_control(ctx, false);
+    for id in std::mem::take(&mut ctx.field().scripts) {
+        if s.exists(id) {
+            s.kill(ctx, id, 0);
+        }
+    }
+    ctx.field().battle = Some(battle::Call { pack, encounter: rolled.packed() });
+}
+
+/// The sound of a battle starting.
+const BATTLE_SOUND: i32 = 15;
+
+/// Leaving for a battle: the encounter's blur, the field's music paused with the battle's sound, then the battle.
+fn leave_for_battle<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) {
+    match ctx.field().phase {
+        7 => {
+            let last = std::mem::take(&mut ctx.field().last_music);
+            let (sounds, backend) = ctx.sounds();
+            if last != 0 {
+                sounds.stop_music_number(backend, last);
+            }
+            sounds.play_effect(backend, BATTLE_SOUND);
+        }
+        8 => {}
+        _ => {
+            let Some(call) = ctx.field().battle.take() else { return };
+            ctx.field().random_battle = true;
+            sequence::call(s, battle::SEQUENCE, Some(Rc::new(call)), 0, true);
+            s.request_end(id);
+            return;
+        }
+    }
+    ctx.field().phase += 1;
 }
 
 /// The blocks of the area's people their bits hide.

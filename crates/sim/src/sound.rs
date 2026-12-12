@@ -495,6 +495,14 @@ impl Sounds {
         }
     }
 
+    /// Play music number `n` again from where it was stopped, fading in over `seconds` (unless it is the current one).
+    pub fn continue_music_number(&mut self, b: &mut dyn SoundBackend, n: i32, seconds: f32) {
+        let id = self.ids.find_number(Kind::Music, n);
+        if id != 0 && id != self.now_id {
+            self.start_music(b, id, seconds, -1.0);
+        }
+    }
+
     /// Stop music number `n`.
     pub fn stop_music_number(&mut self, b: &mut dyn SoundBackend, n: i32) {
         let id = self.ids.find_number(Kind::Music, n);

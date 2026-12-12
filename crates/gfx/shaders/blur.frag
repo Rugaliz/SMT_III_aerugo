@@ -10,6 +10,7 @@
 // p11: filter blend; p12: filter color
 // p13: multi filter blend, area; p14: color; p15: centre
 // p16: screen color
+// p17: 1 when the image is held (the blur shows the previous frames instead of the screen)
 const float PI_ISH = 3.14;
 const float HALF_PI_ISH = 1.57;
 const float ASPECT = 1.7;
@@ -26,6 +27,7 @@ void main() {
     if (u.p[1].a > 0.0) {
         vec2 at = turn(v_uv - u.p[2].xy, u.p[0].y * PI_ISH) * u.p[0].z + u.p[2].xy;
         blur = vec4(img(t1, at).rgb, 1.0) * u.p[1];
+        if (u.p[17].x != 0.0) c = img(t1, v_uv).rgb;
     }
     // The same in a disc.
     vec4 multi = vec4(0.0);

@@ -517,7 +517,7 @@ const MAX_TURN: f32 = 0.157_079_64;
 /// Cosine above which a walking unit does not turn.
 const FACING: f32 = 0.9998;
 
-fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+pub(crate) fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [
         a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
         a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
@@ -527,9 +527,15 @@ fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 }
 
 /// A rotation about the vertical axis (radians).
-fn quat_y(angle: f32) -> [f32; 4] {
+pub(crate) fn quat_y(angle: f32) -> [f32; 4] {
     let (s, c) = (angle * 0.5).sin_cos();
     [0.0, s, 0.0, c]
+}
+
+/// `q` scaled to length 1 (unchanged when of no length).
+pub(crate) fn quat_normalized(q: [f32; 4]) -> [f32; 4] {
+    let n = q.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if n > 0.0 { q.map(|v| v / n) } else { q }
 }
 
 /// The way a unit with rotation `q` faces.
@@ -1625,6 +1631,27 @@ impl SceneState {
         s.set(filter, mode, ticks, gradual, self.map);
         s.set_breathing(breathing);
         s.reset_shares();
+    }
+
+    /// A battle's sky: filter `filter` in `mode` at once, its row's alpha replaced by `alpha` and its colours shown
+    /// at `share`, with `breathing`.
+    pub fn set_battle_sky(
+        &mut self,
+        filter: usize,
+        mode: i32,
+        row_alpha: i32,
+        alpha: i32,
+        share: i32,
+        breathing: i32,
+    ) {
+        let s = &mut self.sky;
+        s.table_filter = filter;
+        s.set_offset(row_alpha);
+        s.set_offset(alpha);
+        s.set(filter, mode, 0, false, self.map);
+        s.set_breathing(breathing);
+        s.reset_shares();
+        s.share = share;
     }
 
     /// Remove the sky filter from the screen (until a filter is set again).

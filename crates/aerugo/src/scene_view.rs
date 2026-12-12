@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use aerugo_gfx::{
-    Bloom, Caster, DepthOfField, Gfx, RipplePass, Sampling, SceneFrame, SceneVertex, ScreenBlur, SkyFilter,
-    SurfaceDraw, SurfaceParams, SurfaceState, TextureId,
+    Bloom, Caster, DepthOfField, Gfx, HoldFilter, RipplePass, Sampling, SceneFrame, SceneVertex, ScreenBlur,
+    SkyFilter, SurfaceDraw, SurfaceParams, SurfaceState, TextureId,
 };
 use aerugo_scene::generated::{
     DISTORTION_SIZE, RIPPLE_WAVE_WIDTH, TOON_SIZE, distortion_texture, ripple_wave_texture, toon_texture,
@@ -269,7 +269,9 @@ impl SceneScreen {
         ticked: bool,
         look: Look,
     ) -> Option<SceneFrame> {
-        if !scene.active() {
+        // An encounter's blur goes on drawing the held image between scenes.
+        let encounter = scene.effects.encounter.on;
+        if !scene.active() && !encounter {
             return None;
         }
         let mut frame = SceneFrame {
@@ -280,6 +282,11 @@ impl SceneScreen {
             hold: true,
             ..SceneFrame::default()
         };
+        if !scene.active() {
+            frame.hold = false;
+            frame.blur = screen_blur(scene, gfx.extent());
+            return Some(frame);
+        }
         let Some(camera) = scene.camera_at(alpha).filter(|_| !scene.hold) else { return Some(frame) };
         frame.hold = false;
         if self.toon.is_none() {
@@ -404,7 +411,15 @@ impl SceneScreen {
             diffusion: BLOOM_DIFFUSION,
         });
         frame.blur = screen_blur(scene, gfx.extent());
-        frame.sky_filter = self.sky_filter(scene);
+        let sky = self.sky_filter(scene);
+        let e = scene.effects.drawn();
+        if e.hold_filter && ticked {
+            // The filter's strength as its target holds it (the offset dims it).
+            let strength =
+                scene.sky_drawn.as_ref().map_or(0.0, |(d, _)| (1.0 + d.strength / 255.0).clamp(0.0, 1.0));
+            frame.hold_filter = Some(HoldFilter { sky, filter_strength: strength, fade: [0.0; 4] });
+        }
+        frame.sky_filter = sky.filter(|_| !scene.effects.encounter.filter_off);
         Some(frame)
     }
 
@@ -1007,6 +1022,7 @@ fn screen_blur(scene: &SceneState, (w, h): (u32, u32)) -> ScreenBlur {
         haze_size: e.distortion.haze_size,
         filter_blend: e.filter.blend as i32,
         filter_color: e.filter.color,
+        held: e.held,
     }
 }
 

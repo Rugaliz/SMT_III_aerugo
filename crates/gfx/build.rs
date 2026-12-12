@@ -2,7 +2,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-const SHADERS: [&str; 24] = [
+const SHADERS: [&str; 25] = [
     "sprite.vert",
     "sprite.frag",
     "video.frag",
@@ -26,6 +26,7 @@ const SHADERS: [&str; 24] = [
     "dof_combine.frag",
     "blur.frag",
     "ripple.frag",
+    "hold.frag",
     "present.frag",
 ];
 
@@ -33,6 +34,7 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=shaders/scene.glsl");
     println!("cargo:rerun-if-changed=shaders/post.glsl");
+    println!("cargo:rerun-if-changed=shaders/sky_grid.glsl");
     for name in SHADERS {
         let src = format!("shaders/{name}");
         println!("cargo:rerun-if-changed={src}");
