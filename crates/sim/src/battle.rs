@@ -1,6 +1,9 @@
 //! Battles: the sequence that runs one, from what the field or a script hands it. Ported so far: the start, up to
 //! the stage shown with its music and the encounter blur let go of; the battle holds there.
 
+use crate::battle_camera::{BattleCamera, Seen};
+use crate::battle_tint::Tint;
+use crate::battle_units::{self, Form, Load};
 use crate::encounter_tables::{ENCOUNTERS, PACKS};
 use crate::event::EventHost;
 use crate::field_files;
@@ -157,6 +160,29 @@ struct Battle {
     event_loading: bool,
     stage: Stage,
     music: Option<String>,
+    /// The places and who stands there, and the gap between enemies.
+    forms: Vec<Form>,
+    enemy_gap: f32,
+    /// The intro (enemies brought in) and its run ticks, the camera (and the scene camera it moves; the start camera
+    /// asked for), and the stage's tint.
+    intro: Option<Intro>,
+    intro_ticks: u32,
+    camera: BattleCamera,
+    stage_camera: Option<i32>,
+    start_camera: bool,
+    tint: Tint,
+}
+
+/// The intro's steps: enemies asked for, waiting for them, letting them in one by one, the party asked for and
+/// waiting for it, then the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Intro {
+    Enemies,
+    WaitEnemies,
+    LetIn,
+    Party,
+    WaitParty,
+    End,
 }
 
 /// The preparation running beside the main phases: the stage asked for, event packs checked, music loaded and
@@ -222,10 +248,19 @@ fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
 fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<ProcessFn<C>> {
     let mut b = s.data_mut(id)?.downcast_mut::<Battle>()?.clone();
     if b.phase >= 1 {
+        load_units(ctx, &mut b);
         prepare(ctx, &mut b);
+        if b.stage == Stage::Ready || b.stage == Stage::Built {
+            b.tint.tick(ctx.scene());
+        }
         stage(ctx, &mut b);
+        intro(ctx, &mut b);
     }
     main(ctx, &mut b);
+    if b.phase >= 1 {
+        camera(ctx, &mut b);
+        fade_units(ctx, &mut b);
+    }
     if let Some(d) = s.data_mut(id).and_then(|d| d.downcast_mut::<Battle>()) {
         *d = b;
     }
@@ -236,7 +271,7 @@ fn prepare<C: EventHost>(ctx: &mut C, b: &mut Battle) {
     match b.prepare {
         Prepare::Start => {
             b.stage = Stage::Asked;
-            // The stage's tint for the battle's start is not ported.
+            b.tint.start(b.call.stage());
             b.prepare = Prepare::EventPacksFirst;
         }
         Prepare::EventPacksFirst => {
@@ -297,7 +332,7 @@ fn stage<C: EventHost>(ctx: &mut C, b: &mut Battle) {
             if !ctx.event_bundle_loaded(&format!("f{field:03}")) {
                 return;
             }
-            load_stage(ctx, field, area);
+            b.stage_camera = Some(load_stage(ctx, field, area));
             b.stage = Stage::Built;
         }
         Stage::Built => {
@@ -316,6 +351,12 @@ fn main<C: EventHost>(ctx: &mut C, b: &mut Battle) {
     match (b.phase, b.step) {
         (0, _) => {
             (b.phase, b.step) = (1, 0);
+            // The party takes its places.
+            b.forms = vec![Form::default(); battle_units::FORMS];
+            for (i, f) in battle_units::party(ctx.global()).into_iter().enumerate() {
+                b.forms[i] = f;
+            }
+            battle_units::line_up(&mut b.forms, false, 0.0);
             // Without an encounter's blur the screen goes black at once (and fades in with the stage).
             if !ctx.scene().effects.encounter.on {
                 ctx.fade().fade_out(0, 0, 0, 0);
@@ -333,9 +374,29 @@ fn main<C: EventHost>(ctx: &mut C, b: &mut Battle) {
                 (b.phase, b.step) = (2, 0);
             }
         }
-        // The enemies' and the party's data (not ported), then the encounter blur is let go of.
-        (2, 0 | 1) => b.step += 1,
+        // The enemies take their places, then their formation.
+        (2, 0) => {
+            for (i, f) in battle_units::enemies(b.call.parts().0) {
+                b.forms[i] = f;
+            }
+            b.step = 1;
+        }
+        (2, 1) => {
+            let formation = usize::try_from(b.call.parts().0)
+                .ok()
+                .and_then(|i| crate::encounter_tables::ENCOUNTERS.get(i))
+                .map_or(0, |e| e.formation);
+            if ![0, 2, 6, 12].contains(&formation) {
+                log::warn!(
+                    "formation {formation} (a boss's own placing) is not ported: the usual one is used"
+                );
+            }
+            b.enemy_gap = battle_units::line_up(&mut b.forms, true, b.enemy_gap);
+            b.step = 2;
+        }
+        // The start camera, and the encounter blur is let go of.
         (2, 2) => {
+            b.start_camera = true;
             let e = &mut ctx.scene().effects.encounter;
             if b.call.shows_at_once() {
                 log::warn!("encounters that show their enemies at once are not ported");
@@ -343,14 +404,182 @@ fn main<C: EventHost>(ctx: &mut C, b: &mut Battle) {
                 e.fade();
             }
             b.step = 3;
-            log::warn!("battles are not ported past their stage: the battle holds here");
+        }
+        (2, 3) => {
+            (b.intro, b.intro_ticks) = (Some(Intro::Enemies), 0);
+            b.step = 4;
+        }
+        (2, 4) => b.step = 5,
+        (2, 5) if b.intro.is_none() => {
+            b.phase = 3;
+            log::warn!("battles are not ported past their start: the battle holds here");
         }
         _ => {}
     }
 }
 
+/// One tick of model loading: one unit at a time, in place order.
+fn load_units<C: EventHost>(ctx: &mut C, b: &mut Battle) {
+    for i in 0..b.forms.len() {
+        let busy = b.forms.iter().any(|f| matches!(f.load, Load::Sounds | Load::Model(_)));
+        let f = &mut b.forms[i];
+        if !f.used {
+            continue;
+        }
+        match f.load {
+            // Asked for, while no other is loading: its files.
+            Load::Asked if !busy => f.load = Load::Sounds,
+            // Its motion sounds (not ported).
+            Load::Sounds => f.load = Load::Model(0),
+            Load::Model(n @ 0..=2) => f.load = Load::Model(n + 1),
+            Load::Model(_) => {
+                let (demon, pos, rot) = (f.demon, f.pos, f.rot);
+                let unit = scene::add_model_unit(ctx, DEMON_MODELS, i32::from(demon));
+                if let Some(u) = unit.and_then(|id| ctx.scene().unit_mut(id)) {
+                    (u.place.pos, u.place.rot) = (pos, rot);
+                }
+                if let Some(id) = unit {
+                    ctx.scene().show_unit(id, false);
+                }
+                let f = &mut b.forms[i];
+                (f.unit, f.load) = (unit, Load::Waiting);
+            }
+            _ => {}
+        }
+        // Its entrance, once let in: shown (or kept hidden). (The original asks for a random number below 0 here,
+        // which draws nothing.)
+        let f = &mut b.forms[i];
+        if f.load == Load::Waiting && !f.held {
+            f.load = Load::In;
+            let (unit, hidden) = (f.unit, f.hidden);
+            if let Some(id) = unit.filter(|_| !hidden) {
+                ctx.scene().show_unit(id, true);
+                b.forms[i].fading = Some(0);
+            }
+        }
+    }
+}
+
+/// One tick of the units' entrance fades.
+fn fade_units<C: EventHost>(ctx: &mut C, b: &mut Battle) {
+    for f in &mut b.forms {
+        let (Some(a), Some(id)) = (f.fading, f.unit) else { continue };
+        let (alpha, color) = battle_units::entrance(a);
+        if let Some(u) = ctx.scene().unit_mut(id) {
+            u.transparency = alpha;
+            u.color = Some([f32::from(color) / 128.0; 3]);
+        }
+        f.fading = (color < 128).then_some(a + 1);
+    }
+}
+
+/// Ask for the models of one side's units: held back until let in, and entering hidden.
+fn ask_models(b: &mut Battle, enemy: bool, held: bool, hidden: bool) {
+    for f in b.forms.iter_mut().filter(|f| f.used && f.enemy == enemy && f.load == Load::None) {
+        (f.load, f.held, f.hidden) = (Load::Asked, held, hidden);
+    }
+}
+
+fn loaded(b: &Battle, enemy: bool) -> bool {
+    b.forms.iter().filter(|f| f.used && f.enemy == enemy).all(|f| matches!(f.load, Load::Waiting | Load::In))
+}
+
+/// The model kind of demons (as scripts show them).
+const DEMON_MODELS: i32 = 1;
+/// Ticks between enemies coming in.
+const LET_IN_EVERY: u32 = 8;
+
+/// One tick of the intro.
+fn intro<C: EventHost>(ctx: &mut C, b: &mut Battle) {
+    let Some(step) = b.intro else { return };
+    let at_once = b.call.shows_at_once();
+    match step {
+        Intro::Enemies => {
+            b.tint.start(b.call.stage());
+            ask_models(b, true, true, false);
+            b.intro = Some(Intro::WaitEnemies);
+        }
+        Intro::WaitEnemies => {
+            if loaded(b, true) {
+                // The party comes hidden (a back attack is not ported).
+                ask_models(b, false, true, false);
+                b.intro = Some(Intro::LetIn);
+            }
+        }
+        Intro::LetIn => {
+            if at_once {
+                b.forms.iter_mut().filter(|f| f.enemy).for_each(|f| f.held = false);
+                b.intro = Some(Intro::Party);
+            } else if b.intro_ticks.is_multiple_of(LET_IN_EVERY) {
+                match b.forms.iter_mut().find(|f| f.used && f.enemy && f.held) {
+                    Some(f) => {
+                        f.held = false;
+                        log::debug!(
+                            "battle: demon {} comes in (its hit effect and sound are not ported)",
+                            f.demon
+                        );
+                    }
+                    None => b.intro = Some(Intro::Party),
+                }
+            }
+        }
+        Intro::Party => b.intro = Some(Intro::WaitParty),
+        Intro::WaitParty => {
+            if loaded(b, false) {
+                for f in b.forms.iter_mut().filter(|f| f.used && !f.enemy && f.held) {
+                    (f.held, f.hidden) = (false, true);
+                }
+                b.intro = Some(Intro::End);
+            }
+        }
+        Intro::End => {
+            let all = b
+                .forms
+                .iter()
+                .filter(|f| f.used)
+                .all(|f| f.unit.is_some() && !f.fading.is_some_and(battle_units::alpha_fading));
+            if all && b.camera.start_done() {
+                b.tint.end();
+                b.intro = None;
+            }
+        }
+    }
+    b.intro_ticks += 1;
+    let _ = ctx;
+}
+
+/// One tick of the camera: the start camera once asked for, and the pose given to the stage's camera.
+fn camera<C: EventHost>(ctx: &mut C, b: &mut Battle) {
+    if std::mem::take(&mut b.start_camera) {
+        let enemies: Vec<Seen> = b
+            .forms
+            .iter()
+            .filter(|f| f.used && f.enemy)
+            .filter_map(|f| {
+                let v = f.visual?;
+                Some(Seen {
+                    pos: f.pos,
+                    center: [v.center[0], v.center[1], v.center[2]],
+                    r: v.size,
+                    h: v.height,
+                    scl: v.scale,
+                })
+            })
+            .collect();
+        b.camera.start(&enemies, b.enemy_gap);
+    }
+    let loaded = b.forms.iter().filter(|f| f.used && f.enemy).all(|f| f.unit.is_some());
+    b.camera.tick(loaded);
+    let Some(id) = b.stage_camera else { return };
+    let (eye, rot, fovy) = (b.camera.eye(), scene::looking(b.camera.direction), b.camera.fovy);
+    let scene = ctx.scene();
+    scene.set_camera_pos(id, eye);
+    scene.set_camera_rot(id, rot);
+    scene.select_camera_fovy(id, fovy);
+}
+
 /// Build the stage: the area's scene, the fixed camera, and the battle sky's filter, fog and lights.
-fn load_stage<C: EventHost>(ctx: &mut C, field: i32, area: i32) {
+fn load_stage<C: EventHost>(ctx: &mut C, field: i32, area: i32) -> i32 {
     let k = format!("f{field:03}");
     let name = format!("{k}_{area:03}");
     let kind = match field {
@@ -384,10 +613,12 @@ fn load_stage<C: EventHost>(ctx: &mut C, field: i32, area: i32) {
     let model = FieldModel { bundle: k.clone(), dir: format!("field/{kind}/{k}"), prefab: name };
     scene::place_area(ctx, objects, model);
     let scene = ctx.scene();
+    // The battle's camera, set up where the original first puts it; the battle's camera work moves it the same tick.
     let camera = scene.create_camera();
     scene.set_camera_pos(camera, STAGE_CAMERA);
     scene.select_camera_fovy(camera, STAGE_FOVY);
     battle_sky(ctx, sky);
+    camera
 }
 
 /// The battle sky's row `row`: filter, fog, light and ambient.

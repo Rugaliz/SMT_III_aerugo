@@ -728,7 +728,7 @@ pub struct FollowCamera {
 }
 
 /// The rotation of a camera looking along `way`.
-fn looking(way: [f32; 3]) -> [f32; 4] {
+pub(crate) fn looking(way: [f32; 3]) -> [f32; 4] {
     let n = way.iter().map(|v| v * v).sum::<f32>().sqrt();
     if n == 0.0 {
         return [0.0, 0.0, 0.0, 1.0];
@@ -910,7 +910,7 @@ impl SceneState {
         )
     }
 
-    fn unit_mut(&mut self, id: i32) -> Option<&mut Unit> {
+    pub(crate) fn unit_mut(&mut self, id: i32) -> Option<&mut Unit> {
         match self.object(id) {
             Some(&Object::Unit(i)) => self.units.get_mut(i),
             _ => None,

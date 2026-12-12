@@ -5,6 +5,9 @@
 
 pub mod automap;
 pub mod battle;
+pub mod battle_camera;
+pub mod battle_tint;
+pub mod battle_units;
 pub mod blocks;
 mod bolt_table;
 pub mod collision;
@@ -72,6 +75,7 @@ pub mod tick;
 pub mod title;
 pub mod treasure;
 pub mod unit_models;
+mod unit_visuals;
 pub mod walk;
 pub mod word_wrap;
 
