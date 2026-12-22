@@ -1,0 +1,1978 @@
+//! The battle once both sides stand: its phases (press turns counted, a unit's action, end checks, the side's turn
+//! ending), each action's steps (choosing, getting ready, striking, waiting out what it set off), the timed effects
+//! actions leave behind (life taken, icons used up, units falling and leaving), and the way out (won or escaped).
+//!
+//! Ported: the attack, pass and escape of the player's units, enemies choosing by their tables, attacks, falling,
+//! the camera's shot changes as far as they move units, winning and escaping. The battle holds with a log line where
+//! it needs what is not ported yet (enemy skills and other actions, statuses, death scripts, game over).
+
+use crate::battle_ai::{self, Choice, Place, Situation};
+use crate::battle_menu::{self, Menu, Pad, Targets};
+use crate::battle_rule_tables::{DEMON_RULES, SPECIAL_VALUES};
+use crate::battle_rules::{self, Fighter, Hit, Strike, Taker};
+use crate::battle_turns::{Outcome, Press, Waiting, order};
+use crate::devil_ai_tables::{DEVIL_AI, ENEMY_FORMATS};
+use crate::encounter_tables::{ENCOUNTERS, PACKS};
+use crate::global::Unit;
+use crate::party;
+use crate::rng::Rng;
+use crate::unit_visuals::Visual;
+
+/// Places: the player's side (0 to 3) and the enemies' (4 to 13) of 16.
+pub const PLACES: usize = 16;
+const PLAYER: std::ops::Range<usize> = 0..4;
+const ENEMY: std::ops::Range<usize> = 4..14;
+/// The order list's length.
+const ORDER: usize = 12;
+
+/// Place bits: in the battle, the enemies' side, not counted, returned, falling (and fallen).
+const IN: u32 = 1;
+const ENEMY_SIDE: u32 = 2;
+const UNCOUNTED: u32 = 4;
+const RETURNED: u32 = 8;
+const FALLING: u32 = 0x30;
+/// Form bits: used, shown, moved up to a target, hit-free (cleared as a hit lands).
+const F_USED: u32 = 1;
+const F_SHOWN: u32 = 0x40;
+const F_MOVED: u32 = 0x10;
+const F_HIT: u32 = 0x2000;
+const F_STAY: u32 = 0x4000;
+const F_MODEL: u32 = 2;
+const F_PLAYER_SIDE: u32 = 0x100;
+const F_ENEMY_SIDE: u32 = 0x200;
+/// Unit bits: the hero; a demon that acts twice (its table flag).
+const HERO: u32 = 4;
+const TWICE: u32 = 0x10;
+/// Statuses (low twelve bits): those that keep a unit from acting, from leaving and poison.
+const STATUS: u16 = 0xFFF;
+const NO_ACTION: [u16; 6] = [1, 2, 4, 0x10, 0x80, 0x400];
+const NO_ESCAPE: [u16; 6] = [1, 2, 4, 0x10, 0x100, 0x400];
+const POISON: u16 = 0x40;
+const DEAD: u16 = 0x800;
+
+/// Battle state bits: enemies act, back attack, enemies struck first, no icons used by effects, the order kept.
+const ENEMY_TURN: u32 = battle_ai::ENEMY_TURN;
+const BACK_ATTACK: u32 = battle_ai::BACK_ATTACK;
+const FIRST_STRIKE: u32 = battle_ai::FIRST_STRIKE;
+const KEEP_ICONS: u32 = 0x10000;
+const KEEP_ORDER: u32 = 0x40000;
+/// The battle state bit that blocks leaving.
+const NO_LEAVE: u32 = 1;
+
+/// Counters: the AI's action counts (all actions, press-turn actions), being aimed at, the turn's repel guards.
+const ALL_ACTIONS: usize = 0x11;
+const PRESS_ACTIONS: usize = 0x12;
+const AIMED_AT: usize = 0x10;
+const REPEL_MAGIC: usize = 0xD;
+const REPEL_PHYSICAL: usize = 0xE;
+const COUNT_MOST: i16 = 0x7F;
+
+/// How a battle ends: won, the hero fell, escaped, every unit unable, a chain battle.
+pub const WON: u8 = 1;
+pub const HERO_FELL: u8 = 2;
+pub const ESCAPED: u8 = 3;
+const ALL_UNABLE: u8 = 6;
+const CHAIN: u8 = 5;
+
+/// Action steps.
+const NON: u8 = 0;
+const COMM: u8 = 1;
+const AI: u8 = 2;
+const AISCR: u8 = 3;
+const TARSEL: u8 = 5;
+const READY: u8 = 7;
+const SKILL: u8 = 8;
+const WAIT: u8 = 12;
+const ESCAPE: u8 = 13;
+const CHECK1: u8 = 18;
+const CHECK3: u8 = 20;
+const ATO: u8 = 21;
+const END: u8 = 22;
+/// The last step before which the next action waits to get ready.
+const READY_AFTER: u8 = 0x12;
+
+/// Commands: attack, skill, escape, pass.
+const C_ATTACK: i32 = 0;
+const C_ESCAPE: i32 = 2;
+const C_PASS: i32 = 3;
+/// The attack's motion kind (in a unit's motion table) and the skill that makes it hit everyone.
+const ATTACK_MOTION: i32 = 3;
+const ATTACK_ALL: i32 = 0x130;
+/// The flee script, the skill that makes escapes likelier (its special value row), and the one that makes back
+/// attacks rarer.
+const FLEE_SCRIPT: u16 = 70;
+const ESCAPE_SKILL: i32 = 0x128;
+const ESCAPE_SKILL_ROW: usize = 8;
+const BACK_SKILL: i32 = 0x12A;
+const BACK_SKILL_ROW: usize = 10;
+
+/// Effect kinds of the timed queue.
+const K_MOVE: u8 = 1;
+const K_TURN: u8 = 3;
+const K_COLOUR: u8 = 5;
+const K_ALPHA: u8 = 7;
+const K_HURT: u8 = 9;
+const K_FALL: u8 = 0xA;
+const K_RETURN: u8 = 0xB;
+const K_HIT_EFFECT: u8 = 0xF;
+const K_NUMBER: u8 = 0x10;
+const K_HP: u8 = 0x11;
+const K_OLD_PRESS: u8 = 0x12;
+const K_WORD: u8 = 0x16;
+const K_SE: u8 = 0x19;
+const K_PRESS: u8 = 0x1F;
+const K_VOICE: u8 = 0x24;
+const K_FORM_BITS: u8 = 0x2C;
+const K_MOTION: u8 = 0x37;
+const K_EFFECT_END: u8 = 0x3A;
+/// How long numbers and words stay.
+const NUMBER_TICKS: i32 = 45;
+/// Sounds: a hit, a critical hit, a fall (and the escape).
+const SE_HIT: i32 = 0x10002;
+const SE_CRITICAL: i32 = 0x10003;
+const SE_FALL: i32 = 0x10000;
+/// No sound of the same number within this many start ticks of another.
+const SE_WINDOW: i32 = 5;
+
+/// One step of the shake of a hurt unit, how long it shakes, and a falling unit's colour and alpha fades.
+const SHAKE: f32 = 17.0;
+const SHAKE_LESS: f32 = 0.7;
+const HURT_TICKS: u32 = 20;
+const FALL_DARK_AT: i32 = 7;
+const FALL_CLEAR_AT: i32 = 17;
+const FALL_FADE: i32 = 10;
+/// Time list: the attacker's own entry, a hit target's least gap, a fall, a pass, the escape's, the move back.
+const ATTACKER_TICKS: i32 = 10;
+const HIT_LEAST: i32 = 5;
+const HERO_GAP: i32 = 10;
+const FALL_TICKS: i32 = 30;
+const FALL_AFTER: i32 = 20;
+const PASS_TICKS: i32 = 5;
+const ESCAPE_TICKS: i32 = 0x11;
+const BACK_TICKS: i32 = 4;
+/// What CHECK1 counts down to before letting go, and when the effects' end is sent (percent of it).
+const PACKET_WAIT: u32 = 15;
+const EFFECT_END_PERCENT: u32 = 70;
+/// The escape's step ticks and its white fade.
+const ESCAPE_STEP: u32 = 15;
+const ESCAPE_FADE: u16 = 0x14;
+/// The move toward a target: its speed per tick and growth, the least step, the turn speed.
+const MOVE_SPEED: f32 = 0.2;
+const MOVE_GROWS: f32 = 0.02;
+const MOVE_LEAST: f32 = 0.01;
+/// Ticks a phase waits for the end checks.
+const END_WAIT: u32 = 8;
+/// The press camera's frames: when the phase moves on, when it stops.
+const PRESS_CAMERA_ON: u32 = 10;
+const PRESS_CAMERA_END: u32 = 20;
+/// Camera shots: start, command, command (status), targets, attack, skill start, skill end, talk end, enemy side,
+/// enemy (status).
+const SHOT_START: u8 = 1;
+const SHOT_COMMAND: u8 = 2;
+const SHOT_COMMAND_BAD: u8 = 3;
+const SHOT_TARGETS: u8 = 4;
+const SHOT_ATTACK: u8 = 5;
+const SHOT_SKILL_START: u8 = 6;
+const SHOT_SKILL_END: u8 = 10;
+const SHOT_NEGO_END: u8 = 0x11;
+const SHOT_ENEMY_SIDE: u8 = 0x15;
+const SHOT_ENEMY_BAD: u8 = 0x19;
+/// Ticks the attack shot waits before putting the attacked side back.
+const ATTACK_MOVE_FRAMES: u32 = 11;
+/// Turning: the speed of the turn toward a target (hundredths of the angle left per tick), its most a tick (a
+/// twentieth of a half turn), and when a unit faces its direction.
+const TURN_SPEED: i32 = 0x14;
+const TURN_MOST: f32 = 0.157_079_64;
+const TURN_DONE: f32 = 0.9998;
+/// The steps a status keeps a unit in, and a talk's result.
+const BAD: u8 = 4;
+const NEGO_RESULT: u8 = 10;
+/// The skill colour's end (it ends the skill's shot) and how long the plain hit's effect lasts.
+const K_SKILL_COLOUR_OFF: u8 = 0xE;
+const HIT_EFFECT_TICKS: i32 = 0x14;
+/// The share of the effects' end the attacker stays locked for.
+const ATTACKER_LOCK_SHARE: f32 = 0.8;
+
+/// The first-strike table (by a rate entry's value) and its chance range.
+const FIRST_STRIKE_SCALE: [f32; 6] = [1.0, 0.9, 0.8, 0.6, 0.0, 3.0];
+const FIRST_STRIKE_RANGE: (i32, i32) = (70, 85);
+const BACK_ATTACK_CHANCE: u32 = 12;
+/// The moon's full age.
+const FULL_MOON: i32 = 8;
+/// Encounter flags: never first-struck, always first-struck, always escapable.
+const NO_FIRST_STRIKE: u16 = 4;
+const ALWAYS_FIRST_STRIKE: u16 = 2;
+const ALWAYS_ESCAPE: u16 = 0x20;
+
+/// What a tick of the battle asks of the game.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// Play sound effect `n`.
+    Se(i32),
+    /// Start a motion of a place's unit (mode 0 once then waiting, 1 looping, 3 held).
+    Motion { place: usize, motion: i32, mode: i32 },
+    /// A place's unit leaves the battle.
+    Hide(usize),
+    /// The screen fades out to white over these ticks.
+    WhiteOut(u16),
+    /// The battle's music fades out.
+    MusicFade,
+    /// The encounter counts start over.
+    EncounterReset,
+}
+
+/// An entry of an action's time list: when its place is free again, when it is done, and its life as the action
+/// counts it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Times {
+    lock: i32,
+    end: i32,
+    hp: i32,
+}
+
+/// One action being done.
+#[derive(Clone, Debug, Default)]
+struct Action {
+    id: u32,
+    seq: u8,
+    next: u8,
+    passed: bool,
+    seqtime: u32,
+    seqcnt: u8,
+    kind: u8,
+    actor: usize,
+    command: i32,
+    index: i32,
+    select: u16,
+    timer: u32,
+    times: [Times; PLACES],
+    packettime: u32,
+    escaped: bool,
+    /// The step running ends the action next tick.
+    /// Ended (1), and gone at the end of the next tick (2).
+    over: u8,
+}
+
+/// A timed effect.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Packet {
+    start: i32,
+    len: i32,
+    kind: u8,
+    id: u32,
+    place: usize,
+    a: i32,
+    b: i32,
+    f: f32,
+    v: [f32; 3],
+    time: u32,
+}
+
+/// A colour or alpha fade: from, to (bytes, 128 = the model's own), its tick and length.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Fade {
+    base: u8,
+    target: u8,
+    frame: i32,
+    max: i32,
+    on: bool,
+}
+
+impl Fade {
+    fn now(&self) -> u8 {
+        let t = if self.max == 0 { 1.0 } else { self.frame as f32 / self.max as f32 };
+        let v = f32::from(self.base) / 128.0 * (1.0 - t) + f32::from(self.target) / 128.0 * t;
+        ((v * 128.0) as i32 & 0xFF) as u8
+    }
+}
+
+/// A move toward a point.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Move {
+    from: [f32; 3],
+    to: [f32; 3],
+    add: f32,
+    t: f32,
+}
+
+/// A shake: hurt (back to waiting at the end) or falling (frozen at the end), its tick, end and size.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Shake {
+    falling: bool,
+    time: u32,
+    until: u32,
+    range: f32,
+}
+
+/// A place's figure: where it stands, its look, and what moves it.
+#[derive(Clone, Debug, Default)]
+pub struct Form {
+    pub stat: u32,
+    pub visual: Option<Visual>,
+    pub home: [f32; 3],
+    /// Facing the other way (the player's side).
+    pub back: bool,
+    pub pos: [f32; 3],
+    /// The shake's offset along x.
+    pub shake_x: f32,
+    /// The colour and alpha (bytes, 128 = the model's own), and whether effects have changed them.
+    pub colour: u8,
+    pub alpha: u8,
+    pub tinted: bool,
+    /// The unit of the party it stands for (the player's side).
+    pub stock: Option<usize>,
+    /// Its rotation and the one it was placed with; the direction it is turning toward.
+    pub rot: [f32; 4],
+    pub home_rot: [f32; 4],
+    turn: Option<([f32; 3], f32)>,
+    /// How its last skill motion ends (3: held until the camera's next shot).
+    motion_end: i8,
+    rgb: Fade,
+    a: Fade,
+    mv: Option<Move>,
+    shake: Option<Shake>,
+}
+
+/// The press camera between sides: running, its frame, and whether the next one is skipped.
+#[derive(Clone, Copy, Debug, Default)]
+struct PressCamera {
+    run: bool,
+    frame: u32,
+    through: bool,
+}
+
+/// What a battle starts with besides its units.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Setup {
+    pub encounter: i32,
+    pub difficulty: i32,
+    pub moon_age: i32,
+    pub magatama: u8,
+    /// The extra icon some story battles give the player's side.
+    pub extra_icon: bool,
+    pub state: u32,
+}
+
+/// The battle from its first turn on.
+#[derive(Clone, Debug, Default)]
+pub struct Fight {
+    pub places: Vec<Place>,
+    pub forms: Vec<Form>,
+    setup: Setup,
+    pub phase: u8,
+    phasetime: u32,
+    pub state: u32,
+    pub end: u8,
+    pub turn: i32,
+    escapes: i32,
+    pub press: Press,
+    order: [i8; ORDER],
+    order_index: i32,
+    stack: Vec<Waiting>,
+    actions: Vec<Action>,
+    last_id: u32,
+    packets: Vec<Packet>,
+    menu: Option<Menu>,
+    targets: Option<Targets>,
+    camera: PressCamera,
+    players: i32,
+    enemies: i32,
+    after: Option<u8>,
+    /// The battle is over (the field may come back); it holds on something not ported.
+    pub done: bool,
+    pub held: bool,
+    menu_new: bool,
+    targets_new: bool,
+    talk_checks_logged: bool,
+    shot: Shots,
+}
+
+/// The camera's shot state as far as units are concerned: the shot, the one asked for, the ticks until the attacked
+/// side is put back and that side.
+#[derive(Clone, Copy, Debug, Default)]
+struct Shots {
+    state: u8,
+    change: u8,
+    move_frame: u32,
+    target_side: u32,
+}
+
+/// A unit's facing: its rotation applied to the way models look (toward -z).
+fn forward(q: [f32; 4]) -> [f32; 3] {
+    let [x, y, z, w] = q;
+    // The rotated (0, 0, -1).
+    [-(2.0 * (x * z + w * y)), -(2.0 * (y * z - w * x)), -(1.0 - 2.0 * (x * x + y * y))]
+}
+
+/// Start state bits: who strikes first (from `first_strike`).
+#[allow(clippy::too_many_arguments)]
+pub fn first_strike(
+    enc: i32,
+    pack: i32,
+    table: i32,
+    entry: i32,
+    hero: &Unit,
+    party: &[&Unit],
+    difficulty: i32,
+    rng: &mut Rng,
+) -> u32 {
+    let Some(e) = usize::try_from(enc).ok().and_then(|i| ENCOUNTERS.get(i)) else { return 0 };
+    let sensei = if e.flags & NO_FIRST_STRIKE != 0 {
+        false
+    } else if e.flags & ALWAYS_FIRST_STRIKE != 0 {
+        true
+    } else {
+        let ids: Vec<usize> = e.demons.iter().filter(|&&d| d != 0).map(|&d| usize::from(d)).collect();
+        let avg = |f: &dyn Fn(usize) -> i32| -> i32 {
+            if ids.is_empty() { 0 } else { ids.iter().map(|&i| f(i)).sum::<i32>() / ids.len() as i32 }
+        };
+        let demon = |i: usize| party_tables_demon(i);
+        let e_lv = avg(&|i| i32::from(demon(i).level));
+        let e_ag = avg(&|i| i32::from(demon(i).stats[4]));
+        let e_lu = avg(&|i| i32::from(demon(i).stats[5]));
+        let lv = i32::from(hero.level);
+        let (ag, lu) = (party::stat(hero, 4), party::stat(hero, 5));
+        let mut z = (lu / 2 - e_lu / 2 - e_ag - e_lv + 72 + ag + lv)
+            .clamp(FIRST_STRIKE_RANGE.0, FIRST_STRIKE_RANGE.1);
+        if lv < e_lv + 15 {
+            let k = usize::try_from(pack)
+                .ok()
+                .and_then(|p| PACKS.get(p))
+                .and_then(|p| p.rates.get(table as usize))
+                .and_then(|r| r.entries.get(entry as usize))
+                .map_or(0, |r| usize::from(r.first_strike));
+            z = (z as f32 * FIRST_STRIKE_SCALE.get(k).copied().unwrap_or(1.0)) as i32;
+        }
+        if (rng.below(128) as i32) < z {
+            false
+        } else {
+            match difficulty {
+                0 => rng.below(128) & 3 == 0,
+                1 => rng.below(128) & 1 != 0,
+                _ => true,
+            }
+        }
+    };
+    if !sensei {
+        return 0;
+    }
+    let mut state = FIRST_STRIKE;
+    let back = match e.back_attack {
+        -1 => false,
+        1 => true,
+        _ => {
+            let r = rng.below(100);
+            let b = if party.iter().any(|u| party::has_skill(u, BACK_SKILL)) {
+                BACK_ATTACK_CHANCE / SPECIAL_VALUES[BACK_SKILL_ROW] as u32
+            } else {
+                BACK_ATTACK_CHANCE
+            };
+            r < b
+        }
+    };
+    if back {
+        state |= BACK_ATTACK;
+        log::warn!("battle: a back attack (its placing and message are not ported)");
+    }
+    state | ENEMY_TURN
+}
+
+fn party_tables_demon(i: usize) -> crate::party_tables::Demon {
+    crate::party_tables::DEMONS.get(i).copied().unwrap_or(crate::party_tables::DEMONS[0])
+}
+
+/// An enemy as it enters: the demon's unit with the table's life and magic.
+pub fn enemy_unit(g: &crate::global::GlobalWork, id: u16) -> Unit {
+    let mut u = party::demon_unit(g, id);
+    if let Some(f) = ENEMY_FORMATS.get(usize::from(id)) {
+        (u.max_hp, u.hp, u.max_mp, u.mp) = (f.max_hp, f.hp, f.max_mp, f.mp);
+    }
+    u.flag |= 2 | 0x20;
+    u
+}
+
+/// The leave chance check. `esc` counts this try.
+fn can_escape(f: &Fight, rng: &mut Rng) -> bool {
+    let enc = usize::try_from(f.setup.encounter).ok().and_then(|i| ENCOUNTERS.get(i));
+    if enc.is_some_and(|e| e.flags & ALWAYS_ESCAPE != 0) {
+        return true;
+    }
+    if ENEMY
+        .clone()
+        .filter(|&i| f.places[i].alive())
+        .all(|i| NO_ESCAPE.contains(&(f.places[i].unit.bad_status & STATUS)))
+    {
+        return true;
+    }
+    let avg = |enemy: bool, n: usize| -> i32 {
+        let v: Vec<i32> = (0..14)
+            .filter(|&i| {
+                let p = &f.places[i];
+                p.flag & IN != 0 && p.flag & UNCOUNTED == 0 && (p.flag & ENEMY_SIDE != 0) == enemy
+            })
+            .map(|i| party::stat(&f.places[i].unit, n))
+            .collect();
+        if v.is_empty() { 0 } else { v.iter().sum::<i32>() / v.len() as i32 }
+    };
+    let (p, e) = (avg(false, 4) + avg(false, 5), avg(true, 4) + avg(true, 5));
+    let mut rate = f.escapes * 20 - (p as f32 / e as f32 * -20.0) as i32;
+    if PLAYER.clone().any(|i| f.places[i].flag & IN != 0 && party::has_skill(&f.places[i].unit, ESCAPE_SKILL))
+    {
+        rate = SPECIAL_VALUES[ESCAPE_SKILL_ROW] * rate / 100;
+    }
+    let d = f.setup.difficulty;
+    match d {
+        0 => return true,
+        1 => rate *= 2,
+        2 => return false,
+        _ => {}
+    }
+    if rng.below(100) as i32 > rate {
+        return false;
+    }
+    if f.setup.moon_age == FULL_MOON && rng.below(4) != 1 {
+        return d == 1 && rng.below(2) & 1 != 0;
+    }
+    true
+}
+
+/// A fighter for the rules: its place, unit, counters and bits, its life as the action counts it.
+fn fighter<'a>(
+    i: usize,
+    u: &'a Unit,
+    hp: i32,
+    p: &Place,
+    magatama: Option<usize>,
+    difficulty: i32,
+) -> Fighter<'a> {
+    Fighter { counters: p.counters, bits: p.flag, hp, ..Fighter::new(i, u, magatama, difficulty) }
+}
+
+fn tl_set(t: &mut Times, start: i32, lock: i32, end: i32) {
+    let start = start.max(t.lock);
+    if lock >= 0 && t.lock < start + lock {
+        t.lock = start + lock;
+    }
+    if end < 0 {
+        return;
+    }
+    if t.end < start + end {
+        t.end = start + end;
+    }
+    if t.end < t.lock {
+        t.end = t.lock;
+    }
+}
+
+/// A unit's centre in the battle: its place plus its centre, scaled and turned with it.
+fn centre(f: &Form) -> [f32; 3] {
+    let v = f.visual.unwrap_or(crate::unit_visuals::HERO);
+    let c = [v.center[0] * v.scale, v.center[1] * v.scale, v.center[2] * v.scale];
+    let c = if f.back { [-c[0], c[1], -c[2]] } else { c };
+    [f.home[0] + c[0], f.home[1] + c[1], f.home[2] + c[2]]
+}
+
+fn flat_dir(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    let (x, z) = (a[0] - b[0], a[2] - b[2]);
+    let l = (x * x + z * z).sqrt();
+    if l == 0.0 { [0.0, 0.0, 0.0] } else { [x / l, 0.0, z / l] }
+}
+
+impl Form {
+    /// A place's figure standing at `home` (facing the other way: `back`).
+    pub fn new(
+        visual: Option<Visual>,
+        home: [f32; 3],
+        rot: [f32; 4],
+        back: bool,
+        stock: Option<usize>,
+    ) -> Self {
+        Self { visual, home, back, stock, rot, home_rot: rot, ..Self::default() }
+    }
+}
+
+impl Fight {
+    /// The battle as both sides stand: places by number with their units (empty places: none).
+    pub fn new(setup: Setup, units: Vec<Option<Unit>>, forms: Vec<Form>) -> Self {
+        let mut places = vec![Place::default(); PLACES];
+        let (mut players, mut enemies) = (0, 0);
+        for (i, u) in units.into_iter().enumerate().take(PLACES) {
+            let Some(u) = u else { continue };
+            let enemy = ENEMY.contains(&i);
+            places[i].flag = IN | if enemy { ENEMY_SIDE } else { 0 };
+            places[i].skills_owned = u.skills.clone();
+            places[i].unit = u;
+            if enemy {
+                enemies += 1;
+            } else {
+                players += 1;
+            }
+        }
+        let mut forms = forms;
+        forms.resize(PLACES, Form::default());
+        for (i, f) in forms.iter_mut().enumerate() {
+            if places[i].flag & IN != 0 {
+                f.stat |= F_USED | F_MODEL | F_SHOWN | if i < 4 { F_PLAYER_SIDE } else { F_ENEMY_SIDE };
+                if f.visual.is_some_and(|v| v.auto_wait) {
+                    log::warn!("place {i}: a self-waiting unit's motion replay is not ported");
+                }
+                (f.colour, f.alpha, f.pos) = (128, 128, f.home);
+            }
+        }
+        let fight = Self {
+            places,
+            forms,
+            setup,
+            phase: 0,
+            state: setup.state,
+            order: [-1; ORDER],
+            order_index: -1,
+            camera: PressCamera { through: true, ..PressCamera::default() },
+            players,
+            enemies,
+            ..Self::default()
+        };
+        let mut f = fight;
+        f.enter(3);
+        f
+    }
+
+    fn alive(&self, i: usize) -> bool {
+        self.places.get(i).is_some_and(|p| p.alive())
+    }
+
+    fn hero(&self, i: usize) -> bool {
+        self.places[i].unit.flag & HERO != 0
+    }
+
+    /// One tick, in the original's order: the actions, the target cursor and units, the turn's phases, the press
+    /// camera, colours, the timed effects, then the menu.
+    pub fn tick(&mut self, pad: Pad, rng: &mut Rng, ev: &mut Vec<Event>) {
+        if self.done || self.held {
+            return;
+        }
+        self.actions_tick(rng, ev);
+        // Processes started this tick first run the next one.
+        if let Some(t) = self.targets.as_mut().filter(|_| !std::mem::take(&mut self.targets_new)) {
+            let mut se = Vec::new();
+            t.tick(pad, &mut se);
+            ev.extend(se.into_iter().map(Event::Se));
+        }
+        self.units_tick(rng, ev);
+        self.main_tick(rng, ev);
+        self.shots_tick(ev);
+        if self.camera.run {
+            self.camera.frame += 1;
+            if self.camera.frame > PRESS_CAMERA_END {
+                self.camera.run = false;
+            }
+        }
+        self.colours_tick();
+        self.turns_tick();
+        self.packets_tick(ev);
+        if let Some(m) = self.menu.as_mut().filter(|_| !std::mem::take(&mut self.menu_new)) {
+            let mut se = Vec::new();
+            m.tick(pad, &mut se);
+            ev.extend(se.into_iter().map(Event::Se));
+        }
+        // An action process that ended is gone at the end of the next tick.
+        self.actions.retain(|a| a.over < 2);
+        for a in &mut self.actions {
+            if a.over == 1 {
+                a.over = 2;
+            }
+        }
+    }
+
+    /// Stop here: something the battle needs next is not ported.
+    fn hold(&mut self, what: &str) {
+        log::warn!("{what} is not ported: the battle holds here");
+        self.held = true;
+    }
+
+    // ---- The camera's shots, as far as they move units (the shots themselves are not ported).
+
+    fn shot(&mut self, state: u8) {
+        self.shot.change = state;
+        if state == SHOT_ENEMY_BAD {
+            self.shot.state = 0;
+        }
+    }
+
+    /// One tick of the camera's shot changes: the shot the acting unit's step asks for, then a change puts held
+    /// motions back to waiting and the new shot puts units back where they were placed.
+    fn shots_tick(&mut self, ev: &mut Vec<Event>) {
+        self.shot_from_step();
+        if self.shot.state != self.shot.change {
+            let new = self.shot.change;
+            if ![SHOT_SKILL_START, 8, 9, 0, SHOT_SKILL_END].contains(&new) {
+                self.restart_motions(ev);
+            }
+            self.shot.state = new;
+            match new {
+                SHOT_COMMAND | SHOT_COMMAND_BAD | SHOT_ENEMY_SIDE | SHOT_ENEMY_BAD => {
+                    self.pop_positions(None);
+                    for f in &mut self.forms {
+                        if f.stat & (F_USED | F_MODEL) == F_USED | F_MODEL {
+                            f.rot = f.home_rot;
+                        }
+                    }
+                }
+                SHOT_ATTACK => self.attack_shot(),
+                SHOT_START => log::warn!("the start shot after the intro is not ported"),
+                _ => {}
+            }
+            log::debug!("battle: camera shot {new} (its view is not ported)");
+        }
+        if self.shot.state == SHOT_ATTACK && self.shot.move_frame != 0 {
+            self.shot.move_frame -= 1;
+            if self.shot.move_frame == 0 {
+                self.pop_positions(Some(self.shot.target_side));
+            }
+        }
+    }
+
+    /// The shot the current action's step asks for (the unit whose turn it is on the player's side).
+    fn shot_from_step(&mut self) {
+        let Some(a) = self.actions.last() else { return };
+        let seq = a.seq;
+        let tea = |f: &mut Self| {
+            if seq == NEGO_RESULT {
+                f.shot.change = SHOT_NEGO_END;
+            }
+        };
+        if self.order_index == -1 {
+            return tea(self);
+        }
+        let Some(&o) = usize::try_from(self.order_index).ok().and_then(|i| self.order.get(i)) else { return };
+        if o < 0 {
+            return;
+        }
+        if self.forms[o as usize].stat & F_PLAYER_SIDE == 0 {
+            if seq != COMM {
+                tea(self);
+            }
+            return;
+        }
+        match seq {
+            COMM => self.shot.change = SHOT_COMMAND,
+            BAD => {
+                self.shot.state = SHOT_COMMAND;
+                self.shot.change = SHOT_COMMAND_BAD;
+            }
+            TARSEL => self.shot(SHOT_TARGETS),
+            _ => tea(self),
+        }
+    }
+
+    /// Units with held motions go back to their waiting motion.
+    fn restart_motions(&mut self, ev: &mut Vec<Event>) {
+        for (i, f) in self.forms.iter_mut().enumerate() {
+            if f.stat & (F_USED | F_MODEL) == F_USED | F_MODEL && f.stat & F_STAY != 0 {
+                f.stat &= !F_STAY;
+                let v = f.visual.unwrap_or(crate::unit_visuals::HERO);
+                ev.push(Event::Motion { place: i, motion: i32::from(v.wait_motion), mode: 1 });
+            }
+        }
+    }
+
+    /// Every unit (or those of one side) back where it was placed.
+    fn pop_positions(&mut self, side: Option<u32>) {
+        for f in &mut self.forms {
+            if f.stat & (F_USED | F_MODEL) == F_USED | F_MODEL && side.is_none_or(|s| f.stat & s != 0) {
+                f.pos = f.home;
+            }
+        }
+    }
+
+    /// The attack shot: units back in place; an enemy attacking one unit of the player's side has that side put
+    /// back after 11 ticks.
+    fn attack_shot(&mut self) {
+        self.pop_positions(None);
+        self.shot.move_frame = 0;
+        let Some(a) = self.actions.last() else { return };
+        if a.select.count_ones() != 1 {
+            return;
+        }
+        let t = a.select.trailing_zeros() as usize;
+        let invoker = self.forms[a.actor].stat;
+        let side = |s: u32| s & (F_PLAYER_SIDE | F_ENEMY_SIDE);
+        if invoker & F_ENEMY_SIDE != 0 && side(invoker) != side(self.forms[t].stat) {
+            self.shot.move_frame = ATTACK_MOVE_FRAMES;
+            self.shot.target_side = side(self.forms[t].stat);
+        }
+    }
+
+    /// One tick of the units turning toward a direction: a fifth of the angle left, at most a twentieth of a half
+    /// turn, until they face it.
+    fn turns_tick(&mut self) {
+        for f in &mut self.forms {
+            let Some((v, ratio)) = f.turn else { continue };
+            let dir = forward(f.rot);
+            let dot = dir[0] * v[0] + dir[2] * v[2];
+            if dot >= TURN_DONE {
+                f.turn = None;
+                continue;
+            }
+            let side = dir[2] * v[0] - dir[0] * v[2];
+            let a = (dot.clamp(-1.0, 1.0).acos() * ratio).clamp(-TURN_MOST, TURN_MOST);
+            let a = if side < 0.0 { -a } else { a };
+            f.rot = crate::scene::quat_mul(crate::scene::quat_y(a), f.rot);
+        }
+    }
+
+    // ---- Phases.
+
+    fn main_tick(&mut self, rng: &mut Rng, ev: &mut Vec<Event>) {
+        let mut next = None;
+        match self.phase {
+            3 => next = Some(if matches!(self.end, WON | 8) { 11 } else { 5 }),
+            5 if self.camera.frame >= PRESS_CAMERA_ON => next = Some(4),
+            4 if !self.camera.run => next = Some(6),
+            6 => next = Some(7),
+            7 => {
+                if self.actions.last().is_some_and(|a| a.seq >= CHECK3) {
+                    next = Some(8);
+                }
+            }
+            8 => next = Some(9),
+            9 if self.phasetime >= END_WAIT => {
+                next = if !self.stack_valid() && self.end != 0 {
+                    if self.end == CHAIN {
+                        log::warn!("chain battles are not ported");
+                    }
+                    Some(11)
+                } else {
+                    Some(10)
+                };
+            }
+            11 => {
+                // The ending's process runs one tick and is gone the tick after.
+                match self.after {
+                    Some(n) if n > 1 => self.after = Some(n - 1),
+                    Some(_) => self.after = None,
+                    None if self.actions.is_empty() => next = Some(12),
+                    None => {}
+                }
+            }
+            12 => next = Some(13),
+            13 => self.done = true,
+            _ => {}
+        }
+        self.phasetime = self.phasetime.saturating_add(1);
+        let mut n = next;
+        while let Some(p) = n {
+            n = self.enter_with(p, rng, ev);
+        }
+    }
+
+    fn enter(&mut self, p: u8) {
+        let mut ev = Vec::new();
+        let mut rng = Rng::default();
+        let _ = self.enter_with(p, &mut rng, &mut ev);
+    }
+
+    /// Enter phase `p` (its setter); a phase that decides the next one at once returns it.
+    fn enter_with(&mut self, p: u8, rng: &mut Rng, ev: &mut Vec<Event>) -> Option<u8> {
+        let _ = rng;
+        self.phasetime = 0;
+        self.phase = p;
+        log::debug!("battle: phase {p}");
+        match p {
+            5 => {
+                self.press_turns();
+                self.camera = if self.camera.through {
+                    PressCamera { run: false, frame: 100, through: false }
+                } else {
+                    PressCamera { run: true, frame: 0, through: false }
+                };
+            }
+            6 => {
+                if !self.stack_valid() {
+                    let from = usize::try_from(self.order_index)
+                        .ok()
+                        .and_then(|i| self.order.get(i))
+                        .map_or(0, |&o| o.max(0) as usize);
+                    self.stack.push(Waiting { kind: 0, from, to: 0, data: 0 });
+                }
+            }
+            7 => {
+                let w = self.pop();
+                self.last_id += 1;
+                self.actions.push(Action {
+                    id: self.last_id,
+                    kind: w.kind,
+                    actor: w.from,
+                    ..Action::default()
+                });
+                if self.actions.len() > 4 {
+                    self.actions.remove(0);
+                }
+            }
+            9 => self.end_checks(),
+            10 => return Some(self.turn_checks()),
+            11 => {
+                log::debug!("battle: over ({})", self.end);
+                // The ending's own process runs one tick.
+                self.after = Some(2);
+            }
+            12 => {
+                if matches!(self.end, WON | 4 | 9) {
+                    log::warn!("the results screen (experience, macca, items) is not ported");
+                } else {
+                    ev.push(Event::MusicFade);
+                }
+            }
+            13 => {
+                ev.push(Event::EncounterReset);
+                if matches!(self.end, HERO_FELL | ALL_UNABLE) {
+                    log::warn!("game over is not ported: the battle holds");
+                    self.phase = 0;
+                } else {
+                    log::debug!("battle: level ups after the battle are not ported");
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn side(&self) -> std::ops::Range<usize> {
+        if self.state & ENEMY_TURN != 0 { ENEMY } else { PLAYER }
+    }
+
+    /// The side's icons, its counters cleared and its order.
+    fn press_turns(&mut self) {
+        let side = self.side();
+        let units: Vec<bool> = side
+            .clone()
+            .filter(|&i| self.alive(i))
+            .map(|i| {
+                let u = &self.places[i].unit;
+                u.flag & HERO == 0 && DEMON_RULES.get(usize::from(u.id)).is_some_and(|d| d.0 & TWICE != 0)
+            })
+            .collect();
+        self.press = Press::new(&units, self.setup.extra_icon && self.state & ENEMY_TURN == 0);
+        for i in side {
+            self.places[i].counters[REPEL_PHYSICAL] = 0;
+            self.places[i].counters[REPEL_MAGIC] = 0;
+        }
+        self.end = 0;
+        self.set_order();
+        log::debug!(
+            "battle: {} side, icons {}",
+            if self.state & ENEMY_TURN != 0 { "enemy" } else { "player" },
+            self.press.total
+        );
+    }
+
+    fn set_order(&mut self) {
+        self.order = [-1; ORDER];
+        let units: Vec<(usize, i32)> = self
+            .side()
+            .filter(|&i| self.alive(i))
+            .map(|i| (i, party::stat(&self.places[i].unit, 4)))
+            .collect();
+        for (k, i) in order(&units).into_iter().enumerate() {
+            self.order[k] = i as i8;
+        }
+        self.order_index = if units.is_empty() { -1 } else { 0 };
+    }
+
+    fn entry_valid(&self, w: &Waiting) -> bool {
+        self.alive(w.to) && !(self.end != 0 && w.kind != 5)
+    }
+
+    fn stack_valid(&self) -> bool {
+        self.stack.iter().any(|w| self.entry_valid(w))
+    }
+
+    fn pop(&mut self) -> Waiting {
+        while let Some(w) = self.stack.pop() {
+            if self.entry_valid(&w) {
+                return w;
+            }
+        }
+        Waiting::default()
+    }
+
+    fn end_checks(&mut self) {
+        if self.end != 0 {
+            return;
+        }
+        if self.enemies == 0 || !ENEMY.clone().any(|i| self.alive(i)) {
+            self.end = WON;
+        }
+        let unable = PLAYER
+            .clone()
+            .all(|i| self.places[i].flag & IN == 0 || self.places[i].unit.bad_status & STATUS == 0x400);
+        if unable {
+            self.end = ALL_UNABLE;
+        }
+        if self.places[0].unit.hp == 0 || !self.alive(0) {
+            self.end = HERO_FELL;
+        }
+    }
+
+    fn turn_checks(&mut self) -> u8 {
+        if self.stack_valid() {
+            return 6;
+        }
+        self.stack.clear();
+        if self.press.left() {
+            if self.state & KEEP_ORDER == 0 {
+                if self.order_index < 0 {
+                    self.set_order();
+                } else {
+                    self.order_index += 1;
+                    while (self.order_index as usize) < ORDER && self.order[self.order_index as usize] < 0 {
+                        self.order_index += 1;
+                    }
+                    if self.order_index as usize >= ORDER {
+                        self.set_order();
+                    }
+                }
+            }
+            return 6;
+        }
+        let side = self.side();
+        if side.clone().any(|i| self.alive(i) && self.places[i].unit.bad_status & STATUS != 0) {
+            self.hold("statuses wearing off at a side's end");
+            return 6;
+        }
+        for p in &mut self.places {
+            p.counters[PRESS_ACTIONS] = 0;
+        }
+        if self.state & ENEMY_TURN != 0 {
+            self.state &= !(ENEMY_TURN | BACK_ATTACK | FIRST_STRIKE);
+            self.turn = (self.turn + 1).min(99);
+        } else {
+            self.state = self.state & !(BACK_ATTACK | FIRST_STRIKE) | ENEMY_TURN;
+        }
+        3
+    }
+
+    // ---- Actions.
+
+    fn actions_tick(&mut self, rng: &mut Rng, ev: &mut Vec<Event>) {
+        for k in 0..self.actions.len() {
+            if self.held {
+                return;
+            }
+            let a = &self.actions[k];
+            if a.over != 0 {
+                continue;
+            }
+            let cur = if a.passed { a.next } else { a.seq };
+            if cur == READY && self.actions[..k].iter().any(|b| b.seq <= READY_AFTER) {
+                continue;
+            }
+            if !self.actions[k].passed {
+                let ok = self.check(k, ev);
+                let a = &mut self.actions[k];
+                if ok {
+                    a.passed = true;
+                }
+                a.seqtime = a.seqtime.saturating_add(1).min(0xFFFF);
+            } else if self.actions[k].seq == END {
+                self.actions[k].over = 1;
+            } else {
+                let a = &mut self.actions[k];
+                (a.seq, a.seqtime, a.seqcnt, a.passed) = (a.next, 0, 0, false);
+                a.next = 0;
+                self.set(k, rng, ev);
+            }
+        }
+    }
+
+    fn go(&mut self, k: usize, next: u8) -> bool {
+        self.actions[k].next = next;
+        true
+    }
+
+    /// A step's check: whether it is done (its next step set).
+    fn check(&mut self, k: usize, ev: &mut Vec<Event>) -> bool {
+        let a = self.actions[k].clone();
+        match a.seq {
+            NON => {
+                let p = &mut self.places[a.actor];
+                for c in [ALL_ACTIONS, PRESS_ACTIONS] {
+                    p.counters[c] = (p.counters[c] + 1).min(COUNT_MOST);
+                }
+                if a.kind != 0 {
+                    self.hold(&format!("a forced action (kind {})", a.kind));
+                    return false;
+                }
+                if NO_ACTION.contains(&(p.unit.bad_status & STATUS)) {
+                    self.hold("acting under a status");
+                    return false;
+                }
+                let (flag, id) = (p.flag, p.unit.id);
+                if flag & ENEMY_SIDE == 0 {
+                    return self.go(k, if flag & UNCOUNTED == 0 { COMM } else { ATO });
+                }
+                let ai = DEVIL_AI.get(usize::from(id));
+                self.go(k, if ai.is_none_or(|ai| ai.script == 0) { AI } else { AISCR })
+            }
+            COMM => {
+                let Some(m) = &mut self.menu else { return false };
+                if m.stat != battle_menu::CHOSEN {
+                    return false;
+                }
+                let (command, index) = m.command();
+                let quiet = m.wait_se != 0;
+                {
+                    let a = &mut self.actions[k];
+                    (a.command, a.index) = (command, index);
+                }
+                match command {
+                    C_ATTACK => {
+                        ev.push(Event::Se(battle_menu::SE_CHOSEN));
+                        self.go(k, TARSEL)
+                    }
+                    C_ESCAPE | C_PASS => {
+                        if !quiet {
+                            ev.push(Event::Se(battle_menu::SE_CHOSEN));
+                        }
+                        if let Some(m) = &mut self.menu {
+                            m.close();
+                        }
+                        self.go(k, READY)
+                    }
+                    _ => {
+                        log::warn!("battle command {command} (value {index:#x}) is not ported");
+                        if let Some(m) = &mut self.menu {
+                            m.stat = battle_menu::CHOOSING;
+                        }
+                        false
+                    }
+                }
+            }
+            AI | AISCR => self.go(k, READY),
+            TARSEL => {
+                let Some(t) = &self.targets else { return false };
+                match t.stat {
+                    battle_menu::TARGET_BACK => {
+                        self.targets = None;
+                        if let Some(m) = &mut self.menu {
+                            m.stat = battle_menu::CHOOSING;
+                        }
+                        self.actions[k].seq = COMM;
+                        false
+                    }
+                    battle_menu::TARGET_CHOSEN => {
+                        let chosen = t.chosen();
+                        self.targets = None;
+                        self.actions[k].select = chosen.map_or(0, |i| 1 << i);
+                        ev.push(Event::Se(battle_menu::SE_CHOSEN));
+                        if let Some(m) = &mut self.menu {
+                            m.close();
+                        }
+                        self.menu = None;
+                        self.go(k, READY)
+                    }
+                    _ => false,
+                }
+            }
+            READY => {
+                if a.seqcnt == 0 {
+                    self.actions[k].seqcnt = 5;
+                    return false;
+                }
+                if a.timer != 0 && a.seqtime < a.timer {
+                    return false;
+                }
+                let next = match a.command {
+                    C_ATTACK => SKILL,
+                    C_ESCAPE => ESCAPE,
+                    _ => WAIT,
+                };
+                self.go(k, next)
+            }
+            SKILL | WAIT => self.go(k, CHECK1),
+            ESCAPE => match (a.seqtime / ESCAPE_STEP, a.escaped) {
+                (1, false) => {
+                    self.actions[k].packettime = 0;
+                    self.go(k, CHECK1)
+                }
+                (2, true) => {
+                    self.actions[k].packettime = 0x1E;
+                    ev.push(Event::WhiteOut(ESCAPE_FADE));
+                    self.add(0, 0, K_SE, a.id, a.actor, SE_FALL, 0);
+                    tl_set(&mut self.actions[k].times[a.actor], 0, ESCAPE_TICKS, ESCAPE_TICKS);
+                    self.go(k, CHECK1)
+                }
+                _ => false,
+            },
+            CHECK1 => {
+                if a.packettime > PACKET_WAIT {
+                    self.actions[k].packettime -= 1;
+                    return false;
+                }
+                for i in 0..ORDER {
+                    let o = self.order[i];
+                    if o >= 0 && !self.alive(o as usize) {
+                        self.order[i] = -1;
+                    }
+                }
+                if !std::mem::replace(&mut self.talk_checks_logged, true) {
+                    log::warn!(
+                        "enemies begging for their life or asking to join after an action (and their draws) are not ported"
+                    );
+                }
+                let actor_dead =
+                    a.times[a.actor].hp == 0 && battle_rules::can_fall(0, &self.places[a.actor].unit);
+                if !actor_dead && self.forms[a.actor].motion_end == 3 {
+                    self.forms[a.actor].stat |= F_STAY;
+                }
+                if a.kind != 5 {
+                    let scripted = ENEMY.filter(|&i| self.places[i].flag & FALLING != 0).find_map(|i| {
+                        DEVIL_AI
+                            .get(usize::from(self.places[i].unit.id))
+                            .map(|ai| ai.dead_script)
+                            .filter(|&s| s != 0)
+                    });
+                    if let Some(script) = scripted {
+                        self.hold(&format!("death script {script}"));
+                        return false;
+                    }
+                }
+                self.go(k, CHECK3)
+            }
+            CHECK3 => {
+                if self.packets.iter().any(|p| p.id == a.id) {
+                    return false;
+                }
+                self.go(k, ATO)
+            }
+            ATO => self.go(k, END),
+            END => true,
+            s => {
+                log::warn!("battle action step {s} is not ported");
+                self.go(k, CHECK1)
+            }
+        }
+    }
+
+    /// A step's start.
+    fn set(&mut self, k: usize, rng: &mut Rng, ev: &mut Vec<Event>) {
+        let seq = self.actions[k].seq;
+        let actor = self.actions[k].actor;
+        match seq {
+            COMM => {
+                let p = &self.places[actor];
+                let can = self.state & NO_LEAVE == 0
+                    && usize::try_from(self.setup.encounter)
+                        .ok()
+                        .and_then(|i| ENCOUNTERS.get(i))
+                        .is_none_or(|e| e.escape != 1);
+                self.menu_new = true;
+                self.menu = Some(Menu::new(p.unit.flag & HERO != 0, !p.unit.skills.is_empty(), can));
+            }
+            TARSEL => {
+                self.actions[k].select = 0;
+                if self.places[actor].skills_owned.contains(&ATTACK_ALL) {
+                    log::warn!("an attack on every enemy is not ported: one is chosen");
+                }
+                let valid = battle_ai::valid_targets(&self.places, actor, 0, 2, 0);
+                self.targets_new = true;
+                self.targets =
+                    Some(Targets::new(valid.into_iter().map(|i| (i, self.forms[i].home[0])).collect()));
+            }
+            AI | AISCR => {
+                let Some(c) = self.enemy_choice(actor, rng) else { return };
+                if !matches!(c.command, C_ATTACK | C_PASS) {
+                    let what = match c.command {
+                        1 => format!("enemy skill {:#x}", c.index),
+                        n => format!("enemy command {n}"),
+                    };
+                    return self.hold(&what);
+                }
+                let a = &mut self.actions[k];
+                (a.command, a.index, a.select) = (c.command, c.index, c.select);
+            }
+            READY => self.ready(k, ev),
+            SKILL => self.attack(k, rng),
+            WAIT => {
+                let id = self.actions[k].id;
+                self.add(0, 0, K_OLD_PRESS, id, actor, 0, 0);
+                self.add_press(id, actor, Outcome::Pass);
+                tl_set(&mut self.actions[k].times[actor], 0, PASS_TICKS, PASS_TICKS);
+            }
+            ESCAPE => {
+                self.escapes = (self.escapes + 1).min(0xFF);
+                let id = self.actions[k].id;
+                self.add(0, 0, K_OLD_PRESS, id, actor, 0, 0);
+                self.add_press(id, actor, Outcome::Escape);
+                if can_escape(self, rng) {
+                    self.end = ESCAPED;
+                    self.actions[k].escaped = true;
+                    log::debug!("battle: escaped");
+                } else if self.places[actor].flag & (ENEMY_SIDE | UNCOUNTED) == 0 && actor < 4 {
+                    let times = self.actions[k].times;
+                    let cand: Vec<usize> = ENEMY
+                        .filter(|&i| {
+                            self.alive(i)
+                                && !(times[i].hp == 0 && battle_rules::can_fall(0, &self.places[i].unit))
+                        })
+                        .filter(|&i| !NO_ESCAPE.contains(&(self.places[i].unit.bad_status & STATUS)))
+                        .collect();
+                    if !cand.is_empty() {
+                        let n = rng.below(cand.len() as u32) as usize;
+                        self.stack.push(Waiting { kind: 3, from: cand[n], to: actor, data: 0 });
+                    }
+                    log::debug!("battle: escape failed");
+                }
+            }
+            CHECK1 => self.check1(k),
+            _ => {}
+        }
+    }
+
+    /// The enemy at `me` chooses (its table, or the flee script before it); other scripts are not ported (pass).
+    fn enemy_choice(&mut self, me: usize, rng: &mut Rng) -> Option<Choice> {
+        let Some(ai) = DEVIL_AI.get(usize::from(self.places[me].unit.id)) else {
+            self.hold(&format!("the AI of demon {}", self.places[me].unit.id));
+            return None;
+        };
+        let s = Situation {
+            me,
+            turn: self.turn,
+            state: self.state,
+            players: self.players,
+            enemies: self.enemies,
+            hero_level: i32::from(self.places[0].unit.level),
+        };
+        match ai.script {
+            0 => Some(battle_ai::run(ai, &mut self.places, &s, rng)),
+            FLEE_SCRIPT => {
+                let can = self.state & NO_LEAVE == 0
+                    && usize::try_from(self.setup.encounter)
+                        .ok()
+                        .and_then(|i| ENCOUNTERS.get(i))
+                        .is_none_or(|e| e.escape != 1);
+                Some(battle_ai::flee_or_table(ai, &mut self.places, &s, can, rng))
+            }
+            n => {
+                self.hold(&format!("enemy AI script {n}"));
+                None
+            }
+        }
+    }
+
+    fn ready(&mut self, k: usize, ev: &mut Vec<Event>) {
+        let _ = ev;
+        let (actor, id, command, select) = {
+            let a = &self.actions[k];
+            (a.actor, a.id, a.command, a.select)
+        };
+        let mut times = [Times::default(); PLACES];
+        for (i, t) in times.iter_mut().enumerate() {
+            if self.forms[i].stat & F_USED != 0 && self.forms[i].stat & F_SHOWN != 0 {
+                t.hp = i32::from(self.places[i].unit.hp);
+            }
+        }
+        self.actions[k].times = times;
+        self.actions[k].timer = 0;
+        if command != C_ATTACK {
+            log::debug!("battle: place {actor} {}", if command == C_PASS { "passes" } else { "retreats" });
+            if command == C_PASS {
+                self.shot(SHOT_COMMAND_BAD);
+                if self.state & ENEMY_TURN != 0 {
+                    self.shot(SHOT_ENEMY_BAD);
+                }
+            }
+            return;
+        }
+        if select == 0 {
+            log::debug!("battle: place {actor} attacks with no target");
+        }
+        let v = self.forms[actor].visual.unwrap_or(crate::unit_visuals::HERO);
+        let m = v.attack;
+        self.add(0, 0, K_FORM_BITS, id, actor, 0, F_HIT as i32);
+        self.forms[actor].stat &= !F_STAY;
+        self.forms[actor].motion_end = m.end_kind;
+        let p = self.add(0, 0, K_MOTION, id, actor, ATTACK_MOTION, i32::from(m.end_kind));
+        self.packets[p].f = 1.0;
+        let speed = m.speed;
+        self.actions[k].timer = (f32::from(m.act_frame) / speed) as u32;
+        log::debug!("battle: place {actor} attacks, blow after {} ticks", self.actions[k].timer);
+        // The skill's shot: the last one ends, the attack's starts.
+        self.shot(SHOT_SKILL_END);
+        self.shot(SHOT_ATTACK);
+        self.move_to(id, actor, select, m.move_kind, v.attack.reach);
+        let other = if actor < 4 { ENEMY } else { PLAYER };
+        for i in other {
+            if select & 1 << i != 0 && self.alive(i) {
+                let c = &mut self.places[i].counters[AIMED_AT];
+                *c = (*c + 1).min(COUNT_MOST);
+            }
+        }
+    }
+
+    /// The move toward the one target, for a unit whose attack takes it there.
+    fn move_to(&mut self, id: u32, actor: usize, select: u16, kind: i16, reach: f32) {
+        let n = select.count_ones();
+        if !matches!(kind, 2 | 3) || n == 0 {
+            return;
+        }
+        let t = 15 - select.leading_zeros() as usize;
+        if n != 1 || battle_rules::friends(actor, t) {
+            log::warn!("moves to several targets or to a friend are not ported");
+            return;
+        }
+        if kind == 3 {
+            log::warn!("move kind 3 (its extra distance) is not ported");
+        }
+        let (fa, ft) = (&self.forms[actor], &self.forms[t]);
+        let (va, vt) =
+            (fa.visual.unwrap_or(crate::unit_visuals::HERO), ft.visual.unwrap_or(crate::unit_visuals::HERO));
+        let (ca, ct) = (centre(fa), centre(ft));
+        let d = flat_dir(ca, ct);
+        let cr = reach * va.scale;
+        let dist = cr * va.scale + vt.size * vt.scale;
+        let mut dest = [ct[0] + d[0] * dist, ct[1] + d[1] * dist, ct[2] + d[2] * dist];
+        dest[1] = fa.home[1];
+        let facing = flat_dir(ct, dest);
+        let p = self.add(1, 0, K_MOVE, id, actor, 0, 0);
+        (self.packets[p].v, self.packets[p].f) = (dest, MOVE_SPEED);
+        let p = self.add(1, 0, K_TURN, id, actor, TURN_SPEED, 0);
+        self.packets[p].v = facing;
+    }
+
+    /// The attack: every target struck in turn, with its effects timed; press icons at the last target's frame.
+    fn attack(&mut self, k: usize, rng: &mut Rng) {
+        let (actor, id, select, kind) = {
+            let a = &self.actions[k];
+            (a.actor, a.id, a.select, a.kind)
+        };
+        let rules = battle_rules::Battle {
+            difficulty: self.setup.difficulty,
+            moon_age: self.setup.moon_age,
+            hardest_event: false,
+            state: 0,
+            encounter: self.setup.encounter,
+        };
+        tl_set(&mut self.actions[k].times[actor], 0, ATTACKER_TICKS, ATTACKER_TICKS);
+        let hero = self.hero(actor);
+        let fmt = ENEMY_FORMATS.get(usize::from(self.places[actor].unit.id)).copied();
+        let count = if hero { 1 } else { fmt.map_or(1, |f| u32::from(f.attack_hits)) };
+        if let Some(attr) = fmt.map(|f| f.attack_attr).filter(|&a| !hero && a != 0) {
+            return self.hold(&format!("an attack of attribute {attr}"));
+        }
+        let gap = if hero { HERO_GAP } else { fmt.map_or(0, |f| i32::from(f.attack_gap)) };
+        let list: Vec<usize> = (0..PLACES)
+            .filter(|&i| select & 1 << i != 0)
+            .filter(|&i| {
+                let t = self.actions[k].times[i];
+                self.places[i].flag & 0x20 == 0
+                    && !(t.hp == 0 && battle_rules::can_fall(0, &self.places[i].unit))
+            })
+            .collect();
+        let magatama = (self.setup.magatama != 0).then_some(usize::from(self.setup.magatama));
+        let mut outcome = Outcome::Normal;
+        let mut kept = 1.0;
+        let mut last = 0;
+        let mut frame = 0;
+        for &d in &list {
+            frame = frame.max(self.actions[k].times[d].lock);
+            last = frame;
+            self.add(frame, 0, K_FORM_BITS, id, d, 0, F_HIT as i32);
+            let (su, du) = (self.places[actor].unit.clone(), self.places[d].unit.clone());
+            let times = self.actions[k].times;
+            let dif = self.setup.difficulty;
+            let s = fighter(actor, &su, times[actor].hp, &self.places[actor], magatama, dif);
+            let t = fighter(d, &du, times[d].hp, &self.places[d], magatama, dif);
+            let r = battle_rules::strike_target(&rules, 0, &s, &t, count, kept, rng);
+            if let Some((_, o)) = r.press {
+                battle_rules::raise_outcome(&mut outcome, o);
+            }
+            kept = battle_rules::next_target_rate(kept, battle_rules::rule(0).expect("the attack's rules"));
+            match r.hit {
+                Hit::Hit | Hit::Repel | Hit::Drain | Hit::Null => {}
+                h => {
+                    log::debug!("battle: place {d} {h:?} (its display is not ported)");
+                    continue;
+                }
+            }
+            let taker = if r.taker == Taker::User { actor } else { d };
+            let critical = r.strike.strike == Strike::Critical;
+            let anime = if r.hit == Hit::Repel { 2 } else { 0 };
+            if r.hit == Hit::Drain {
+                self.add(frame, 0, K_HP, id, taker, r.healed, 0);
+                log::debug!("battle: place {d} drains {}", r.healed);
+            }
+            if r.blocked {
+                log::debug!("battle: place {taker} blocks (its word is not ported)");
+            }
+            let mut f = frame;
+            for &dmg in &r.damage {
+                let tt = &mut self.actions[k].times[taker];
+                tt.hp = (tt.hp - dmg).max(0);
+                let dead = battle_rules::can_fall(tt.hp, &self.places[taker].unit);
+                if dead {
+                    self.fall_visual(f, id, taker);
+                } else {
+                    self.add(f, 0, K_HURT, id, taker, 0, 0);
+                }
+                if critical {
+                    return self.hold("the critical hit's effect (its length)");
+                }
+                self.add(f, HIT_EFFECT_TICKS, K_HIT_EFFECT, id, taker, 0, 0);
+                self.add(f + anime + 1, NUMBER_TICKS, K_NUMBER, id, taker, dmg, 0);
+                self.add(f, 0, K_HP, id, taker, -dmg, 0);
+                if r.strike.strike != Strike::Normal {
+                    self.add(f + anime + 1, NUMBER_TICKS, K_WORD, id, taker, 0, 0);
+                }
+                let se = if critical && r.hit == Hit::Hit { SE_CRITICAL } else { SE_HIT };
+                if r.hit != Hit::Drain {
+                    self.add_se(f, id, taker, se);
+                }
+                let l = if dead { FALL_TICKS } else { HIT_LEAST.max(gap) };
+                tl_set(&mut self.actions[k].times[taker], f, l, l);
+                if dead {
+                    self.actions[k].times[taker].hp = 0;
+                    self.fall(k, taker);
+                    break;
+                }
+                f += l;
+            }
+        }
+        if list.is_empty() || kind == 0 {
+            let o = if list.is_empty() { Outcome::Normal } else { outcome };
+            self.add(last, 0, K_OLD_PRESS, id, actor, 0, 0);
+            self.add_press_at(last, id, actor, o);
+        }
+        // The skill's colour ends (and with it its shot) when every effect has; the attacker stays locked for most
+        // of that.
+        let e = self.actions[k].times.iter().map(|t| t.end).max().unwrap_or(0);
+        let t = &mut self.actions[k].times[actor];
+        let lock = (e as f32 * ATTACKER_LOCK_SHARE) as i32;
+        if t.lock < lock {
+            t.lock = lock;
+        }
+        self.add(e, 0, K_SKILL_COLOUR_OFF, id, actor, 0, 0);
+    }
+
+    /// A falling unit's look: hurt, then dark, then clear; its voice and sound.
+    fn fall_visual(&mut self, f: i32, id: u32, d: usize) {
+        self.add(f, 0, K_FALL, id, d, 0, 0);
+        if !self.hero(d) {
+            self.add(f + FALL_DARK_AT, 0, K_COLOUR, id, d, FALL_FADE, 0);
+            self.add(f + FALL_CLEAR_AT, 0, K_ALPHA, id, d, FALL_FADE, 0);
+        }
+        self.add(f + FALL_DARK_AT, 0, K_VOICE, id, d, i32::from(self.places[d].unit.id), 0);
+        self.add_se(f + FALL_DARK_AT, id, d, SE_FALL);
+    }
+
+    /// A unit falls: counted at once; it leaves the battle when its time list ends.
+    fn fall(&mut self, k: usize, d: usize) {
+        if self.places[d].flag & 0x20 != 0 {
+            return;
+        }
+        if self.places[d].flag & ENEMY_SIDE != 0 {
+            log::debug!("battle: rewards for a fallen enemy are not ported");
+        }
+        if self.forms[d].stat & F_USED == 0 || self.forms[d].stat & F_SHOWN == 0 {
+            return;
+        }
+        self.places[d].flag |= FALLING;
+        if !self.hero(d) {
+            let (end, id) = (self.actions[k].times[d].end, self.actions[k].id);
+            self.add(end, 0, K_RETURN, id, d, 1, 0);
+        }
+    }
+
+    fn check1(&mut self, k: usize) {
+        let (actor, id) = (self.actions[k].actor, self.actions[k].id);
+        if self.places[actor].unit.bad_status & STATUS == POISON {
+            return self.hold("poison damage after an action");
+        }
+        let lock = self.actions[k].times.iter().map(|t| t.lock).max().unwrap_or(0);
+        for f in 0..PLACES {
+            let t = self.actions[k].times[f];
+            let shown = self.forms[f].stat & F_USED != 0 && self.forms[f].stat & F_SHOWN != 0;
+            if shown
+                && t.hp == 0
+                && self.places[f].flag & IN != 0
+                && self.places[f].flag & 0x20 == 0
+                && battle_rules::can_fall(0, &self.places[f].unit)
+            {
+                self.fall_visual(lock, id, f);
+                tl_set(&mut self.actions[k].times[f], lock, FALL_TICKS, FALL_TICKS);
+                self.fall(k, f);
+                tl_set(&mut self.actions[k].times[f], lock, FALL_AFTER, FALL_AFTER);
+            }
+        }
+        let at = self.actions[k].times[actor];
+        if !(at.hp == 0 && battle_rules::can_fall(0, &self.places[actor].unit))
+            && self.forms[actor].stat & F_MOVED != 0
+        {
+            let e = self.actions[k].times.iter().map(|t| t.end).max().unwrap_or(0);
+            tl_set(&mut self.actions[k].times[actor], e, BACK_TICKS, BACK_TICKS);
+        }
+        let pt = self.actions[k].times.iter().map(|t| t.end).max().unwrap_or(0).max(0) as u32;
+        self.actions[k].packettime = pt;
+        self.add((pt * EFFECT_END_PERCENT / 100) as i32, 0, K_EFFECT_END, id, actor, 0, 0);
+    }
+
+    // ---- Timed effects.
+
+    #[allow(clippy::too_many_arguments)]
+    fn add(&mut self, start: i32, len: i32, kind: u8, id: u32, place: usize, a: i32, b: i32) -> usize {
+        self.packets.push(Packet { start, len, kind, id, place, a, b, ..Packet::default() });
+        self.packets.len() - 1
+    }
+
+    fn add_se(&mut self, start: i32, id: u32, place: usize, se: i32) {
+        let dup = self
+            .packets
+            .iter()
+            .any(|p| p.kind == K_SE && p.start > start - SE_WINDOW && p.start <= start && p.a == se);
+        if !dup {
+            self.add(start, 0, K_SE, id, place, se, 0);
+        }
+    }
+
+    fn add_press(&mut self, id: u32, place: usize, o: Outcome) {
+        self.add_press_at(0, id, place, o);
+    }
+
+    fn add_press_at(&mut self, start: i32, id: u32, place: usize, o: Outcome) {
+        let (dp, dt) = self.press.change(o);
+        self.add(start, 0, K_PRESS, id, place, dp, dt);
+    }
+
+    fn packets_tick(&mut self, ev: &mut Vec<Event>) {
+        let mut i = 0;
+        while i < self.packets.len() {
+            let p = self.packets[i];
+            if p.start > 0 {
+                self.packets[i].start -= 1;
+                i += 1;
+                continue;
+            }
+            if p.len < 0 {
+                self.packets.remove(i);
+                continue;
+            }
+            self.run_packet(&p, ev);
+            let q = &mut self.packets[i];
+            q.len -= 1;
+            q.time += 1;
+            i += 1;
+        }
+    }
+
+    fn run_packet(&mut self, p: &Packet, ev: &mut Vec<Event>) {
+        let d = p.place;
+        match p.kind {
+            K_HP => battle_rules::add_hp(&mut self.places[d].unit, p.a),
+            K_PRESS => {
+                if self.state & KEEP_ICONS == 0 {
+                    self.press.full = (self.press.full + p.a).max(0);
+                    self.press.total = (self.press.total + p.b).max(0);
+                    log::debug!("battle: icons {} ({} full)", self.press.total, self.press.full);
+                }
+            }
+            K_SE => ev.push(Event::Se(p.a)),
+            K_HURT => self.hurt(d, false, ev),
+            K_FALL => {
+                let hero = self.hero(d);
+                self.hurt(d, !hero, ev);
+            }
+            K_COLOUR => {
+                let f = &mut self.forms[d];
+                if f.stat & F_USED != 0 {
+                    f.rgb = Fade { base: f.colour, target: p.b as u8, frame: 0, max: p.a, on: p.a != 0 };
+                    if p.a == 0 {
+                        f.colour = p.b as u8;
+                    }
+                    f.tinted = true;
+                }
+            }
+            K_ALPHA => {
+                let f = &mut self.forms[d];
+                if f.stat & F_USED != 0 {
+                    f.a = Fade { base: f.alpha, target: (p.b >> 24) as u8, frame: 0, max: p.a, on: p.a != 0 };
+                    if p.a == 0 {
+                        f.alpha = (p.b >> 24) as u8;
+                    }
+                    f.tinted = true;
+                }
+            }
+            K_RETURN => self.unit_returns(d, ev),
+            K_FORM_BITS => {
+                let f = &mut self.forms[d];
+                if f.stat & F_USED != 0 {
+                    if p.a != 0 {
+                        f.stat |= p.b as u32;
+                    } else {
+                        f.stat &= !(p.b as u32);
+                    }
+                }
+            }
+            K_MOVE => {
+                let f = &mut self.forms[d];
+                if self.places[d].flag & IN != 0 && self.places[d].flag & RETURNED == 0 {
+                    f.stat |= F_MOVED;
+                    f.mv = Some(Move { from: f.pos, to: p.v, add: p.f, t: 0.0 });
+                }
+            }
+            K_TURN => {
+                if (1..=100).contains(&p.a) {
+                    self.forms[d].turn = Some((p.v, p.a as f32 / 100.0));
+                }
+            }
+            K_SKILL_COLOUR_OFF => self.shot(SHOT_SKILL_END),
+            K_MOTION => {
+                let v = self.forms[d].visual.unwrap_or(crate::unit_visuals::HERO);
+                if p.a == ATTACK_MOTION {
+                    let mode = if p.b == 0 { 0 } else { 3 };
+                    ev.push(Event::Motion { place: d, motion: i32::from(v.attack.no), mode });
+                }
+            }
+            K_NUMBER if p.time == 0 => {
+                log::debug!("battle: {} damage to place {d} (numbers are not drawn yet)", p.a)
+            }
+            K_HIT_EFFECT if p.time == 0 => {
+                log::debug!("battle: hit effect {} on place {d} (not ported)", p.a)
+            }
+            K_VOICE if p.time == 0 => log::debug!("battle: the fall voice of demon {} is not ported", p.a),
+            _ => {}
+        }
+    }
+
+    fn hurt(&mut self, d: usize, falling: bool, ev: &mut Vec<Event>) {
+        let v = self.forms[d].visual.unwrap_or(crate::unit_visuals::HERO);
+        let until = if falling { u32::from(v.bad_frame) } else { HURT_TICKS };
+        self.forms[d].shake = Some(Shake { falling, time: 0, until, range: SHAKE });
+        if self.forms[d].stat & F_SHOWN != 0 {
+            ev.push(Event::Motion { place: d, motion: i32::from(v.hurt_motion), mode: 0 });
+        }
+    }
+
+    /// A fallen unit leaves: hidden, out of the battle, its life 0 and dead.
+    fn unit_returns(&mut self, d: usize, ev: &mut Vec<Event>) {
+        let p = &mut self.places[d];
+        if p.flag & IN == 0 || p.flag & RETURNED != 0 {
+            return;
+        }
+        ev.push(Event::Hide(d));
+        let enemy = p.flag & ENEMY_SIDE != 0;
+        let u = &mut p.unit;
+        if enemy {
+            u.flag = 0;
+        } else if u.flag & HERO == 0 {
+            u.flag &= !2;
+        }
+        (u.hp, u.bad_status) = (0, DEAD);
+        p.flag |= RETURNED;
+        self.forms[d] = Form { stock: self.forms[d].stock, ..Form::default() };
+        if enemy {
+            self.enemies -= 1;
+        } else {
+            self.players -= 1;
+        }
+        log::debug!("battle: place {d} leaves the battle");
+    }
+
+    // ---- Units.
+
+    fn units_tick(&mut self, rng: &mut Rng, ev: &mut Vec<Event>) {
+        for (i, f) in self.forms.iter_mut().enumerate() {
+            if let Some(m) = &mut f.mv {
+                let step = (1.0 - m.t) * m.add;
+                m.add += MOVE_GROWS;
+                m.t = (m.t + step.max(MOVE_LEAST)).min(1.0);
+                f.pos = std::array::from_fn(|k| m.from[k] * (1.0 - m.t) + m.to[k] * m.t);
+                if m.t >= 1.0 {
+                    f.mv = None;
+                }
+            }
+            if let Some(s) = &mut f.shake {
+                if s.time >= s.until {
+                    f.shake_x = 0.0;
+                    if !s.falling {
+                        let v = f.visual.unwrap_or(crate::unit_visuals::HERO);
+                        ev.push(Event::Motion { place: i, motion: i32::from(v.wait_motion), mode: 1 });
+                    }
+                    f.shake = None;
+                    continue;
+                }
+                let r = rng.next_f32() * s.range;
+                f.shake_x = if s.time % 2 == 1 { -r } else { r };
+                s.range = (s.range - SHAKE_LESS).max(0.0);
+                s.time += 1;
+            }
+        }
+    }
+
+    fn colours_tick(&mut self) {
+        for f in &mut self.forms {
+            if f.rgb.on {
+                f.colour = f.rgb.now();
+                if f.rgb.frame < f.rgb.max {
+                    f.rgb.frame += 1;
+                } else {
+                    f.rgb.on = false;
+                }
+            }
+            if f.a.on {
+                f.alpha = f.a.now();
+                if f.a.frame < f.a.max {
+                    f.a.frame += 1;
+                } else {
+                    f.a.on = false;
+                }
+            }
+        }
+    }
+
+    /// The units of the player's side as they leave the battle (by their party unit).
+    pub fn party_units(&self) -> Vec<(usize, Unit)> {
+        PLAYER.filter_map(|i| self.forms[i].stock.map(|k| (k, self.places[i].unit.clone()))).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(flag: u32, id: u16, hp: u16, level: u16, stats: [i8; 6]) -> Unit {
+        Unit { flag, id, hp, max_hp: hp, level, stats, ..Unit::default() }
+    }
+
+    fn fight(hero_hp: u16, enemy_hp: u16) -> Fight {
+        let mut units = vec![None; PLACES];
+        units[0] = Some(unit(7, 0, hero_hp, 30, [30, 0, 5, 5, 20, 5]));
+        units[4] = Some(unit(0x23, 61, enemy_hp, 2, [3, 0, 6, 4, 2, 7]));
+        let mut forms = vec![Form::default(); PLACES];
+        // As the formation places them: the party on the near side facing the enemies.
+        forms[0] =
+            Form::new(Some(crate::unit_visuals::HERO), [0.0, 0.0, -400.0], [0.0, 1.0, 0.0, 0.0], true, None);
+        let enemy = crate::unit_visuals::VISUALS.get(61).copied();
+        forms[4] = Form::new(enemy, [0.0, 0.0, 400.0], [0.0, 0.0, 0.0, 1.0], false, None);
+        Fight::new(Setup { encounter: 1, difficulty: 1, ..Setup::default() }, units, forms)
+    }
+
+    fn keys(at: &[(u32, u32)], tick: u32) -> impl Fn(u32, i32, Check) -> bool + '_ {
+        move |b, c, _| c == 0 && at.iter().any(|&(t, k)| t == tick && k == b)
+    }
+
+    use crate::input::Check;
+
+    #[test]
+    fn units_turn_a_fifth_of_the_angle_at_most_a_twentieth_turn() {
+        let mut f = fight(100, 40);
+        f.forms[4].rot = [0.0, 0.0, 0.0, 1.0];
+        f.forms[4].turn = Some(([1.0, 0.0, 0.0], 0.2));
+        f.turns_tick();
+        let d = forward(f.forms[4].rot);
+        // A quarter turn left: a fifth of it is more than the most, so the most is taken.
+        assert!((d[0].atan2(-d[2]) - TURN_MOST).abs() < 1e-5, "{d:?}");
+        for _ in 0..200 {
+            f.turns_tick();
+        }
+        assert!(f.forms[4].turn.is_none() && forward(f.forms[4].rot)[0] > TURN_DONE);
+    }
+
+    #[test]
+    fn a_new_shot_brings_units_back_and_ends_held_motions() {
+        let mut f = fight(100, 40);
+        f.forms[0].pos = [5.0, 0.0, 5.0];
+        f.forms[0].rot = [0.0, 0.0, 0.0, 1.0];
+        f.forms[0].stat |= F_STAY;
+        let mut ev = Vec::new();
+        f.shot(SHOT_COMMAND);
+        f.shots_tick(&mut ev);
+        assert_eq!((f.forms[0].pos, f.forms[0].rot), (f.forms[0].home, f.forms[0].home_rot));
+        assert!(f.forms[0].stat & F_STAY == 0 && matches!(ev[0], Event::Motion { place: 0, mode: 1, .. }));
+        // The skill's end shot moves nobody.
+        f.forms[0].pos = [5.0, 0.0, 5.0];
+        f.shot(SHOT_SKILL_END);
+        f.shots_tick(&mut ev);
+        assert_eq!(f.forms[0].pos, [5.0, 0.0, 5.0]);
+    }
+
+    #[test]
+    fn time_list_waits_for_its_lock() {
+        let mut t = Times::default();
+        tl_set(&mut t, 0, 10, 10);
+        tl_set(&mut t, 0, 5, 5);
+        assert_eq!((t.lock, t.end), (15, 15));
+    }
+
+    #[test]
+    fn first_turn_skips_the_press_camera() {
+        let mut f = fight(100, 40);
+        let mut rng = Rng::seeded(1);
+        let mut ev = Vec::new();
+        let none = |_: u32, _: i32, _: Check| false;
+        // 3 -> 5 (the setter, camera skipped), 4, 6, 7, then the action starts.
+        let mut phases = Vec::new();
+        for _ in 0..6 {
+            f.tick(&none, &mut rng, &mut ev);
+            phases.push(f.phase);
+        }
+        assert_eq!(phases, vec![5, 4, 6, 7, 7, 7]);
+        assert_eq!(f.press, Press { full: 1, total: 1 });
+        // The menu is open (it opens on the third tick of the action).
+        assert!(f.menu.is_some());
+    }
+
+    #[test]
+    fn hero_attack_kills_and_the_battle_is_won() {
+        let mut f = fight(100, 1);
+        let mut rng = Rng::seeded(2);
+        let mut ev = Vec::new();
+        // Confirm Attack, then the target.
+        let mut tick = 0;
+        let script = [(8, battle_menu::PAD_CONFIRM), (12, battle_menu::PAD_CONFIRM)];
+        let mut phases = Vec::new();
+        while !f.done && tick < 400 {
+            f.tick(&keys(&script, tick), &mut rng, &mut ev);
+            if phases.last() != Some(&f.phase) {
+                phases.push(f.phase);
+            }
+            tick += 1;
+        }
+        assert!(f.done, "phases {phases:?}");
+        assert_eq!(f.end, WON);
+        assert_eq!(f.places[4].unit.hp, 0);
+        assert!(ev.contains(&Event::Hide(4)) && ev.contains(&Event::EncounterReset));
+        assert!(ev.contains(&Event::Se(SE_HIT)) || ev.contains(&Event::Se(SE_CRITICAL)));
+    }
+
+    #[test]
+    fn pass_uses_half_a_turn() {
+        let mut f = fight(100, 40);
+        f.press = Press { full: 2, total: 2 };
+        f.add_press(1, 0, Outcome::Pass);
+        let mut ev = Vec::new();
+        f.packets_tick(&mut ev);
+        assert_eq!(f.press, Press { full: 1, total: 2 });
+    }
+
+    #[test]
+    fn escape_rules() {
+        let mut f = fight(100, 40);
+        f.escapes = 1;
+        // The easiest difficulty always escapes, without a draw; the third never does.
+        for (d, want) in [(0, true), (2, false)] {
+            f.setup.difficulty = d;
+            let mut rng = Rng::seeded(4);
+            let before = rng;
+            assert_eq!(can_escape(&f, &mut rng), want);
+            assert_eq!(rng, before);
+        }
+        // Normal: rate = 20 - trunc((P / E) x -20), doubled; escaped when the draw is at most the rate.
+        f.setup.difficulty = 1;
+        let (p, e) = (20 + 5, 2 + 7);
+        let rate = (20 - (p as f32 / e as f32 * -20.0) as i32) * 2;
+        let mut rng = Rng::seeded(4);
+        let mut check = rng;
+        let r = check.below(100) as i32;
+        assert_eq!(can_escape(&f, &mut rng), r <= rate);
+    }
+}

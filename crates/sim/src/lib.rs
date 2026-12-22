@@ -5,8 +5,14 @@
 
 pub mod automap;
 pub mod battle;
+pub mod battle_ai;
 pub mod battle_camera;
+pub mod battle_flow;
+pub mod battle_menu;
+mod battle_rule_tables;
+pub mod battle_rules;
 pub mod battle_tint;
+pub mod battle_turns;
 pub mod battle_units;
 pub mod blocks;
 mod bolt_table;
@@ -17,6 +23,7 @@ pub mod credits;
 pub mod cut;
 pub mod cut_files;
 pub mod demon_search;
+mod devil_ai_tables;
 pub mod effect_files;
 pub mod effects;
 pub mod encounter;

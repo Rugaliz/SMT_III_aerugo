@@ -65,9 +65,9 @@ const MP_PER: i32 = 3;
 const CAP: i32 = 999;
 const HP_BOOSTS: [(i32, i32); 3] = [(0x122, 10), (0x123, 20), (0x124, 30)];
 const MP_BOOSTS: [(i32, i32); 3] = [(0x125, 10), (0x126, 20), (0x127, 30)];
-/// Bad status: its kind bits, petrified (which drops every stat but agility to 1) and the kind kept apart.
+/// Bad status: its kind bits, turned into a fly (which drops every stat but agility to 1) and the kind kept apart.
 const BAD_KIND: u16 = 0xFFF;
-const STONE: u16 = 0x200;
+const FLY: u16 = 0x200;
 const BAD_APART: u16 = 0x8000;
 /// Skill events that teach a skill, and the level of those a demon knows when it joins.
 const LEARN: u8 = 1;
@@ -105,18 +105,18 @@ pub fn new_game(g: &mut GlobalWork) {
     g.set_flag(NEW_GAME_FLAG);
 }
 
-/// The stat `n` of a unit as battles see it (spirits and skills added; petrified: 1 but agility).
-fn stat(u: &Unit, n: usize) -> i32 {
+/// The stat `n` of a unit as battles see it (spirits and skills added; as a fly: 1 but agility).
+pub(crate) fn stat(u: &Unit, n: usize) -> i32 {
     let mut v = i32::from(u.skill_stats[n]) + i32::from(u.stats[n]);
     if u.flag & SET_APART == 0 {
         v += i32::from(u.spirit_stats[n]);
     }
     let v = v.clamp(STAT_RANGE.0, STAT_RANGE.1);
-    if u.bad_status & BAD_KIND == STONE && n != AGILITY { 1 } else { v }
+    if u.bad_status & BAD_KIND == FLY && n != AGILITY { 1 } else { v }
 }
 
 /// Whether a unit has `skill` (units of no player: their table's skills).
-fn has_skill(u: &Unit, skill: i32) -> bool {
+pub(crate) fn has_skill(u: &Unit, skill: i32) -> bool {
     if u.flag & UNCAPPED == 0 {
         u.skills.contains(&skill)
     } else {
@@ -132,8 +132,13 @@ fn most(u: &Unit, stat_n: usize, per: i32, boosts: &[(i32, i32); 3]) -> u16 {
     cap(base + more) as u16
 }
 
+/// The most life and magic of a unit, from its stats, level and skills.
+pub(crate) fn max_hp_mp(u: &Unit) -> (u16, u16) {
+    (most(u, VITALITY, HP_PER, &HP_BOOSTS), most(u, MAGIC, MP_PER, &MP_BOOSTS))
+}
+
 /// Demon `id` as it joins: its table's level and stats, the skills it knows from the start, full life and magic.
-fn demon_unit(g: &GlobalWork, id: u16) -> Unit {
+pub(crate) fn demon_unit(g: &GlobalWork, id: u16) -> Unit {
     if DLC_TABLE.contains(&id) {
         log::warn!("demon {id:#x}: downloadable demon data is not ported; the base table is used");
     }

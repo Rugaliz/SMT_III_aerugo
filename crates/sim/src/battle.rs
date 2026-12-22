@@ -1,7 +1,9 @@
-//! Battles: the sequence that runs one, from what the field or a script hands it. Ported so far: the start, up to
-//! the stage shown with its music and the encounter blur let go of; the battle holds there.
+//! Battles: the sequence that runs one, from what the field or a script hands it: the start (the stage shown with
+//! its music, the encounter blur let go of, the units brought in), then the turns (`battle_flow`) until the battle
+//! is won or left, and back to the field.
 
 use crate::battle_camera::{BattleCamera, Seen};
+use crate::battle_flow::{self, Event, Fight};
 use crate::battle_tint::Tint;
 use crate::battle_units::{self, Form, Load};
 use crate::encounter_tables::{ENCOUNTERS, PACKS};
@@ -171,6 +173,9 @@ struct Battle {
     stage_camera: Option<i32>,
     start_camera: bool,
     tint: Tint,
+    /// Who strikes first (battle state bits), and the turns once both sides stand.
+    start_state: u32,
+    fight: Option<Fight>,
 }
 
 /// The intro's steps: enemies asked for, waiting for them, letting them in one by one, the party asked for and
@@ -257,6 +262,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
         intro(ctx, &mut b);
     }
     main(ctx, &mut b);
+    let over = fight(ctx, &mut b);
     if b.phase >= 1 {
         camera(ctx, &mut b);
         fade_units(ctx, &mut b);
@@ -264,7 +270,134 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
     if let Some(d) = s.data_mut(id).and_then(|d| d.downcast_mut::<Battle>()) {
         *d = b;
     }
+    if over {
+        s.request_end(id);
+    }
     None
+}
+
+/// Event flags: no first strikes; the extra press icon of some story battles.
+const NO_FIRST_STRIKE_FLAG: i32 = 0xC0A;
+const EXTRA_ICON_FLAG: i32 = 0x8C0;
+
+/// Who strikes first, decided as the battle starts.
+fn first_strike<C: EventHost>(ctx: &mut C, b: &mut Battle) {
+    if ctx.global().flag(NO_FIRST_STRIKE_FLAG) {
+        return;
+    }
+    let difficulty = ctx.config_value(crate::script_process::CONFIG_DIFFICULTY);
+    let mut rng = ctx.scene().random;
+    let g = ctx.global();
+    let party: Vec<&crate::global::Unit> =
+        b.forms.iter().filter_map(|f| f.stock.and_then(|k| g.party.get(k))).collect();
+    let Some(hero) = g.party.first() else { return };
+    let (encounter, table, entry) = b.call.parts();
+    b.start_state =
+        battle_flow::first_strike(encounter, b.call.pack, table, entry, hero, &party, difficulty, &mut rng);
+    ctx.scene().random = rng;
+    if b.start_state != 0 {
+        log::debug!("battle: the enemies strike first");
+    }
+}
+
+/// The turns: started once both sides stand, run each tick, and the party's units handed back at the end. Whether
+/// the battle is over.
+fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
+    if b.phase == 3 && b.fight.is_none() {
+        let difficulty = ctx.config_value(crate::script_process::CONFIG_DIFFICULTY);
+        let g = ctx.global();
+        let units = b
+            .forms
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                if !f.used {
+                    None
+                } else if f.enemy {
+                    Some(battle_flow::enemy_unit(g, f.demon))
+                } else {
+                    f.stock.and_then(|k| g.party.get(k)).cloned()
+                }
+                .filter(|_| i < battle_flow::PLACES)
+            })
+            .collect();
+        let forms = b
+            .forms
+            .iter()
+            .map(|f| battle_flow::Form::new(f.visual, f.pos, f.rot, !f.enemy, f.stock))
+            .collect();
+        let setup = battle_flow::Setup {
+            encounter: b.call.parts().0,
+            difficulty,
+            moon_age: g.moon.age,
+            magatama: g.magatama_worn,
+            extra_icon: g.flag(EXTRA_ICON_FLAG),
+            state: b.start_state,
+        };
+        b.fight = Some(Fight::new(setup, units, forms));
+    }
+    let Some(f) = &mut b.fight else { return false };
+    let mut rng = ctx.scene().random;
+    let mut ev = Vec::new();
+    {
+        let pad = |button: u32, context: i32, check| ctx.name_pad(button, context, check);
+        f.tick(&pad, &mut rng, &mut ev);
+    }
+    ctx.scene().random = rng;
+    for e in ev {
+        match e {
+            Event::Se(n) => {
+                let (sounds, backend) = ctx.sounds();
+                sounds.play_effect(backend, n);
+            }
+            Event::Motion { place, motion, mode } => {
+                if let Some(id) = b.forms.get(place).and_then(|f| f.unit) {
+                    ctx.scene().start_motion(id, motion, 0, 0, mode);
+                }
+            }
+            Event::Hide(place) => {
+                if let Some(id) = b.forms.get(place).and_then(|f| f.unit) {
+                    ctx.scene().show_unit(id, false);
+                }
+            }
+            Event::WhiteOut(ticks) => ctx.fade().fade_out(0xFF, 0xFF, 0xFF, ticks),
+            Event::MusicFade => {
+                if let Some(name) = &b.music {
+                    let (sounds, backend) = ctx.sounds();
+                    let n = sounds.music_number(name);
+                    sounds.fade_out_music_number(backend, n);
+                }
+            }
+            Event::EncounterReset => crate::encounter::reset(ctx.global()),
+        }
+    }
+    // The units where the turns put them, and their colour once effects have touched it.
+    for (i, form) in f.forms.iter().enumerate() {
+        let Some(id) = b.forms.get(i).and_then(|bf| bf.unit) else { continue };
+        let entering = b.forms[i].fading.is_some();
+        if let Some(u) = ctx.scene().unit_mut(id) {
+            if f.places[i].flag & 1 != 0 {
+                u.place.pos = [form.pos[0] + form.shake_x, form.pos[1], form.pos[2]];
+                u.place.rot = form.rot;
+            }
+            if form.tinted && !entering {
+                u.color = Some([f32::from(form.colour) / 128.0; 3]);
+                u.transparency = (form.alpha < 128).then_some(f32::from(form.alpha) / 128.0);
+            }
+        }
+    }
+    if !f.done {
+        return false;
+    }
+    let units = f.party_units();
+    let g = ctx.global();
+    for (k, u) in units {
+        if let Some(slot) = g.party.get_mut(k) {
+            *slot = u;
+        }
+    }
+    log::info!("battle: over, back to the field");
+    true
 }
 
 fn prepare<C: EventHost>(ctx: &mut C, b: &mut Battle) {
@@ -361,6 +494,7 @@ fn main<C: EventHost>(ctx: &mut C, b: &mut Battle) {
             if !ctx.scene().effects.encounter.on {
                 ctx.fade().fade_out(0, 0, 0, 0);
             }
+            first_strike(ctx, b);
         }
         // The setup (the battle's interface, not ported) takes its ticks; then the stage may load.
         (1, 0) => {
@@ -410,10 +544,7 @@ fn main<C: EventHost>(ctx: &mut C, b: &mut Battle) {
             b.step = 4;
         }
         (2, 4) => b.step = 5,
-        (2, 5) if b.intro.is_none() => {
-            b.phase = 3;
-            log::warn!("battles are not ported past their start: the battle holds here");
-        }
+        (2, 5) if b.intro.is_none() => b.phase = 3,
         _ => {}
     }
 }

@@ -3,7 +3,7 @@
 
 use crate::encounter_tables::ENCOUNTERS;
 use crate::global::GlobalWork;
-use crate::unit_visuals::{VISUALS, Visual};
+use crate::unit_visuals::{HERO, VISUALS, Visual};
 
 /// Places in the battle: the party's (0 to 3) and the enemies' (4 to 13).
 pub const FORMS: usize = 16;
@@ -14,6 +14,7 @@ const ENCOUNTER_DEMONS: usize = 10;
 /// Party unit flags: in use, summoned.
 const IN_USE: u32 = 1;
 const SUMMONED: u32 = 2;
+const IS_HERO: u32 = 4;
 
 /// A model's loading: asked for, its sounds, its model in steps (0 to 3), registered and waiting for its entrance,
 /// in.
@@ -44,6 +45,8 @@ pub struct Form {
     pub hidden: bool,
     /// Its scene unit, once its model is there.
     pub unit: Option<i32>,
+    /// The party's unit it stands for (the player's side).
+    pub stock: Option<usize>,
     /// Ticks since it began fading in (None: not fading).
     pub fading: Option<u32>,
 }
@@ -93,7 +96,8 @@ pub fn party(g: &GlobalWork) -> Vec<Form> {
             out.push(Form {
                 used: true,
                 demon: u.id,
-                visual: visual(u.id),
+                visual: if u.flag & IS_HERO != 0 { Some(HERO) } else { visual(u.id) },
+                stock: usize::try_from(k).ok(),
                 rot: [0.0, 1.0, 0.0, 0.0],
                 ..Form::default()
             });

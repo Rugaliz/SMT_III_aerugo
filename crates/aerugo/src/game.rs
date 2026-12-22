@@ -283,13 +283,18 @@ impl Game {
         for flag in numbers("AERUGO_FLAGS") {
             self.global.set_flag(flag);
         }
-        // Development: encounters lead into the battle sequence, which is not ported far enough to play.
+        // Development: encounters lead into the battle sequence.
         self.field.battles = std::env::var("AERUGO_BATTLES").is_ok_and(|v| v == "1");
-        // Development: start with a battle (`AERUGO_BATTLE=<encounter>`).
+        // Development: start with a battle (`AERUGO_BATTLE=<encounter>`). With a place or a slot to start from, the
+        // field leaves for it as soon as it runs and is rebuilt after it.
+        let mut battle = None;
         if let &[encounter] = numbers("AERUGO_BATTLE").as_slice() {
             let call = aerugo_sim::battle::Call { pack: 0, encounter };
-            sequence::call(s, aerugo_sim::battle::SEQUENCE, Some(std::rc::Rc::new(call)), 0, false);
-            return;
+            if start_place().is_none() && std::env::var("AERUGO_SLOT").is_err() {
+                sequence::call(s, aerugo_sim::battle::SEQUENCE, Some(std::rc::Rc::new(call)), 0, false);
+                return;
+            }
+            battle = Some(call);
         }
         match (start_place(), numbers("AERUGO_EVENT").as_slice(), self.start_slot()) {
             (Some(entry), ..) => field::call(s, entry),
@@ -299,6 +304,9 @@ impl Game {
             }
             (.., Some((small, terminal))) => field::call_terminal(self, s, small, terminal),
             _ => sequence::call(s, BOOT_SEQUENCE, None, 0, false),
+        }
+        if battle.is_some() {
+            (self.field.battles, self.field.battle) = (true, battle);
         }
     }
 }
