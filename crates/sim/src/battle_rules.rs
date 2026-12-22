@@ -114,6 +114,9 @@ pub const WEAK: u32 = 0x8000_0000;
 const BLOCKS: u32 = NULL | REPEL | DRAIN;
 /// Affinity bit: statuses of this attribute never take.
 const STATUS_PROOF: u32 = 0x10_0000;
+/// Support bits: a target's raised counters fall back, or its lowered ones.
+const CLEAR_RAISES: u32 = 0x400;
+const CLEAR_DROPS: u32 = 0x4_0000;
 
 /// Affinity rows: petrified units, flying units; downloadable rows (not ported).
 const STONE_ROW: usize = 0xF6;
@@ -164,7 +167,10 @@ const HP_OF_CURRENT: u8 = 8;
 const HP_OF_MOST: u8 = 10;
 const HP_LEAVE: u8 = 3;
 /// Damage kinds whose formula is not ported (most-life based, other percentages, random).
-const HP_NOT_PORTED: [u8; 6] = [2, 6, 7, 9, 11, 0xF];
+const HP_NOT_PORTED: [u8; 3] = [7, 9, 0xF];
+const HP_HEAL: u8 = 2;
+const HP_HEAL_OF_MOST: u8 = 11;
+const HP_BY_LIFE: u8 = 6;
 /// Accuracy meaning "always hits".
 const SURE_HIT: u8 = 0xFF;
 /// Skill bit: usable whatever it costs.
@@ -178,6 +184,7 @@ const STRENGTH: usize = 0;
 const MAGIC_STAT: usize = 2;
 const AGILITY: usize = 4;
 const LUCK: usize = 5;
+const VITALITY: usize = 3;
 
 /// Difficulties: the easiest, normal, hard, the hardest.
 const EASIEST: i32 = 0;
@@ -662,6 +669,53 @@ pub fn critical_rate(rate: f32) -> f32 {
     rate * 1.5
 }
 
+/// The damage of a physical skill whose strength is its user's most life.
+pub fn life_base(b: &Battle, s: &Fighter, d: &Fighter, power: i32) -> i32 {
+    let mut v = if !enemy(s.unit) {
+        f32::from(s.unit.max_hp) / 69.6 * power as f32 * 0.8
+    } else {
+        // An enemy's own most life does not count: what its level and vitality would give does.
+        let l = i32::from(s.unit.level);
+        let life = (party::stat(s.unit, VITALITY) + l) * 6;
+        let v = life as f32 / 69.6 * power as f32 * 0.6 - 50.0 / (l + 10) as f32;
+        if b.difficulty == HARD || (b.difficulty == HARDEST && b.hardest_event) { v * 1.34 } else { v }
+    };
+    v = v * counter_rate(b, s, ATTACK_UP) * counter_rate(b, d, DEFENCE_UP);
+    v as i32
+}
+
+/// What a healing spell gives back (a draw).
+fn heal_base(b: &Battle, s: &Fighter, power: i32, rng: &mut Rng) -> i32 {
+    let rate = counter_rate(b, s, MAGIC_UP);
+    let x = i32::from(s.unit.level) + rng.below(8) as i32 + party::stat(s.unit, MAGIC_STAT) * 4;
+    (x as f32 / 10.0 * power as f32 * rate) as i32
+}
+
+/// A support skill's effect on a fighter's counters: steps up or down, guards, and clearing raises or drops.
+pub fn add_support(counters: &mut [i16; COUNTERS], support: u32, steps: u8) {
+    let n = i16::from(steps);
+    let ups = [ATTACK_UP, MAGIC_UP, EVASION_UP, DEFENCE_UP, ACCURACY_UP];
+    for (i, k) in ups.into_iter().enumerate() {
+        for (bit, by) in [(2 * i, n), (2 * i + 1, -n)] {
+            if support & 1 << bit != 0 {
+                counters[k] = (counters[k] + by).clamp(-4, 4);
+            }
+        }
+    }
+    let guards = [NULL_ICE, NULL_FIRE, NULL_DARK, NULL_LIGHT, REPEL_MAGIC, REPEL_PHYSICAL];
+    for (k, bit) in guards.into_iter().zip(12..).chain([(CHARGE, 24)]) {
+        if support & 1 << bit != 0 {
+            counters[k] = (counters[k] + n).clamp(0, 1);
+        }
+    }
+    for k in ups {
+        if (support & CLEAR_RAISES != 0 && counters[k] > 0) || (support & CLEAR_DROPS != 0 && counters[k] < 0)
+        {
+            counters[k] = 0;
+        }
+    }
+}
+
 /// The physical damage of `s` with power `power` (skill 0: the attack) on `d`. No weapon or defence stat enters it:
 /// the target's only defence is its defence counter.
 pub fn physical_base(b: &Battle, skill: usize, s: &Fighter, d: &Fighter, power: i32) -> i32 {
@@ -746,7 +800,23 @@ pub fn hp_damage(
     }
     let (power, plus) = (i32::from(r.power), i32::from(r.hp_base));
     let mut dmg = -1;
+    let mut heal = -1;
     match k {
+        HP_HEAL if r.kind == MAGIC => heal = heal_base(b, s, power, rng) + plus,
+        HP_HEAL => {
+            log::warn!("skill {skill}: physical healing is not ported");
+            return None;
+        }
+        HP_HEAL_OF_MOST => heal = (i32::from(d.unit.max_hp) * power / 100 + plus).max(1),
+        HP_BY_LIFE => {
+            let x = life_base(b, s, d, power);
+            dmg = plus
+                + match status(s.unit) {
+                    POISON => x / 2,
+                    FLY => x / 10,
+                    _ => x,
+                };
+        }
         HP_ATTACK | HP_ATTACK_CAPPED | HP_ATTACK_SPLIT => {
             let x = match r.kind {
                 PHYSICAL => {
@@ -779,7 +849,7 @@ pub fn hp_damage(
         }
         _ => {}
     }
-    if matches!(k, HP_ATTACK | HP_ATTACK_CAPPED | HP_ATTACK_SPLIT) && dmg > 0 {
+    if matches!(k, HP_ATTACK | HP_ATTACK_CAPPED | HP_ATTACK_SPLIT | HP_BY_LIFE) && dmg > 0 {
         let physical = r.kind == PHYSICAL;
         dmg = vary(dmg, rng.next_f32(), physical);
         dmg = (dmg.max(0) as f32 * rate) as i32;
@@ -800,7 +870,7 @@ pub fn hp_damage(
         dmg = 1;
     }
     if recovery {
-        return Some(-1);
+        return Some(heal);
     }
     if k == HP_ATTACK_CAPPED || k == HP_FIXED_CAPPED {
         dmg = dmg.min(i32::from(d.unit.max_hp));
@@ -826,6 +896,8 @@ pub struct TargetResult {
     pub damage: Vec<i32>,
     /// Life a draining target gains.
     pub healed: i32,
+    /// Life a healing skill gives its target.
+    pub mended: i32,
     /// Nulled, or repelled onto a user that blocks it: no damage.
     pub blocked: bool,
     /// The taker's life as the action counts it after the hits.
@@ -863,6 +935,7 @@ pub fn strike_target(
         taker: Taker::Target,
         damage: Vec::new(),
         healed: 0,
+        mended: 0,
         blocked: false,
         hp: d.hp,
         falls: false,
@@ -923,7 +996,8 @@ pub fn strike_target(
     }
     for _ in 0..hits {
         let dmg = hp_damage(b, skill, s, taker, rate, count, false, rng);
-        let _ = hp_damage(b, skill, s, taker, rate, count, true, rng);
+        let mended = hp_damage(b, skill, s, taker, rate, count, true, rng);
+        out.mended += mended.unwrap_or(0).max(0);
         let Some(dmg) = dmg else { break };
         if hit == Hit::Drain {
             if dmg > 0 {
@@ -1153,6 +1227,40 @@ mod tests {
     const ANTI_FIRE: i32 = ANTI_SKILL + FIRE;
     const NULL_FIRE_SKILL: i32 = NULL_SKILL + FIRE;
     const MAROGAREH: usize = 1;
+
+    #[test]
+    fn support_steps_guards_and_clears() {
+        let mut c = [0; COUNTERS];
+        // Up on evasion and accuracy, four steps at most; one guard at most.
+        for _ in 0..5 {
+            add_support(&mut c, 0x110, 1);
+        }
+        assert_eq!((c[EVASION_UP], c[ACCURACY_UP], c[ATTACK_UP]), (4, 4, 0));
+        add_support(&mut c, 0xA, 2);
+        assert_eq!((c[ATTACK_UP], c[MAGIC_UP]), (-2, -2));
+        add_support(&mut c, 0x1_0000, 99);
+        assert_eq!(c[REPEL_MAGIC], 1);
+        add_support(&mut c, CLEAR_RAISES, 50);
+        assert_eq!((c[EVASION_UP], c[ATTACK_UP], c[REPEL_MAGIC]), (0, -2, 1));
+        add_support(&mut c, CLEAR_DROPS, 1);
+        assert_eq!(c[ATTACK_UP], 0);
+    }
+
+    #[test]
+    fn healing_follows_level_and_magic() {
+        let b = Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1 };
+        let mut u = Unit { flag: 1, id: 61, hp: 10, max_hp: 400, level: 20, ..Unit::default() };
+        u.stats = [5, 0, 10, 5, 5, 5];
+        let s = Fighter::new(4, &u, None, 2);
+        // Dia, power 10: (20 + 0..7 + 40) / 10 * 10.
+        for seed in 0..20 {
+            let r = strike_target(&b, 0x24, &s, &s, 1, 1.0, &mut Rng::seeded(seed));
+            assert!((60..=67).contains(&r.mended) && r.damage.is_empty(), "{r:?}");
+        }
+        // Diarahan: all of it.
+        let r = strike_target(&b, 0x26, &s, &s, 1, 1.0, &mut Rng::seeded(1));
+        assert_eq!(r.mended, 400);
+    }
 
     /// A unit with strength, magic, agility and luck, at a level.
     fn unit(flag: u32, level: u16, st: i8, ma: i8, ag: i8, lu: i8) -> Unit {

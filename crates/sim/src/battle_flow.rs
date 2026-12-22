@@ -168,6 +168,15 @@ const K_MP: u8 = 0xF0;
 const K_SKILL_SE: u8 = 0xF1;
 /// A status put on a unit (its value) or ended, the motions that go with them, and a hurt that shakes only.
 const K_ILL: u8 = 0x13;
+/// A support skill's effect (its bits, its steps).
+const K_SUPPORT: u8 = 0x32;
+/// Every support bit the original knows.
+const SUPPORT_PORTED: u32 = 0x107_F7FF;
+/// A healed target is locked and done after these; one whose counters change after those.
+const HEAL_LOCK: i32 = 15;
+const HEAL_END: i32 = 20;
+const SUPPORT_LOCK: i32 = 10;
+const SUPPORT_END: i32 = 15;
 const K_ILL_END_MOTION: u8 = 0x14;
 const K_ILL_HURT: u8 = 0xF2;
 const K_SHAKE: u8 = 0x35;
@@ -1683,8 +1692,13 @@ impl Fight {
             base += ORDER_GAPS[usize::from(look.order)];
             on_user |= !matches!(r.hit, Hit::Repel | Hit::Drain);
             self.add(frame, 0, K_FORM_BITS, id, d, 0, F_HIT as i32);
-            let nothing =
-                r.damage.is_empty() && r.status == 0 && !r.blocked && matches!(r.hit, Hit::Hit | Hit::Repel);
+            let about = battle_rules::rule(skill).expect("a ported skill");
+            let nothing = r.damage.is_empty()
+                && r.status == 0
+                && r.mended == 0
+                && about.support == 0
+                && !r.blocked
+                && matches!(r.hit, Hit::Hit | Hit::Repel);
             if let Some((_, o)) = r.press {
                 // A status that fails counts as a plain hit.
                 let o = if nothing && r.hit == Hit::Hit { Outcome::Normal } else { o };
@@ -1768,6 +1782,28 @@ impl Fight {
                     self.add_ill_end(f, id, taker);
                 }
             }
+            if self.actions[k].times[taker].hp > 0 && self.places[taker].flag & 0x20 == 0 {
+                if r.mended > 0 {
+                    self.add(f + 1, NUMBER_TICKS, K_NUMBER, id, taker, -r.mended, 0);
+                    self.add(f, 0, K_HP, id, taker, r.mended, 0);
+                    self.actions[k].times[taker].hp += r.mended;
+                    tl_set(&mut self.actions[k].times[taker], f, HEAL_LOCK, HEAL_END);
+                    log::debug!("battle: place {taker} regains {}", r.mended);
+                    f += HEAL_LOCK;
+                }
+                if about.support != 0 {
+                    self.add(
+                        f,
+                        0,
+                        K_SUPPORT,
+                        id,
+                        taker,
+                        about.support as i32,
+                        i32::from(about.support_steps),
+                    );
+                    tl_set(&mut self.actions[k].times[taker], f, SUPPORT_LOCK, SUPPORT_END);
+                }
+            }
         }
         if list.is_empty() || kind == 0 {
             let o = if list.is_empty() { Outcome::Normal } else { outcome };
@@ -1845,13 +1881,18 @@ impl Fight {
             return Err("unknown");
         };
         let ails = matches!(r.ailment_kind, 1 | 3);
-        if r.kind > 1 || !(matches!(r.hp_kind, 1 | 0xC | 0xE) || r.hp_kind == 0 && ails && r.hits_max <= 1) {
-            return Err("not plain damage");
+        let bare = r.hp_kind == 0 && (ails || r.support != 0) && r.hits_max <= 1;
+        let healing = matches!(r.hp_kind, 2 | 11) && r.kind == 1;
+        if r.kind > 1 || !(matches!(r.hp_kind, 1 | 3 | 6 | 8 | 0xC | 0xE) || healing || bare) {
+            return Err("its kind of damage");
+        }
+        if r.support & !SUPPORT_PORTED != 0 {
+            return Err("its support");
         }
         if ails && r.ailments & 0x7FFF & !ILL_PORTED != 0 {
             return Err("its status");
         }
-        if !ails && r.ailment_kind != 0 || r.mp_kind != 0 || look.support != 0 || r.program != 0 {
+        if !ails && r.ailment_kind != 0 || r.mp_kind != 0 || r.program != 0 {
             return Err("more than damage");
         }
         if look.random || matches!(s, 0x9E | 0x9F) || usize::from(look.order) >= ORDER_GAPS.len() {
@@ -2149,6 +2190,11 @@ impl Fight {
                 }
                 log::debug!("battle: place {d} status {:#x} (its effect is not drawn yet)", u.bad_status);
             }
+            K_SUPPORT => {
+                let c = &mut self.places[d].counters;
+                battle_rules::add_support(c, p.a as u32, p.b as u8);
+                log::debug!("battle: place {d} support {:#x}, counters {:?} (not drawn yet)", p.a, &c[4..16]);
+            }
             K_ILL_END_MOTION => {
                 self.forms[d].shake = None;
                 self.forms[d].shake_x = 0.0;
@@ -2207,7 +2253,8 @@ impl Fight {
                 ev.push(Event::Motion { place: d, motion: p.a, mode });
             }
             K_NUMBER if p.time == 0 => {
-                log::debug!("battle: {} damage to place {d} (numbers are not drawn yet)", p.a)
+                let what = if p.a < 0 { "life" } else { "damage" };
+                log::debug!("battle: {} {what} to place {d} (numbers are not drawn yet)", p.a.abs())
             }
             K_HIT_EFFECT if p.time == 0 => {
                 log::debug!("battle: hit effect {} on place {d} (not ported)", p.a)
@@ -2589,10 +2636,37 @@ mod tests {
     }
 
     #[test]
-    fn skills_that_do_more_than_damage_are_not_ported() {
-        // Dia (0x24) heals.
-        let f = against(61, 0x24);
-        assert!(f.skill_ported(4, &Choice { command: C_SKILL, index: 0x24, select: 1 }).is_err());
+    fn an_enemy_heals_itself() {
+        let mut f = against(61, 0x24);
+        f.places[4].unit.hp = 1;
+        f.places[4].unit.max_hp = 500;
+        let c = Choice { command: C_SKILL, index: 0x24, select: 1 << 4 };
+        assert_eq!(f.skill_ported(4, &c), Ok(()));
+        f.actions = vec![Action {
+            id: 1,
+            actor: 4,
+            command: C_SKILL,
+            index: 0x24,
+            select: 1 << 4,
+            ..Action::default()
+        }];
+        f.actions[0].times[4].hp = 1;
+        f.attack(0, &mut Rng::seeded(1));
+        let given = f.packets.iter().find(|p| p.kind == K_HP).expect("life").a;
+        assert!(given > 0 && f.actions[0].times[4].hp == 1 + given);
+        assert!(!f.packets.iter().any(|p| p.kind == K_HURT || p.kind == K_WORD));
+        let mut ev = Vec::new();
+        for _ in 0..200 {
+            f.packets_tick(&mut ev);
+        }
+        assert_eq!(i32::from(f.places[4].unit.hp), 1 + given);
+    }
+
+    #[test]
+    fn skills_with_unported_effects_are_not_ported() {
+        // Skill 0x3E charms.
+        let f = against(61, 0x3E);
+        assert!(f.skill_ported(4, &Choice { command: C_SKILL, index: 0x3E, select: 1 }).is_err());
         // Agi without magic to pay for it.
         let mut f = against(61, 1);
         f.places[4].unit.mp = 0;
