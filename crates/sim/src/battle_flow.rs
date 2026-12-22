@@ -104,6 +104,7 @@ const READY: u8 = 7;
 const SKILL: u8 = 8;
 const WAIT: u8 = 12;
 const ESCAPE: u8 = 13;
+const LEAVE: u8 = 14;
 const CHECK1: u8 = 18;
 const CHECK3: u8 = 20;
 const ATO: u8 = 21;
@@ -116,6 +117,19 @@ const C_ATTACK: i32 = 0;
 const C_SKILL: i32 = 1;
 const C_ESCAPE: i32 = 2;
 const C_PASS: i32 = 3;
+const C_LEAVE: i32 = 7;
+/// A unit that leaves: the fade to black and the one to clear, when each starts, when it is gone, how long its action
+/// takes and when its icon is used up; its place bit from the start.
+const LEAVE_FADE: i32 = 6;
+const LEAVE_CLEAR_AT: i32 = 6;
+const LEAVE_GONE_AT: i32 = 13;
+const LEAVE_TICKS: i32 = 40;
+const LEAVE_PRESS_AT: i32 = 10;
+const LEAVING: u32 = 0x20;
+/// The statuses a unit of the party that leaves is rid of.
+const LEFT_BEHIND: [u16; 6] = [1, 2, 4, 8, 0x10, 0x80];
+/// The hit effect of a unit that leaves.
+const LEAVE_EFFECT: i32 = 5;
 /// The attack's motion kind (in a unit's motion table) and the skill that makes it hit everyone.
 const ATTACK_ALL: i32 = 0x130;
 /// The flee script, the skill that makes escapes likelier (its special value row), and the one that makes back
@@ -1292,11 +1306,12 @@ impl Fight {
                 let next = match a.command {
                     C_ATTACK | C_SKILL => SKILL,
                     C_ESCAPE => ESCAPE,
+                    C_LEAVE => LEAVE,
                     _ => WAIT,
                 };
                 self.go(k, next)
             }
-            SKILL | WAIT => self.go(k, CHECK1),
+            SKILL | WAIT | LEAVE => self.go(k, CHECK1),
             ESCAPE => match (a.seqtime / ESCAPE_STEP, a.escaped) {
                 (1, false) => {
                     self.actions[k].packettime = 0;
@@ -1392,7 +1407,7 @@ impl Fight {
                     if let Err(why) = self.skill_ported(actor, &c) {
                         return self.hold(&format!("enemy skill {:#x} ({why})", c.index));
                     }
-                } else if !matches!(c.command, C_ATTACK | C_PASS) {
+                } else if !matches!(c.command, C_ATTACK | C_PASS | C_LEAVE) {
                     return self.hold(&format!("enemy command {}", c.command));
                 }
                 let a = &mut self.actions[k];
@@ -1400,6 +1415,19 @@ impl Fight {
             }
             READY => self.ready(k, ev),
             SKILL => self.attack(k, rng),
+            LEAVE => {
+                let id = self.actions[k].id;
+                if self.state & ENEMY_TURN != 0 {
+                    self.shot(SHOT_ENEMY_SIDE);
+                }
+                self.places[actor].flag |= LEAVING;
+                self.add(0, 0, K_COLOUR, id, actor, LEAVE_FADE, 0);
+                self.add(LEAVE_CLEAR_AT, 0, K_ALPHA, id, actor, LEAVE_FADE, 0);
+                self.add(LEAVE_GONE_AT, 0, K_RETURN, id, actor, 0, 0);
+                tl_set(&mut self.actions[k].times[actor], 0, LEAVE_TICKS, LEAVE_TICKS);
+                self.add(LEAVE_PRESS_AT, 0, K_OLD_PRESS, id, actor, 0, 0);
+                self.add_press_at(LEAVE_PRESS_AT, id, actor, Outcome::Return);
+            }
             WAIT => {
                 let id = self.actions[k].id;
                 self.add(0, 0, K_OLD_PRESS, id, actor, 0, 0);
@@ -1489,6 +1517,10 @@ impl Fight {
                 if self.state & ENEMY_TURN != 0 {
                     self.shot(SHOT_ENEMY_BAD);
                 }
+            }
+            if command == C_LEAVE {
+                self.add(0, 0, K_HIT_EFFECT, id, actor, LEAVE_EFFECT, 0);
+                self.add_se(0, id, actor, SE_FALL);
             }
             return;
         }
@@ -2146,7 +2178,7 @@ impl Fight {
                     f.tinted = true;
                 }
             }
-            K_RETURN => self.unit_returns(d, ev),
+            K_RETURN => self.unit_returns(d, p.a != 0, ev),
             K_FORM_BITS => {
                 let f = &mut self.forms[d];
                 if f.stat & F_USED != 0 {
@@ -2194,8 +2226,8 @@ impl Fight {
         }
     }
 
-    /// A fallen unit leaves: hidden, out of the battle, its life 0 and dead.
-    fn unit_returns(&mut self, d: usize, ev: &mut Vec<Event>) {
+    /// A unit leaves: hidden, out of the battle; a fallen one with its life 0 and dead.
+    fn unit_returns(&mut self, d: usize, fallen: bool, ev: &mut Vec<Event>) {
         let p = &mut self.places[d];
         if p.flag & IN == 0 || p.flag & RETURNED != 0 {
             return;
@@ -2208,7 +2240,11 @@ impl Fight {
         } else if u.flag & HERO == 0 {
             u.flag &= !2;
         }
-        (u.hp, u.bad_status) = (0, DEAD);
+        if fallen {
+            (u.hp, u.bad_status) = (0, DEAD);
+        } else if !enemy && LEFT_BEHIND.contains(&(u.bad_status & STATUS)) {
+            u.bad_status &= !STATUS;
+        }
         p.flag |= RETURNED;
         self.forms[d] = Form { stock: self.forms[d].stock, ..Form::default() };
         if enemy {
@@ -2449,6 +2485,38 @@ mod tests {
         assert_eq!(f.actions[0].times[0].hp, 88);
         f.packets_tick(&mut ev);
         assert_eq!(f.places[0].unit.hp, 88);
+    }
+
+    #[test]
+    fn an_enemy_that_leaves_is_gone_and_the_last_one_ends_the_battle() {
+        let mut f = fight(100, 40);
+        let (mut rng, mut ev) = (Rng::seeded(1), Vec::new());
+        let none = |_: u32, _: i32, _: Check| false;
+        f.phase = 7;
+        f.press = Press { full: 1, total: 1 };
+        f.state |= ENEMY_TURN;
+        f.actions.push(Action {
+            id: 1,
+            actor: 4,
+            seq: READY,
+            next: LEAVE,
+            passed: true,
+            ..Action::default()
+        });
+        (f.actions[0].times[0].hp, f.actions[0].times[4].hp) = (100, 40);
+        let mut gone = None;
+        for tick in 0..200 {
+            f.tick(&none, &mut rng, &mut ev);
+            if gone.is_none() && ev.contains(&Event::Hide(4)) {
+                gone = Some(tick);
+                assert_eq!(f.press.total, 0);
+            }
+            if f.done {
+                break;
+            }
+        }
+        assert!(gone.is_some() && f.done && !f.held, "{gone:?}");
+        assert_eq!((f.end, f.places[4].unit.hp), (WON, 40));
     }
 
     #[test]
