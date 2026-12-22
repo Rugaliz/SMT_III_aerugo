@@ -75,6 +75,8 @@ struct UnitModel {
     flip_ticks: usize,
     /// Its animations are held.
     held: bool,
+    /// Its motion stands still.
+    stopped: bool,
 }
 
 /// The scene's models and textures.
@@ -190,7 +192,7 @@ impl SceneScreen {
         if let Some(f) = &mut self.field {
             f.advance(dt);
         }
-        for u in self.units.values_mut().filter(|u| !u.held) {
+        for u in self.units.values_mut().filter(|u| !u.held && !u.stopped) {
             u.instance.advance(dt);
         }
     }
@@ -1066,7 +1068,10 @@ impl SceneView for SceneScreen {
         match self.load(&unit.bundle, &unit.dir, &unit.prefab) {
             Ok(instance) => {
                 let prefab = unit.prefab.clone();
-                self.units.insert(unit.id, UnitModel { prefab, instance, flip_ticks: 0, held: false });
+                self.units.insert(
+                    unit.id,
+                    UnitModel { prefab, instance, flip_ticks: 0, held: false, stopped: false },
+                );
             }
             Err(e) => log::error!("unit {}: {e:#}", unit.prefab),
         }
@@ -1088,6 +1093,12 @@ impl SceneView for SceneScreen {
             if a.has_state(0, &name) {
                 a.cross_fade(0, &name, blend);
             }
+        }
+    }
+
+    fn stop_motion(&mut self, id: i32, stopped: bool) {
+        if let Some(u) = self.units.get_mut(&id) {
+            u.stopped = stopped;
         }
     }
 

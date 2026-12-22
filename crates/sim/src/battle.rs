@@ -369,6 +369,11 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                     ctx.scene().start_motion(id, motion, 0, 0, mode);
                 }
             }
+            Event::Stop(place) => {
+                if let Some(id) = b.forms.get(place).and_then(|f| f.unit) {
+                    ctx.scene().stop_motion(id);
+                }
+            }
             Event::Release(place) => {
                 if let Some(id) = b.forms.get(place).and_then(|f| f.unit) {
                     ctx.scene().release_motion(id);

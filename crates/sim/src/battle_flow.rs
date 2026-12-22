@@ -49,8 +49,26 @@ const TWICE: u32 = 0x10;
 const STATUS: u16 = 0xFFF;
 const NO_ACTION: [u16; 6] = [1, 2, 4, 0x10, 0x80, 0x400];
 const NO_ESCAPE: [u16; 6] = [1, 2, 4, 0x10, 0x100, 0x400];
+const SHOCK: u16 = 1;
+const FREEZE: u16 = 2;
+const SLEEP: u16 = 4;
+const BIND: u16 = 0x10;
 const POISON: u16 = 0x40;
 const DEAD: u16 = 0x800;
+/// The statuses skills may put on a unit so far: shock, freeze, sleep, bind, mute, poison, paralysis and death.
+const ILL_PORTED: u16 = 0x977;
+/// Those a unit waits in another motion under, and those it stands still under.
+const ILL_WAIT: u16 = 0x1EC;
+const ILL_STILL: [u16; 4] = [SHOCK, FREEZE, BIND, 0x400];
+/// A turn lost to a status: how long it takes; when shock and freeze end in it; when a sleeper's rest heals it, and
+/// the share (of the most life and magic); the ticks a side's statuses end within.
+const ILL_TICKS: i32 = 30;
+const ILL_END_AT: i32 = 5;
+const REST_AT: i32 = 10;
+const REST_SHARE: u16 = 8;
+const WEAR_OFF_WITHIN: u32 = 7;
+/// Poison's share of the most life after an action, and how long it shows.
+const POISON_SHARE: u16 = 8;
 
 /// Battle state bits: enemies act, back attack, enemies struck first, no icons used by effects, the order kept.
 const ENEMY_TURN: u32 = battle_ai::ENEMY_TURN;
@@ -134,6 +152,12 @@ const K_LET_GO: u8 = 0x21;
 /// Packets of the port's own numbering: magic paid, and a skill's named sound (its value: 0 start, 1 target).
 const K_MP: u8 = 0xF0;
 const K_SKILL_SE: u8 = 0xF1;
+/// A status put on a unit (its value) or ended, the motions that go with them, and a hurt that shakes only.
+const K_ILL: u8 = 0x13;
+const K_ILL_END_MOTION: u8 = 0x14;
+const K_ILL_HURT: u8 = 0xF2;
+const K_SHAKE: u8 = 0x35;
+const POISON_SHAKE: f32 = 10.0;
 /// The words over a unit: missed, blocked.
 const WORD_MISS: i32 = 3;
 const WORD_BLOCK: i32 = 4;
@@ -247,6 +271,8 @@ pub enum Event {
     Se(i32),
     /// Start a motion of a place's unit (mode 0 once then waiting, 1 looping, 3 held).
     Motion { place: usize, motion: i32, mode: i32 },
+    /// A place's unit stands still where its motion is.
+    Stop(usize),
     /// A place's held motion is let go of.
     Release(usize),
     /// Play the sound effect of this name.
@@ -809,11 +835,11 @@ impl Fight {
 
     /// Units with held motions go back to their waiting motion.
     fn restart_motions(&mut self, ev: &mut Vec<Event>) {
+        let waiting: Vec<i32> = (0..self.forms.len()).map(|i| self.waiting(i)).collect();
         for (i, f) in self.forms.iter_mut().enumerate() {
             if f.stat & (F_USED | F_MODEL) == F_USED | F_MODEL && f.stat & F_STAY != 0 {
                 f.stat &= !F_STAY;
-                let v = f.visual.unwrap_or(crate::unit_visuals::HERO);
-                ev.push(Event::Motion { place: i, motion: i32::from(v.wait_motion), mode: 1 });
+                ev.push(Event::Motion { place: i, motion: waiting[i], mode: 1 });
             }
         }
     }
@@ -916,7 +942,6 @@ impl Fight {
 
     /// Enter phase `p` (its setter); a phase that decides the next one at once returns it.
     fn enter_with(&mut self, p: u8, rng: &mut Rng, ev: &mut Vec<Event>) -> Option<u8> {
-        let _ = rng;
         self.phasetime = 0;
         self.phase = p;
         log::debug!("battle: phase {p}");
@@ -952,7 +977,7 @@ impl Fight {
                 }
             }
             9 => self.end_checks(),
-            10 => return Some(self.turn_checks()),
+            10 => return Some(self.turn_checks(rng)),
             11 => {
                 log::debug!("battle: over ({})", self.end);
                 // The ending's own process runs one tick.
@@ -1056,7 +1081,7 @@ impl Fight {
         }
     }
 
-    fn turn_checks(&mut self) -> u8 {
+    fn turn_checks(&mut self, rng: &mut Rng) -> u8 {
         if self.stack_valid() {
             return 6;
         }
@@ -1077,11 +1102,7 @@ impl Fight {
             }
             return 6;
         }
-        let side = self.side();
-        if side.clone().any(|i| self.alive(i) && self.places[i].unit.bad_status & STATUS != 0) {
-            self.hold("statuses wearing off at a side's end");
-            return 6;
-        }
+        self.wear_off(rng);
         for p in &mut self.places {
             p.counters[PRESS_ACTIONS] = 0;
         }
@@ -1092,6 +1113,36 @@ impl Fight {
             self.state = self.state & !(BACK_ATTACK | FIRST_STRIKE) | ENEMY_TURN;
         }
         3
+    }
+
+    /// At a side's end: the statuses that end by themselves (sleep, panic, bind and charm only on the side that acted).
+    fn wear_off(&mut self, rng: &mut Rng) {
+        for i in 0..PLACES {
+            let p = &self.places[i];
+            if p.flag & IN == 0 || !battle_rules::status_wears_off(&p.unit, rng) {
+                continue;
+            }
+            let own_side = (self.state & ENEMY_TURN != 0) == (p.unit.flag & 0x20 != 0);
+            let rolled = !matches!(p.unit.bad_status & STATUS, SHOCK | FREEZE);
+            if (rolled && !own_side) || p.flag & 0x20 != 0 {
+                continue;
+            }
+            let at = rng.below(WEAR_OFF_WITHIN) as i32;
+            self.add_ill_end(at, 0, i);
+        }
+    }
+
+    /// A unit's status ends at tick `start`.
+    fn add_ill_end(&mut self, start: i32, id: u32, d: usize) {
+        self.add(start, 0, K_ILL, id, d, 0, 0);
+        self.add(start, 0, K_ILL_END_MOTION, id, d, 0, 0);
+    }
+
+    /// The motion a place's unit waits in.
+    fn waiting(&self, d: usize) -> i32 {
+        let v = self.forms[d].visual.unwrap_or(crate::unit_visuals::HERO);
+        let ill = self.places[d].unit.bad_status & STATUS & ILL_WAIT != 0;
+        i32::from(if ill { v.ill_motion } else { v.wait_motion })
     }
 
     // ---- Actions.
@@ -1146,8 +1197,7 @@ impl Fight {
                     return false;
                 }
                 if NO_ACTION.contains(&(p.unit.bad_status & STATUS)) {
-                    self.hold("acting under a status");
-                    return false;
+                    return self.go(k, BAD);
                 }
                 let (flag, id) = (p.flag, p.unit.id);
                 if flag & ENEMY_SIDE == 0 {
@@ -1156,6 +1206,7 @@ impl Fight {
                 let ai = DEVIL_AI.get(usize::from(id));
                 self.go(k, if ai.is_none_or(|ai| ai.script == 0) { AI } else { AISCR })
             }
+            BAD => self.lose_turn(k),
             COMM => {
                 let Some(m) = &mut self.menu else { return false };
                 if m.stat != battle_menu::CHOSEN {
@@ -1600,7 +1651,11 @@ impl Fight {
             base += ORDER_GAPS[usize::from(look.order)];
             on_user |= !matches!(r.hit, Hit::Repel | Hit::Drain);
             self.add(frame, 0, K_FORM_BITS, id, d, 0, F_HIT as i32);
+            let nothing =
+                r.damage.is_empty() && r.status == 0 && !r.blocked && matches!(r.hit, Hit::Hit | Hit::Repel);
             if let Some((_, o)) = r.press {
+                // A status that fails counts as a plain hit.
+                let o = if nothing && r.hit == Hit::Hit { Outcome::Normal } else { o };
                 battle_rules::raise_outcome(&mut outcome, o);
             }
             kept = battle_rules::next_target_rate(kept, battle_rules::rule(skill).expect("a ported skill"));
@@ -1634,21 +1689,33 @@ impl Fight {
             if r.blocked {
                 self.add(frame, NUMBER_TICKS, K_WORD, id, taker, WORD_BLOCK, 0);
             }
+            if nothing && self.places[taker].flag & 0x20 == 0 {
+                self.add(frame, NUMBER_TICKS, K_WORD, id, taker, WORD_MISS, 0);
+            }
             let mut f = frame;
-            for &dmg in &r.damage {
+            // A status alone is a hit without damage.
+            let blows = if r.damage.is_empty() && r.status != 0 { vec![-1] } else { r.damage.clone() };
+            for (n, &dmg) in blows.iter().enumerate() {
+                let kills = r.status == DEAD;
                 let tt = &mut self.actions[k].times[taker];
-                tt.hp = (tt.hp - dmg).max(0);
+                tt.hp = if kills { 0 } else { (tt.hp - dmg.max(0)).max(0) };
                 let dead = battle_rules::can_fall(tt.hp, &self.places[taker].unit);
+                let status = if dead || kills || n + 1 < blows.len() { 0 } else { r.status };
                 if dead {
                     self.fall_visual(f, id, taker);
+                } else if status != 0 {
+                    self.add(f, 0, K_ILL_HURT, id, taker, i32::from(status), 0);
+                    self.add(f, 0, K_ILL, id, taker, i32::from(status), 0);
                 } else {
                     self.add(f, 0, K_HURT, id, taker, 0, 0);
                 }
                 if !look.effect {
                     self.add(f, HIT_EFFECT_TICKS, K_HIT_EFFECT, id, taker, i32::from(critical), 0);
                 }
-                self.add(f + anime + 1, NUMBER_TICKS, K_NUMBER, id, taker, dmg, 0);
-                self.add(f, 0, K_HP, id, taker, -dmg, 0);
+                if dmg >= 0 {
+                    self.add(f + anime + 1, NUMBER_TICKS, K_NUMBER, id, taker, dmg, 0);
+                    self.add(f, 0, K_HP, id, taker, -dmg, 0);
+                }
                 if r.strike.strike != Strike::Normal {
                     self.add(f + anime + 1, NUMBER_TICKS, K_WORD, id, taker, 0, 0);
                 }
@@ -1664,6 +1731,10 @@ impl Fight {
                     break;
                 }
                 f += l;
+                // A blow wakes a sleeper.
+                if status == 0 && self.places[taker].unit.bad_status & STATUS == SLEEP {
+                    self.add_ill_end(f, id, taker);
+                }
             }
         }
         if list.is_empty() || kind == 0 {
@@ -1741,10 +1812,14 @@ impl Fight {
         let (Some(r), Some(look)) = (battle_rules::rule(s), SKILL_LOOKS.get(s)) else {
             return Err("unknown");
         };
-        if r.kind > 1 || !matches!(r.hp_kind, 1 | 0xC | 0xE) {
+        let ails = matches!(r.ailment_kind, 1 | 3);
+        if r.kind > 1 || !(matches!(r.hp_kind, 1 | 0xC | 0xE) || r.hp_kind == 0 && ails && r.hits_max <= 1) {
             return Err("not plain damage");
         }
-        if r.ailment_kind != 0 || r.mp_kind != 0 || look.support != 0 || r.program != 0 {
+        if ails && r.ailments & 0x7FFF & !ILL_PORTED != 0 {
+            return Err("its status");
+        }
+        if !ails && r.ailment_kind != 0 || r.mp_kind != 0 || look.support != 0 || r.program != 0 {
             return Err("more than damage");
         }
         if look.random || matches!(s, 0x9E | 0x9F) || usize::from(look.order) >= ORDER_GAPS.len() {
@@ -1841,11 +1916,81 @@ impl Fight {
         }
     }
 
+    /// A turn lost to a status.
+    fn lose_turn(&mut self, k: usize) -> bool {
+        let (actor, id) = (self.actions[k].actor, self.actions[k].id);
+        let st = self.places[actor].unit.bad_status & STATUS;
+        if !matches!(st, SHOCK | FREEZE | SLEEP | BIND | 0x400) {
+            self.hold(&format!("acting under status {st:#x}"));
+            return false;
+        }
+        log::debug!("battle: place {actor} loses its turn (status {st:#x})");
+        let mut times = [Times::default(); PLACES];
+        for (i, t) in times.iter_mut().enumerate() {
+            if self.forms[i].stat & F_USED != 0 && self.forms[i].stat & F_SHOWN != 0 {
+                t.hp = i32::from(self.places[i].unit.hp);
+            }
+        }
+        self.actions[k].times = times;
+        self.add(0, 0, K_OLD_PRESS, id, actor, 0, 0);
+        self.add_press(id, actor, Outcome::Normal);
+        if matches!(st, SHOCK | FREEZE) {
+            self.add_ill_end(ILL_END_AT, id, actor);
+        } else if st == SLEEP {
+            let u = &self.places[actor].unit;
+            let (hp, mp) = (i32::from(u.max_hp / REST_SHARE), i32::from(u.max_mp / REST_SHARE));
+            self.add(REST_AT, 0, K_HP, id, actor, hp, 0);
+            self.add(REST_AT, 0, K_MP, id, actor, mp, 0);
+        }
+        if self.state & ENEMY_TURN != 0 {
+            self.shot(SHOT_ENEMY_BAD);
+        }
+        tl_set(&mut self.actions[k].times[actor], 0, ILL_TICKS, ILL_TICKS);
+        self.go(k, CHECK1)
+    }
+
+    /// Poison hurts a unit once it has acted, while any opponent stands.
+    fn poison(&mut self, k: usize) {
+        let (actor, id) = (self.actions[k].actor, self.actions[k].id);
+        let p = &self.places[actor];
+        let falls = |f: &Self, i: usize| {
+            f.actions[k].times[i].hp == 0 && battle_rules::can_fall(0, &f.places[i].unit)
+        };
+        let foes = if actor < 4 { ENEMY } else { PLAYER };
+        if p.unit.bad_status & STATUS != POISON
+            || falls(self, actor)
+            || self.end != 0
+            || p.flag & 0x20 != 0
+            || !foes.clone().any(|i| self.forms[i].stat & F_USED != 0 && !falls(self, i))
+        {
+            return;
+        }
+        let at = self.actions[k].times.iter().map(|t| t.lock).max().unwrap_or(0);
+        let dmg = i32::from(p.unit.max_hp / POISON_SHARE);
+        log::debug!("battle: poison takes {dmg} from place {actor}");
+        let t = &mut self.actions[k].times[actor];
+        t.hp = (t.hp - dmg).max(0);
+        let dead = falls(self, actor);
+        if dead {
+            self.fall_visual(at, id, actor);
+        } else {
+            self.add(at, 0, K_SHAKE, id, actor, 0, 0);
+            self.add_se(at, id, actor, SE_HIT);
+        }
+        self.add(at + 1, NUMBER_TICKS, K_NUMBER, id, actor, dmg, 0);
+        self.add(at, 0, K_HP, id, actor, -dmg, 0);
+        if dead {
+            tl_set(&mut self.actions[k].times[actor], at, FALL_TICKS, FALL_TICKS);
+            self.fall(k, actor);
+            tl_set(&mut self.actions[k].times[actor], at, FALL_AFTER, FALL_AFTER);
+        } else {
+            tl_set(&mut self.actions[k].times[actor], at, ILL_TICKS, ILL_TICKS);
+        }
+    }
+
     fn check1(&mut self, k: usize) {
         let (actor, id) = (self.actions[k].actor, self.actions[k].id);
-        if self.places[actor].unit.bad_status & STATUS == POISON {
-            return self.hold("poison damage after an action");
-        }
+        self.poison(k);
         let lock = self.actions[k].times.iter().map(|t| t.lock).max().unwrap_or(0);
         for f in 0..PLACES {
             let t = self.actions[k].times[f];
@@ -1956,6 +2101,27 @@ impl Fight {
             }
             K_EVADE => log::debug!("battle: place {d} evades (its step aside is not ported)"),
             K_HURT => self.hurt(d, false, ev),
+            K_SHAKE => {
+                self.forms[d].shake =
+                    Some(Shake { falling: false, time: 0, until: HURT_TICKS, range: POISON_SHAKE });
+            }
+            K_ILL_HURT => {
+                self.hurt(d, ILL_STILL.contains(&(p.a as u16)), ev);
+            }
+            K_ILL => {
+                let u = &mut self.places[d].unit;
+                if p.a != 0 {
+                    battle_rules::set_status(u, p.a as u16);
+                } else {
+                    u.bad_status &= !STATUS;
+                }
+                log::debug!("battle: place {d} status {:#x} (its effect is not drawn yet)", u.bad_status);
+            }
+            K_ILL_END_MOTION => {
+                self.forms[d].shake = None;
+                self.forms[d].shake_x = 0.0;
+                ev.push(Event::Motion { place: d, motion: self.waiting(d), mode: 1 });
+            }
             K_FALL => {
                 let hero = self.hero(d);
                 self.hurt(d, !hero, ev);
@@ -2056,6 +2222,7 @@ impl Fight {
     // ---- Units.
 
     fn units_tick(&mut self, rng: &mut Rng, ev: &mut Vec<Event>) {
+        let waiting: Vec<i32> = (0..self.forms.len()).map(|i| self.waiting(i)).collect();
         for (i, f) in self.forms.iter_mut().enumerate() {
             if let Some(m) = &mut f.mv {
                 let step = (1.0 - m.t) * m.add;
@@ -2070,8 +2237,9 @@ impl Fight {
                 if s.time >= s.until {
                     f.shake_x = 0.0;
                     if !s.falling {
-                        let v = f.visual.unwrap_or(crate::unit_visuals::HERO);
-                        ev.push(Event::Motion { place: i, motion: i32::from(v.wait_motion), mode: 1 });
+                        ev.push(Event::Motion { place: i, motion: waiting[i], mode: 1 });
+                    } else if ILL_STILL.contains(&(self.places[i].unit.bad_status & STATUS)) {
+                        ev.push(Event::Stop(i));
                     }
                     f.shake = None;
                     continue;
@@ -2245,6 +2413,42 @@ mod tests {
             seen.is_some()
         });
         assert!(found);
+    }
+
+    #[test]
+    fn a_status_costs_the_turn_and_ends_as_it_should() {
+        let none = |_: u32, _: i32, _: Check| false;
+        let run = |st: u16| {
+            let mut f = fight(100, 40);
+            f.places[0].unit.bad_status = st;
+            f.places[0].unit.hp = 50;
+            let (mut rng, mut ev) = (Rng::seeded(1), Vec::new());
+            for _ in 0..400 {
+                f.tick(&none, &mut rng, &mut ev);
+                if f.state & ENEMY_TURN != 0 || f.held {
+                    break;
+                }
+            }
+            assert!(!f.held && f.state & ENEMY_TURN != 0, "status {st:#x}");
+            f
+        };
+        // Freeze ends during the lost turn; a sleeper regains an eighth of its life.
+        assert_eq!(run(FREEZE).places[0].unit.bad_status, 0);
+        assert_eq!(run(SLEEP).places[0].unit.hp, 62);
+    }
+
+    #[test]
+    fn poison_takes_an_eighth_after_acting() {
+        let mut f = fight(100, 40);
+        f.places[0].unit.bad_status = POISON;
+        let mut ev = Vec::new();
+        f.actions.push(Action::default());
+        f.actions[0].times[0].hp = 100;
+        f.actions[0].times[4].hp = 40;
+        f.poison(0);
+        assert_eq!(f.actions[0].times[0].hp, 88);
+        f.packets_tick(&mut ev);
+        assert_eq!(f.places[0].unit.hp, 88);
     }
 
     #[test]

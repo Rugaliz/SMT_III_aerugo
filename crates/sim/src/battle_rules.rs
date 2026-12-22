@@ -21,9 +21,11 @@ const PLAYER_PLACES: usize = 4;
 pub const SHOCK: u16 = 0x1;
 pub const FREEZE: u16 = 0x2;
 pub const SLEEP: u16 = 0x4;
+pub const PANIC: u16 = 0x8;
 pub const BIND: u16 = 0x10;
 pub const CLOSE: u16 = 0x20;
 pub const POISON: u16 = 0x40;
+pub const CHARM: u16 = 0x80;
 pub const PARALYZE: u16 = 0x100;
 pub const FLY: u16 = 0x200;
 pub const STONE: u16 = 0x400;
@@ -110,6 +112,8 @@ pub const DRAIN: u32 = 0x40000;
 pub const WEAK: u32 = 0x8000_0000;
 /// The bits that block a repelled action on its user.
 const BLOCKS: u32 = NULL | REPEL | DRAIN;
+/// Affinity bit: statuses of this attribute never take.
+const STATUS_PROOF: u32 = 0x10_0000;
 
 /// Affinity rows: petrified units, flying units; downloadable rows (not ported).
 const STONE_ROW: usize = 0xF6;
@@ -828,6 +832,8 @@ pub struct TargetResult {
     pub hp: i32,
     /// The taker fell (life 0 and able to fall): later hits did not run.
     pub falls: bool,
+    /// The status its last hit puts on the taker (0: none).
+    pub status: u16,
     /// The press-turn value and kind (see `set_press`), none for skills with their own handling.
     pub press: Option<(f32, Outcome)>,
     /// The user's charge is used up (physical skills).
@@ -860,6 +866,7 @@ pub fn strike_target(
         blocked: false,
         hp: d.hp,
         falls: false,
+        status: 0,
         press: press_for(hit, Strike::Normal, friends(s.place, d.place)),
         charge_used: r.is_some_and(|r| r.kind == PHYSICAL),
         clears_guard: None,
@@ -875,8 +882,9 @@ pub fn strike_target(
     }
     let (Some(r), Hit::Hit | Hit::Repel | Hit::Drain | Hit::Null) = (r, hit) else { return out };
     let mut rate = affinity_rate(b, skill, s, d) * kept;
-    if matches!(r.ailment_kind, 1 | 3) || (r.ailment_kind == 2 && r.ailment_level != 0xFF) {
-        log::warn!("skill {skill}: ailment rolls are not ported");
+    let mut st = ailment_roll(b, skill, d, rate, rng);
+    if r.ailment_kind == 2 && r.ailment_level != 0xFF {
+        log::warn!("skill {skill}: rolls that cure ailments are not ported");
     }
     out.strike = critical_roll(b, skill, s, d, rng);
     if out.strike.strike == Strike::Critical {
@@ -886,9 +894,19 @@ pub fn strike_target(
     let taker = if hit == Hit::Repel {
         out.taker = Taker::User;
         out.blocked = affinity(b, -1, s, attr) & BLOCKS != 0;
+        let own = match status_attr(st, b.difficulty) {
+            _ if st == 0 => 0,
+            a => affinity(b, skill as i32, s, a),
+        };
+        if out.blocked || own & (BLOCKS | STATUS_PROOF) != 0 {
+            st = 0;
+        }
         s
     } else {
         out.blocked = hit == Hit::Null;
+        if hit != Hit::Hit {
+            st = 0;
+        }
         d
     };
     out.hp = taker.hp;
@@ -900,6 +918,9 @@ pub fn strike_target(
         log::warn!("skill {skill}: magic damage of kind {} and its draws are not ported", r.mp_kind);
     }
     let step = f32::from(r.kept) / 100.0;
+    if hits > 0 {
+        out.status = st;
+    }
     for _ in 0..hits {
         let dmg = hp_damage(b, skill, s, taker, rate, count, false, rng);
         let _ = hp_damage(b, skill, s, taker, rate, count, true, rng);
@@ -921,6 +942,80 @@ pub fn strike_target(
         }
     }
     out
+}
+
+/// The affinity a status answers to (none: only the skill's own).
+fn status_attr(st: u16, difficulty: i32) -> i32 {
+    match st {
+        SHOCK => 3,
+        FREEZE => 2,
+        SLEEP | PANIC | CHARM => 10,
+        BIND | PARALYZE => 9,
+        CLOSE | POISON => 8,
+        STONE => 7,
+        0x1000 | 0x2000 | 0x4000 if difficulty != HARDEST => 5,
+        _ => -1,
+    }
+}
+
+/// The status skill `skill` puts on `d` at the affinity rate `rate` (0: none). Draws: which of its statuses (skills
+/// with several), then the roll, unless the skill always succeeds. A status only takes the place of a lesser one.
+pub fn ailment_roll(b: &Battle, skill: usize, d: &Fighter, rate: f32, rng: &mut Rng) -> u16 {
+    let Some(r) = rule(skill).filter(|r| matches!(r.ailment_kind, 1 | 3)) else { return 0 };
+    let mut st = r.ailments & 0x7FFF;
+    if r.ailment_kind == 3 {
+        let bits: Vec<u16> = (0..14).map(|i| 1 << i).filter(|i| st & i != 0).collect();
+        st = bits[rng.below(bits.len() as u32) as usize];
+    }
+    let a = affinity(b, skill as i32, d, status_attr(st, b.difficulty));
+    if a & (BLOCKS | STATUS_PROOF) != 0 {
+        return 0;
+    }
+    let rate = if st == DEAD { rate } else { (a & 0xFFFF) as f32 / 100.0 };
+    if r.ailment_level != 0xFF {
+        let mut chance = f32::from(r.ailment_level) / 100.0 * rate * 100.0;
+        if !enemy(d.unit) {
+            let hero = d.unit.flag & HERO != 0;
+            chance *= match (b.difficulty, st == DEAD, hero) {
+                (EASIEST, true, true) => 0.25,
+                (EASIEST, ..) | (NORMAL, true, true) => 0.5,
+                (NORMAL, ..) => 0.7,
+                (2 | HARDEST, true, true) => 1.3,
+                (2 | HARDEST, true, false) => 1.5,
+                _ => 1.0,
+            };
+        }
+        if chance <= rng.below(100) as f32 {
+            return 0;
+        }
+    }
+    if status(d.unit) < st { st } else { 0 }
+}
+
+/// Put a status on a unit, over a lesser one.
+pub fn set_status(u: &mut Unit, st: u16) {
+    if status(u) < st {
+        u.bad_status = u.bad_status & !STATUS_KIND | st & STATUS_KIND;
+    }
+}
+
+/// Whether a unit's status ends with its side's turn: shock and freeze always, sleep, panic, bind and charm by a
+/// roll (drawn only for them), others never.
+pub fn status_wears_off(u: &Unit, rng: &mut Rng) -> bool {
+    if u.flag & 1 == 0 {
+        return false;
+    }
+    let base = match status(u) {
+        SHOCK | FREEZE => return true,
+        SLEEP => 20.0,
+        PANIC | BIND => 30.0,
+        CHARM => 40.0,
+        _ => return false,
+    };
+    // Luck against the level, as in the game's first release (the later one reads another stat by mistake).
+    let per = (i32::from(u.level) + 20) / 5;
+    let chance = (base * (party::stat(u, LUCK) as f32 / per as f32)) as i32;
+    (rng.below(100) as i32) < chance
 }
 
 /// The rate the next target of a skill starts at (the skill keeps a percent of its power per target).
@@ -1353,5 +1448,46 @@ mod tests {
         assert_eq!(can_use(&u, DEADLY_FURY), Usable::NotEnoughHp);
         let e = unit(ENEMY | 1, 10, 0, 0, 0, 0);
         assert_eq!(skill_cost(&e, DEADLY_FURY), (0, 0));
+    }
+
+    #[test]
+    fn a_stronger_status_replaces_a_lesser_one_only() {
+        let mut u = Unit { flag: 1, bad_status: SLEEP, ..Unit::default() };
+        set_status(&mut u, SHOCK);
+        assert_eq!(u.bad_status, SLEEP);
+        set_status(&mut u, POISON);
+        assert_eq!(u.bad_status, POISON);
+    }
+
+    #[test]
+    fn shock_ends_without_a_roll_and_poison_never_does() {
+        let mut rng = Rng::seeded(3);
+        let mut same = Rng::seeded(3);
+        let mut u = Unit { flag: 1, level: 30, bad_status: SHOCK, ..Unit::default() };
+        assert!(status_wears_off(&u, &mut rng));
+        u.bad_status = POISON;
+        assert!(!status_wears_off(&u, &mut rng));
+        assert_eq!(rng.below(1000), same.below(1000));
+        // Sleep at level 30: 20 percent for every 10 points of luck; strength does not matter.
+        u.bad_status = SLEEP;
+        u.stats = [40, 0, 5, 5, 5, 20];
+        let n = (0..2000).filter(|_| status_wears_off(&u, &mut rng)).count();
+        assert!((720..880).contains(&n), "{n} of 2000");
+    }
+
+    #[test]
+    fn an_ailment_rolls_its_level() {
+        // Skill 0x37 mutes: its level is the share of tries that take on a plain target.
+        let skill = 55;
+        let level = f64::from(rule(skill).unwrap().ailment_level);
+        let b = Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1 };
+        let u = Unit { flag: 1, id: 61, hp: 40, max_hp: 40, level: 10, ..Unit::default() };
+        let mut d = Fighter::new(0, &u, None, 2);
+        d.affinities = [100; 16];
+        let mut rng = Rng::seeded(9);
+        let n = (0..2000).filter(|_| ailment_roll(&b, skill, &d, 1.0, &mut rng) == CLOSE).count();
+        assert!((n as f64 / 20.0 - level).abs() < 5.0, "{n} of 2000 at level {level}");
+        d.affinities = [100 | STATUS_PROOF; 16];
+        assert_eq!(ailment_roll(&b, skill, &d, 1.0, &mut rng), 0);
     }
 }

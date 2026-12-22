@@ -633,6 +633,8 @@ pub struct Unit {
     doing: Doing,
     /// A script has set its motion since the last look.
     scripted: bool,
+    /// Its motion stands still (a unit shocked, frozen or bound).
+    stopped: bool,
     /// While the player controls it.
     pub controlled: Option<Controlled>,
     /// Its own light, in place of the scene's.
@@ -758,6 +760,8 @@ pub struct FieldModel {
 
 /// What shows the scene.
 pub trait SceneView {
+    /// Stop a unit's motion where it is, or let it run.
+    fn stop_motion(&mut self, _id: i32, _stopped: bool) {}
     /// Load and show the field's model.
     fn show_field(&mut self, field: &FieldModel);
     fn hide_field(&mut self);
@@ -1496,7 +1500,15 @@ impl SceneState {
             };
             u.start = Some(MotionStart { motion, blend: before + smooth });
             u.scripted = true;
+            u.stopped = false;
             u.doing = Doing::Motion(0);
+        }
+    }
+
+    /// The unit's motion stops where it is, until its next motion starts.
+    pub fn stop_motion(&mut self, unit: i32) {
+        if let Some(u) = self.unit_mut(unit) {
+            u.stopped = true;
         }
     }
 
@@ -2230,6 +2242,10 @@ impl Unit {
         if self.controlled.is_some() || self.posed {
             return;
         }
+        view.stop_motion(self.id, self.stopped);
+        if self.stopped {
+            return;
+        }
         match &mut self.doing {
             Doing::Walk { to, step, turn } => {
                 let (to, step, turn) = (*to, *step, *turn);
@@ -2654,6 +2670,7 @@ fn place_model(
         wait_blend: WAIT_SMOOTH,
         doing: Doing::Rest,
         scripted: false,
+        stopped: false,
         controlled: None,
         light: None,
         own_colors: false,
@@ -2845,6 +2862,7 @@ mod tests {
             wait_blend: WAIT_SMOOTH,
             doing: Doing::Rest,
             scripted: false,
+            stopped: false,
             controlled: None,
             light: None,
             own_colors: false,
