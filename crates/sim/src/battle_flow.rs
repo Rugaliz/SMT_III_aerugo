@@ -205,6 +205,7 @@ const SWEEP: f32 = 600.0;
 const SIDES: f32 = 800.0;
 /// Swaps that shuffle the targets of skills reaching them in a random order.
 const SHUFFLES: u32 = 32;
+const FOG_BREATH: usize = 0xCC;
 /// Ticks later each further target is reached, by a skill's order.
 const ORDER_GAPS: [i32; 16] = [0, 5, 8, 10, 1, 5, 8, 10, 1, 5, 8, 10, 1, 5, 8, 10];
 /// How long numbers and words stay.
@@ -637,6 +638,31 @@ fn fighter<'a>(
     difficulty: i32,
 ) -> Fighter<'a> {
     Fighter { counters: p.counters, bits: p.flag, hp, ..Fighter::new(i, u, magatama, difficulty) }
+}
+
+/// The targets a skill that strikes at random hits, in the order they are first picked, and how often each: never the
+/// same twice in a row while there is another, and a pick past a target's share is lost.
+fn random_targets(from: &[usize], hits: u32, rng: &mut Rng) -> Vec<(usize, u32)> {
+    let mut list: Vec<(usize, u32)> = Vec::new();
+    let n = from.len() as u32;
+    if n == 0 {
+        return list;
+    }
+    let most = n + rng.below(2);
+    let mut last = None;
+    for _ in 0..hits {
+        let mut d = from[rng.below(n) as usize];
+        while n > 1 && last == Some(d) {
+            d = from[rng.below(n) as usize];
+        }
+        last = Some(d);
+        match list.iter_mut().find(|t| t.0 == d) {
+            Some(t) if t.1 < most => t.1 += 1,
+            Some(_) => {}
+            None => list.push((d, 1)),
+        }
+    }
+    list
 }
 
 fn tl_set(t: &mut Times, start: i32, lock: i32, end: i32) {
@@ -1657,7 +1683,14 @@ impl Fight {
                     && !(t.hp == 0 && battle_rules::can_fall(0, &self.places[i].unit))
             })
             .collect();
-        match look.order {
+        // Fog Breath reaches its targets the other way round from the enemies' side.
+        let order = match look.order {
+            o @ 4..=7 if skill == FOG_BREATH && self.state & ENEMY_TURN != 0 => o + 4,
+            o @ 8..=11 if skill == FOG_BREATH && self.state & ENEMY_TURN != 0 => o - 4,
+            o => o,
+        };
+        match order {
+            _ if look.random => {}
             8..=11 => list.reverse(),
             12..=15 if list.len() > 1 => {
                 for _ in 0..SHUFFLES {
@@ -1668,12 +1701,17 @@ impl Fight {
             }
             _ => {}
         }
+        let list: Vec<(usize, u32)> = if look.random {
+            random_targets(&list, count, rng)
+        } else {
+            list.into_iter().map(|d| (d, count)).collect()
+        };
         let magatama = (self.setup.magatama != 0).then_some(usize::from(self.setup.magatama));
         let mut outcome = Outcome::Normal;
         let mut kept = 1.0;
         let mut last = 0;
         let mut on_user = false;
-        for &d in &list {
+        for &(d, count) in &list {
             let start = base.max(self.actions[k].times[d].lock);
             let (su, du) = (self.places[actor].unit.clone(), self.places[d].unit.clone());
             let times = self.actions[k].times;
@@ -1895,7 +1933,7 @@ impl Fight {
         if !ails && r.ailment_kind != 0 || r.mp_kind != 0 || r.program != 0 {
             return Err("more than damage");
         }
-        if look.random || matches!(s, 0x9E | 0x9F) || usize::from(look.order) >= ORDER_GAPS.len() {
+        if matches!(s, 0x9E | 0x9F) || usize::from(look.order) >= ORDER_GAPS.len() {
             return Err("its own choice of targets");
         }
         if r.cost_kind == 1 && r.flag & GIVES_LIFE != 0 {
@@ -2633,6 +2671,21 @@ mod tests {
         assert!(!f.packets.iter().any(|p| p.kind == K_HIT_EFFECT), "no plain hit effect");
         assert!(f.packets.iter().any(|p| p.kind == K_SKILL_SE && p.b == 1));
         assert!(!f.held);
+    }
+
+    #[test]
+    fn random_strikes_spread_over_the_targets() {
+        for seed in 0..200 {
+            let l = random_targets(&[0, 1, 3], 5, &mut Rng::seeded(seed));
+            // Five picks, none twice in a row: at least two targets, at most three hits on one.
+            assert!(
+                l.len() >= 2 && l.iter().map(|t| t.1).sum::<u32>() == 5 && l.iter().all(|t| t.1 <= 3),
+                "{l:?}"
+            );
+            // A lone target takes one hit or two, whatever the skill's count.
+            let l = random_targets(&[2], 5, &mut Rng::seeded(seed));
+            assert!(l.len() == 1 && l[0].0 == 2 && (1..=2).contains(&l[0].1), "{l:?}");
+        }
     }
 
     #[test]
