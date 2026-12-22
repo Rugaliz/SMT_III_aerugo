@@ -2,16 +2,18 @@
 //! ending), each action's steps (choosing, getting ready, striking, waiting out what it set off), the timed effects
 //! actions leave behind (life taken, icons used up, units falling and leaving), and the way out (won or escaped).
 //!
-//! Ported: the attack, pass and escape of the player's units, enemies choosing by their tables, attacks, falling,
+//! Ported: the attack, pass and escape of the player's units, enemies choosing by their tables, attacks, enemies' damage skills, falling,
 //! the camera's shot changes as far as they move units, winning and escaping. The battle holds with a log line where
-//! it needs what is not ported yet (enemy skills and other actions, statuses, death scripts, game over).
+//! it needs what is not ported yet (other enemy skills and actions, statuses, death scripts, game over).
 
 use crate::battle_ai::{self, Choice, Place, Situation};
 use crate::battle_menu::{self, Menu, Pad, Targets};
 use crate::battle_rule_tables::{DEMON_RULES, SPECIAL_VALUES};
 use crate::battle_rules::{self, Fighter, Hit, Strike, Taker};
+use crate::battle_skill_looks::{MOTION_KINDS, SKILL_LOOKS, SKILL_MOTIONS};
 use crate::battle_turns::{Outcome, Press, Waiting, order};
 use crate::devil_ai_tables::{DEVIL_AI, ENEMY_FORMATS};
+use crate::effect_files::CutTimes;
 use crate::encounter_tables::{ENCOUNTERS, PACKS};
 use crate::global::Unit;
 use crate::party;
@@ -93,10 +95,10 @@ const READY_AFTER: u8 = 0x12;
 
 /// Commands: attack, skill, escape, pass.
 const C_ATTACK: i32 = 0;
+const C_SKILL: i32 = 1;
 const C_ESCAPE: i32 = 2;
 const C_PASS: i32 = 3;
 /// The attack's motion kind (in a unit's motion table) and the skill that makes it hit everyone.
-const ATTACK_MOTION: i32 = 3;
 const ATTACK_ALL: i32 = 0x130;
 /// The flee script, the skill that makes escapes likelier (its special value row), and the one that makes back
 /// attacks rarer.
@@ -125,6 +127,39 @@ const K_VOICE: u8 = 0x24;
 const K_FORM_BITS: u8 = 0x2C;
 const K_MOTION: u8 = 0x37;
 const K_EFFECT_END: u8 = 0x3A;
+const K_EVADE: u8 = 0xD;
+const K_SKILL_EFFECT: u8 = 0;
+const K_TARGET_EFFECT: u8 = 0x15;
+const K_LET_GO: u8 = 0x21;
+/// Packets of the port's own numbering: magic paid, and a skill's named sound (its value: 0 start, 1 target).
+const K_MP: u8 = 0xF0;
+const K_SKILL_SE: u8 = 0xF1;
+/// The words over a unit: missed, blocked.
+const WORD_MISS: i32 = 3;
+const WORD_BLOCK: i32 = 4;
+/// Ticks an evading or missed target is locked and done after, and the sound of evading.
+const MISS_LOCK: i32 = 10;
+const MISS_END: i32 = 20;
+const SE_EVADE: i32 = 0x10010;
+/// The camera shots of a skill's effect: on its user, on a target.
+const SHOT_USER_CUT: u8 = 8;
+const SHOT_TARGET_CUT: u8 = 9;
+/// Ticks between two hits of a skill on one target, at least; the share (percent) of the action after which a motion
+/// that is held until then is let go of; the turn speeds of a skill aimed from the spot.
+const SKILL_GAP: i32 = 10;
+const LET_GO_PERCENT: i32 = 60;
+const AIM_SPEED: i32 = 25;
+/// Skill flag: its cost is all of its user's life.
+const GIVES_LIFE: u16 = 8;
+/// Cosine of the angle (70 degrees) past which a unit aiming from the spot turns another way.
+const AIM_WIDE: f32 = 0.342_020_14;
+/// How far from the middle a unit striking a whole side stands: this less half the distance between the sides.
+const SWEEP: f32 = 600.0;
+const SIDES: f32 = 800.0;
+/// Swaps that shuffle the targets of skills reaching them in a random order.
+const SHUFFLES: u32 = 32;
+/// Ticks later each further target is reached, by a skill's order.
+const ORDER_GAPS: [i32; 16] = [0, 5, 8, 10, 1, 5, 8, 10, 1, 5, 8, 10, 1, 5, 8, 10];
 /// How long numbers and words stay.
 const NUMBER_TICKS: i32 = 45;
 /// Sounds: a hit, a critical hit, a fall (and the escape).
@@ -187,8 +222,9 @@ const TURN_DONE: f32 = 0.9998;
 /// The steps a status keeps a unit in, and a talk's result.
 const BAD: u8 = 4;
 const NEGO_RESULT: u8 = 10;
-/// The skill colour's end (it ends the skill's shot) and how long the plain hit's effect lasts.
+/// The skill colour's end (it ends the skill's shot).
 const K_SKILL_COLOUR_OFF: u8 = 0xE;
+/// How long a hit's effect lasts. A critical hit's is taken from the game's first release.
 const HIT_EFFECT_TICKS: i32 = 0x14;
 /// The share of the effects' end the attacker stays locked for.
 const ATTACKER_LOCK_SHARE: f32 = 0.8;
@@ -211,6 +247,10 @@ pub enum Event {
     Se(i32),
     /// Start a motion of a place's unit (mode 0 once then waiting, 1 looping, 3 held).
     Motion { place: usize, motion: i32, mode: i32 },
+    /// A place's held motion is let go of.
+    Release(usize),
+    /// Play the sound effect of this name.
+    SeNamed(&'static str),
     /// A place's unit leaves the battle.
     Hide(usize),
     /// The screen fades out to white over these ticks.
@@ -385,6 +425,8 @@ pub struct Fight {
     targets_new: bool,
     talk_checks_logged: bool,
     shot: Shots,
+    /// The effect timings of the skills the enemies know.
+    cuts: std::collections::BTreeMap<usize, CutTimes>,
 }
 
 /// The camera's shot state as far as units are concerned: the shot, the one asked for, the ticks until the attacked
@@ -1175,15 +1217,29 @@ impl Fight {
                 }
             }
             READY => {
-                if a.seqcnt == 0 {
-                    self.actions[k].seqcnt = 5;
+                // A skill's sounds and effect are readied a step a tick.
+                if a.seqcnt < 5 {
+                    let look =
+                        (a.command == C_SKILL).then(|| SKILL_LOOKS[a.index as usize]).filter(|l| l.effect);
+                    self.actions[k].seqcnt = match (a.seqcnt, look) {
+                        (0, Some(l)) => {
+                            if l.sound.is_some() {
+                                1
+                            } else {
+                                3
+                            }
+                        }
+                        (1, _) => 2,
+                        (2, _) => 3,
+                        _ => 5,
+                    };
                     return false;
                 }
                 if a.timer != 0 && a.seqtime < a.timer {
                     return false;
                 }
                 let next = match a.command {
-                    C_ATTACK => SKILL,
+                    C_ATTACK | C_SKILL => SKILL,
                     C_ESCAPE => ESCAPE,
                     _ => WAIT,
                 };
@@ -1281,12 +1337,12 @@ impl Fight {
             }
             AI | AISCR => {
                 let Some(c) = self.enemy_choice(actor, rng) else { return };
-                if !matches!(c.command, C_ATTACK | C_PASS) {
-                    let what = match c.command {
-                        1 => format!("enemy skill {:#x}", c.index),
-                        n => format!("enemy command {n}"),
-                    };
-                    return self.hold(&what);
+                if c.command == C_SKILL {
+                    if let Err(why) = self.skill_ported(actor, &c) {
+                        return self.hold(&format!("enemy skill {:#x} ({why})", c.index));
+                    }
+                } else if !matches!(c.command, C_ATTACK | C_PASS) {
+                    return self.hold(&format!("enemy command {}", c.command));
                 }
                 let a = &mut self.actions[k];
                 (a.command, a.index, a.select) = (c.command, c.index, c.select);
@@ -1374,7 +1430,8 @@ impl Fight {
         }
         self.actions[k].times = times;
         self.actions[k].timer = 0;
-        if command != C_ATTACK {
+        let skill = if command == C_SKILL { self.actions[k].index as usize } else { 0 };
+        if !matches!(command, C_ATTACK | C_SKILL) {
             log::debug!("battle: place {actor} {}", if command == C_PASS { "passes" } else { "retreats" });
             if command == C_PASS {
                 self.shot(SHOT_COMMAND_BAD);
@@ -1387,20 +1444,39 @@ impl Fight {
         if select == 0 {
             log::debug!("battle: place {actor} attacks with no target");
         }
-        let v = self.forms[actor].visual.unwrap_or(crate::unit_visuals::HERO);
-        let m = v.attack;
+        let Some(m) = self.skill_motion(actor, skill) else { return self.hold("a skill's motion") };
         self.add(0, 0, K_FORM_BITS, id, actor, 0, F_HIT as i32);
         self.forms[actor].stat &= !F_STAY;
         self.forms[actor].motion_end = m.end_kind;
-        let p = self.add(0, 0, K_MOTION, id, actor, ATTACK_MOTION, i32::from(m.end_kind));
+        let p = self.add(0, 0, K_MOTION, id, actor, i32::from(m.no), i32::from(m.end_kind));
         self.packets[p].f = 1.0;
         let speed = m.speed;
         self.actions[k].timer = (f32::from(m.act_frame) / speed) as u32;
-        log::debug!("battle: place {actor} attacks, blow after {} ticks", self.actions[k].timer);
+        log::debug!(
+            "battle: place {actor} uses skill {skill:#x}, blow after {} ticks",
+            self.actions[k].timer
+        );
+        if skill != 0 {
+            let (hp, mp) = battle_rules::skill_cost(&self.places[actor].unit, skill);
+            if hp != 0 {
+                self.add(1, 0, K_HP, id, actor, -hp, 0);
+                let t = &mut self.actions[k].times[actor];
+                t.hp = (t.hp - hp).max(0);
+            }
+            if mp != 0 {
+                self.add(1, 0, K_MP, id, actor, -mp, 0);
+            }
+        }
         // The skill's shot: the last one ends, the attack's starts.
         self.shot(SHOT_SKILL_END);
-        self.shot(SHOT_ATTACK);
-        self.move_to(id, actor, select, m.move_kind, v.attack.reach);
+        self.shot(if skill == 0 { SHOT_ATTACK } else { SHOT_SKILL_START });
+        match m.move_kind {
+            1 => self.aim(id, actor, select),
+            2 if skill != 0 && battle_rules::rule(skill).is_some_and(|r| r.target_kind != 0) => {
+                self.move_before_side(id, actor, select);
+            }
+            n => self.move_to(id, actor, select, n, m.reach),
+        }
         let other = if actor < 4 { ENEMY } else { PLAYER };
         for i in other {
             if select & 1 << i != 0 && self.alive(i) {
@@ -1453,15 +1529,35 @@ impl Fight {
             state: 0,
             encounter: self.setup.encounter,
         };
-        tl_set(&mut self.actions[k].times[actor], 0, ATTACKER_TICKS, ATTACKER_TICKS);
+        let skill = if self.actions[k].command == C_SKILL { self.actions[k].index as usize } else { 0 };
+        let look = SKILL_LOOKS[skill];
+        let cut = if look.effect { self.cuts.get(&skill).copied() } else { None };
+        // The base frame: the end of the effect on the user.
+        let mut base = cut.map_or(0, |c| c.length[0]);
+        let own = cut.map_or(ATTACKER_TICKS, |c| c.length[0]);
+        tl_set(&mut self.actions[k].times[actor], 0, own, own);
         let hero = self.hero(actor);
         let fmt = ENEMY_FORMATS.get(usize::from(self.places[actor].unit.id)).copied();
-        let count = if hero { 1 } else { fmt.map_or(1, |f| u32::from(f.attack_hits)) };
-        if let Some(attr) = fmt.map(|f| f.attack_attr).filter(|&a| !hero && a != 0) {
+        let count = if skill != 0 {
+            let r = battle_rules::rule(skill).expect("a ported skill");
+            let (least, most) = (u32::from(r.hits_min), u32::from(r.hits_max));
+            least + if most > least { rng.below(most - least + 1) } else { 0 }
+        } else if hero {
+            1
+        } else {
+            fmt.map_or(1, |f| u32::from(f.attack_hits))
+        };
+        if let Some(attr) = fmt.map(|f| f.attack_attr).filter(|&a| skill == 0 && !hero && a != 0) {
             return self.hold(&format!("an attack of attribute {attr}"));
         }
-        let gap = if hero { HERO_GAP } else { fmt.map_or(0, |f| i32::from(f.attack_gap)) };
-        let list: Vec<usize> = (0..PLACES)
+        let gap = if skill != 0 {
+            SKILL_GAP
+        } else if hero {
+            HERO_GAP
+        } else {
+            fmt.map_or(0, |f| i32::from(f.attack_gap))
+        };
+        let mut list: Vec<usize> = (0..PLACES)
             .filter(|&i| select & 1 << i != 0)
             .filter(|&i| {
                 let t = self.actions[k].times[i];
@@ -1469,31 +1565,64 @@ impl Fight {
                     && !(t.hp == 0 && battle_rules::can_fall(0, &self.places[i].unit))
             })
             .collect();
+        match look.order {
+            8..=11 => list.reverse(),
+            12..=15 if list.len() > 1 => {
+                for _ in 0..SHUFFLES {
+                    let n = list.len() as u32;
+                    let (a, b) = (rng.below(n) as usize, rng.below(n) as usize);
+                    list.swap(a, b);
+                }
+            }
+            _ => {}
+        }
         let magatama = (self.setup.magatama != 0).then_some(usize::from(self.setup.magatama));
         let mut outcome = Outcome::Normal;
         let mut kept = 1.0;
         let mut last = 0;
-        let mut frame = 0;
+        let mut on_user = false;
         for &d in &list {
-            frame = frame.max(self.actions[k].times[d].lock);
-            last = frame;
-            self.add(frame, 0, K_FORM_BITS, id, d, 0, F_HIT as i32);
+            let start = base.max(self.actions[k].times[d].lock);
             let (su, du) = (self.places[actor].unit.clone(), self.places[d].unit.clone());
             let times = self.actions[k].times;
             let dif = self.setup.difficulty;
             let s = fighter(actor, &su, times[actor].hp, &self.places[actor], magatama, dif);
             let t = fighter(d, &du, times[d].hp, &self.places[d], magatama, dif);
-            let r = battle_rules::strike_target(&rules, 0, &s, &t, count, kept, rng);
+            let r = battle_rules::strike_target(&rules, skill, &s, &t, count, kept, rng);
+            // The effect on the target: it reacts part of the way through (not when it sends the skill back or drains it).
+            let shown = cut.filter(|_| !matches!(r.hit, Hit::Repel | Hit::Drain));
+            let mut frame = start;
+            if let Some(c) = shown {
+                tl_set(&mut self.actions[k].times[d], start, 0, c.length[1] + 1);
+                frame += c.react[1];
+            }
+            last = frame;
+            base += ORDER_GAPS[usize::from(look.order)];
+            on_user |= !matches!(r.hit, Hit::Repel | Hit::Drain);
+            self.add(frame, 0, K_FORM_BITS, id, d, 0, F_HIT as i32);
             if let Some((_, o)) = r.press {
                 battle_rules::raise_outcome(&mut outcome, o);
             }
-            kept = battle_rules::next_target_rate(kept, battle_rules::rule(0).expect("the attack's rules"));
-            match r.hit {
-                Hit::Hit | Hit::Repel | Hit::Drain | Hit::Null => {}
-                h => {
-                    log::debug!("battle: place {d} {h:?} (its display is not ported)");
-                    continue;
+            kept = battle_rules::next_target_rate(kept, battle_rules::rule(skill).expect("a ported skill"));
+            if let Some(c) = shown {
+                self.add(start, c.length[1], K_TARGET_EFFECT, id, d, skill as i32, 0);
+                self.add_skill_se(start, id, d, skill, true);
+            }
+            if r.charge_used {
+                self.places[actor].counters[battle_rules::CHARGE] = 0;
+            }
+            if let Some(g) = r.clears_guard {
+                self.places[d].counters[g] = 0;
+            }
+            if matches!(r.hit, Hit::Evaded | Hit::Missed) {
+                if r.hit == Hit::Evaded {
+                    self.add(frame, 0, K_EVADE, id, d, 0, 0);
+                    self.add_se(frame, id, d, SE_EVADE);
+                } else {
+                    self.add(frame, NUMBER_TICKS, K_WORD, id, d, WORD_MISS, 0);
                 }
+                tl_set(&mut self.actions[k].times[d], frame, MISS_LOCK, MISS_END);
+                continue;
             }
             let taker = if r.taker == Taker::User { actor } else { d };
             let critical = r.strike.strike == Strike::Critical;
@@ -1503,7 +1632,7 @@ impl Fight {
                 log::debug!("battle: place {d} drains {}", r.healed);
             }
             if r.blocked {
-                log::debug!("battle: place {taker} blocks (its word is not ported)");
+                self.add(frame, NUMBER_TICKS, K_WORD, id, taker, WORD_BLOCK, 0);
             }
             let mut f = frame;
             for &dmg in &r.damage {
@@ -1515,17 +1644,16 @@ impl Fight {
                 } else {
                     self.add(f, 0, K_HURT, id, taker, 0, 0);
                 }
-                if critical {
-                    return self.hold("the critical hit's effect (its length)");
+                if !look.effect {
+                    self.add(f, HIT_EFFECT_TICKS, K_HIT_EFFECT, id, taker, i32::from(critical), 0);
                 }
-                self.add(f, HIT_EFFECT_TICKS, K_HIT_EFFECT, id, taker, 0, 0);
                 self.add(f + anime + 1, NUMBER_TICKS, K_NUMBER, id, taker, dmg, 0);
                 self.add(f, 0, K_HP, id, taker, -dmg, 0);
                 if r.strike.strike != Strike::Normal {
                     self.add(f + anime + 1, NUMBER_TICKS, K_WORD, id, taker, 0, 0);
                 }
                 let se = if critical && r.hit == Hit::Hit { SE_CRITICAL } else { SE_HIT };
-                if r.hit != Hit::Drain {
+                if r.hit == Hit::Repel || (!look.effect && r.hit != Hit::Drain) {
                     self.add_se(f, id, taker, se);
                 }
                 let l = if dead { FALL_TICKS } else { HIT_LEAST.max(gap) };
@@ -1552,6 +1680,136 @@ impl Fight {
             t.lock = lock;
         }
         self.add(e, 0, K_SKILL_COLOUR_OFF, id, actor, 0, 0);
+        if cut.is_some() {
+            if on_user {
+                self.add(0, e, K_SKILL_EFFECT, id, actor, skill as i32, 0);
+                self.add_skill_se(0, id, actor, skill, false);
+            } else {
+                self.shot(SHOT_USER_CUT);
+            }
+        }
+        if self.forms[actor].motion_end == 1 {
+            self.add(e * LET_GO_PERCENT / 100, 0, K_LET_GO, id, actor, 0, 0);
+        }
+    }
+
+    fn add_skill_se(&mut self, start: i32, id: u32, place: usize, skill: usize, target: bool) {
+        let which = i32::from(target);
+        let dup = self.packets.iter().any(|p| {
+            p.kind == K_SKILL_SE
+                && p.start > start - SE_WINDOW
+                && p.start <= start
+                && (p.a, p.b) == (skill as i32, which)
+        });
+        let look = SKILL_LOOKS[skill];
+        if !dup && (if target { look.target_sound } else { look.sound }).is_some() {
+            self.add(start, 0, K_SKILL_SE, id, place, skill as i32, which);
+        }
+    }
+
+    /// The motion place `actor`'s unit makes for a skill (0: its attack).
+    fn skill_motion(&self, actor: usize, skill: usize) -> Option<crate::unit_visuals::Motion> {
+        if skill == 0 {
+            return Some(self.forms[actor].visual.unwrap_or(crate::unit_visuals::HERO).attack);
+        }
+        let kind = MOTION_KINDS.iter().position(|&k| k == SKILL_LOOKS[skill].motion)?;
+        SKILL_MOTIONS.get(usize::from(self.places[actor].unit.id)).map(|m| m[kind])
+    }
+
+    /// The skills the enemies may choose, for their effect timings.
+    pub fn enemy_skills(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = ENEMY
+            .filter(|&i| self.alive(i))
+            .filter_map(|i| DEVIL_AI.get(usize::from(self.places[i].unit.id)))
+            .flat_map(|ai| ai.rows.iter().flatten())
+            .filter(|r| r.0 != 0)
+            .map(|r| usize::from(r.1))
+            .filter(|&s| SKILL_LOOKS.get(s).is_some_and(|l| l.effect))
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    pub fn set_cut(&mut self, skill: usize, times: CutTimes) {
+        self.cuts.insert(skill, times);
+    }
+
+    /// Whether an enemy's choice of a skill is ported: skills that only do damage, with a known effect, motion and move.
+    fn skill_ported(&self, actor: usize, c: &Choice) -> Result<(), &'static str> {
+        let s = usize::try_from(c.index).unwrap_or(usize::MAX);
+        let (Some(r), Some(look)) = (battle_rules::rule(s), SKILL_LOOKS.get(s)) else {
+            return Err("unknown");
+        };
+        if r.kind > 1 || !matches!(r.hp_kind, 1 | 0xC | 0xE) {
+            return Err("not plain damage");
+        }
+        if r.ailment_kind != 0 || r.mp_kind != 0 || look.support != 0 || r.program != 0 {
+            return Err("more than damage");
+        }
+        if look.random || matches!(s, 0x9E | 0x9F) || usize::from(look.order) >= ORDER_GAPS.len() {
+            return Err("its own choice of targets");
+        }
+        if r.cost_kind == 1 && r.flag & GIVES_LIFE != 0 {
+            return Err("its user's life as the cost");
+        }
+        if look.effect && !self.cuts.contains_key(&s) {
+            return Err("no effect timing");
+        }
+        if c.select == 0 {
+            return Err("no target");
+        }
+        if battle_rules::can_use(&self.places[actor].unit, s) != battle_rules::Usable::Yes {
+            return Err("its user cannot pay or is sealed");
+        }
+        let Some(m) = self.skill_motion(actor, s) else { return Err("its motion") };
+        if m.end_kind == 2 {
+            return Err("a motion that fades its user out");
+        }
+        let one = c.select.count_ones() == 1;
+        let t = c.select.trailing_zeros() as usize;
+        match m.move_kind {
+            0 => Ok(()),
+            1 if !one || t == actor => Ok(()),
+            1 if self.aim_dir(actor, t).1 >= AIM_WIDE => Ok(()),
+            1 => Err("aiming far aside"),
+            2 if r.target_kind != 0 => Ok(()),
+            2 if one && !battle_rules::friends(actor, t) => Ok(()),
+            _ => Err("its move"),
+        }
+    }
+
+    /// The way from place `actor` to place `t`, and how much of it lies ahead of the unit as it was placed.
+    fn aim_dir(&self, actor: usize, t: usize) -> ([f32; 3], f32) {
+        let v = flat_dir(centre(&self.forms[t]), centre(&self.forms[actor]));
+        let f = forward(self.forms[actor].home_rot);
+        (v, f[0] * v[0] + f[2] * v[2])
+    }
+
+    /// Turn toward a single target from the spot.
+    fn aim(&mut self, id: u32, actor: usize, select: u16) {
+        let t = select.trailing_zeros() as usize;
+        if select.count_ones() == 1 && t != actor {
+            let v = self.aim_dir(actor, t).0;
+            let p = self.add(1, 0, K_TURN, id, actor, AIM_SPEED, 0);
+            self.packets[p].v = v;
+        }
+    }
+
+    /// Step in front of the other side, facing the middle of the targets.
+    fn move_before_side(&mut self, id: u32, actor: usize, select: u16) {
+        let z = SWEEP - SIDES * 0.5;
+        let dest = [0.0, 0.0, if self.forms[actor].stat & F_ENEMY_SIDE != 0 { z } else { -z }];
+        let at: Vec<[f32; 3]> = (0..PLACES)
+            .filter(|&i| select & 1 << i != 0 && self.forms[i].stat & F_USED != 0)
+            .map(|i| self.forms[i].home)
+            .collect();
+        let n = at.len().max(1) as f32;
+        let middle: [f32; 3] = std::array::from_fn(|i| at.iter().map(|p| p[i]).sum::<f32>() / n);
+        let p = self.add(1, 0, K_MOVE, id, actor, 0, 0);
+        (self.packets[p].v, self.packets[p].f) = (dest, MOVE_SPEED);
+        let p = self.add(1, 0, K_TURN, id, actor, TURN_SPEED, 0);
+        self.packets[p].v = flat_dir(middle, dest);
     }
 
     /// A falling unit's look: hurt, then dark, then clear; its voice and sound.
@@ -1676,6 +1934,27 @@ impl Fight {
                 }
             }
             K_SE => ev.push(Event::Se(p.a)),
+            K_MP => {
+                let u = &mut self.places[d].unit;
+                u.mp = (i32::from(u.mp) + p.a).clamp(0, i32::from(u.max_mp)) as u16;
+            }
+            K_SKILL_SE => {
+                let look = SKILL_LOOKS[p.a as usize];
+                ev.extend((if p.b != 0 { look.target_sound } else { look.sound }).map(Event::SeNamed));
+            }
+            K_LET_GO => ev.push(Event::Release(d)),
+            K_SKILL_EFFECT if p.time == 0 => {
+                self.shot(SHOT_USER_CUT);
+                log::debug!("battle: the effect of skill {:#x} is not drawn yet", p.a);
+            }
+            K_TARGET_EFFECT if p.time == 0 => self.shot(SHOT_TARGET_CUT),
+            K_WORD if p.time == 0 && matches!(p.a, WORD_MISS | WORD_BLOCK) => {
+                log::debug!(
+                    "battle: place {d} {} (words are not drawn yet)",
+                    if p.a == WORD_MISS { "is missed" } else { "blocks" }
+                );
+            }
+            K_EVADE => log::debug!("battle: place {d} evades (its step aside is not ported)"),
             K_HURT => self.hurt(d, false, ev),
             K_FALL => {
                 let hero = self.hero(d);
@@ -1726,11 +2005,8 @@ impl Fight {
             }
             K_SKILL_COLOUR_OFF => self.shot(SHOT_SKILL_END),
             K_MOTION => {
-                let v = self.forms[d].visual.unwrap_or(crate::unit_visuals::HERO);
-                if p.a == ATTACK_MOTION {
-                    let mode = if p.b == 0 { 0 } else { 3 };
-                    ev.push(Event::Motion { place: d, motion: i32::from(v.attack.no), mode });
-                }
+                let mode = if p.b == 0 { 0 } else { 3 };
+                ev.push(Event::Motion { place: d, motion: p.a, mode });
             }
             K_NUMBER if p.time == 0 => {
                 log::debug!("battle: {} damage to place {d} (numbers are not drawn yet)", p.a)
@@ -1945,6 +2221,33 @@ mod tests {
     }
 
     #[test]
+    fn a_critical_hit_shows_its_effect_and_the_battle_goes_on() {
+        let script = [(8, battle_menu::PAD_CONFIRM), (12, battle_menu::PAD_CONFIRM)];
+        // The first of these draws whose attack is a critical hit.
+        let found = (0..500).any(|seed| {
+            let mut f = fight(100, 1);
+            let mut rng = Rng::seeded(seed);
+            let mut ev = Vec::new();
+            let mut seen = None;
+            for tick in 0..400 {
+                f.tick(&keys(&script, tick), &mut rng, &mut ev);
+                seen = seen.or(f
+                    .packets
+                    .iter()
+                    .find(|p| p.kind == K_HIT_EFFECT && p.a == 1 && p.place == 4)
+                    .map(|p| p.len));
+            }
+            if let Some(len) = seen {
+                // Seen after its first tick.
+                assert_eq!(len, HIT_EFFECT_TICKS - 1);
+                assert!(f.done && !f.held && f.end == WON, "seed {seed}");
+            }
+            seen.is_some()
+        });
+        assert!(found);
+    }
+
+    #[test]
     fn pass_uses_half_a_turn() {
         let mut f = fight(100, 40);
         f.press = Press { full: 2, total: 2 };
@@ -1974,5 +2277,66 @@ mod tests {
         let mut check = rng;
         let r = check.below(100) as i32;
         assert_eq!(can_escape(&f, &mut rng), r <= rate);
+    }
+
+    /// A fight of a hero against one demon that knows `skill`, with its effect's timings.
+    fn against(demon: u16, skill: usize) -> Fight {
+        let mut f = fight(200, 200);
+        f.places[4].unit.id = demon;
+        (f.places[4].unit.mp, f.places[4].unit.max_mp) = (50, 50);
+        f.set_cut(skill, CutTimes { length: [0, 55], react: [0, 12] });
+        f
+    }
+
+    #[test]
+    fn enemy_skill_lands_when_its_effect_says() {
+        // Agi (skill 1): the target reacts 12 ticks into a 55 tick effect.
+        let mut f = against(61, 1);
+        let c = Choice { command: C_SKILL, index: 1, select: 1 };
+        assert_eq!(f.skill_ported(4, &c), Ok(()));
+        f.actions =
+            vec![Action { id: 1, actor: 4, command: C_SKILL, index: 1, select: 1, ..Action::default() }];
+        for (i, t) in f.actions[0].times.iter_mut().enumerate() {
+            t.hp = i32::from(f.places[i].unit.hp);
+        }
+        let mut rng = Rng::seeded(1);
+        // Until it is not evaded.
+        for _ in 0..20 {
+            f.packets.clear();
+            f.attack(0, &mut rng);
+            if f.packets.iter().any(|p| p.kind == K_HP) {
+                break;
+            }
+        }
+        let hp = f.packets.iter().find(|p| p.kind == K_HP).expect("a hit");
+        let shown = f.packets.iter().find(|p| p.kind == K_TARGET_EFFECT).expect("its effect");
+        assert_eq!((shown.len, hp.start - shown.start), (55, 12));
+        assert!(!f.packets.iter().any(|p| p.kind == K_HIT_EFFECT), "no plain hit effect");
+        assert!(f.packets.iter().any(|p| p.kind == K_SKILL_SE && p.b == 1));
+        assert!(!f.held);
+    }
+
+    #[test]
+    fn skills_that_do_more_than_damage_are_not_ported() {
+        // Dia (0x24) heals.
+        let f = against(61, 0x24);
+        assert!(f.skill_ported(4, &Choice { command: C_SKILL, index: 0x24, select: 1 }).is_err());
+        // Agi without magic to pay for it.
+        let mut f = against(61, 1);
+        f.places[4].unit.mp = 0;
+        assert!(f.skill_ported(4, &Choice { command: C_SKILL, index: 1, select: 1 }).is_err());
+    }
+
+    #[test]
+    fn a_skill_readies_its_motion_and_takes_its_cost() {
+        let mut f = against(61, 1);
+        f.actions =
+            vec![Action { id: 1, actor: 4, command: C_SKILL, index: 1, select: 1, ..Action::default() }];
+        f.ready(0, &mut Vec::new());
+        assert!(!f.held);
+        let mp = f.packets.iter().find(|p| p.kind == K_MP).expect("its cost");
+        assert_eq!((mp.start, mp.a), (1, -3));
+        assert_eq!(f.shot.change, SHOT_SKILL_START);
+        assert!(f.packets.iter().any(|p| p.kind == K_MOTION));
     }
 }

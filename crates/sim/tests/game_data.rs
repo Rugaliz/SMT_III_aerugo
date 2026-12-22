@@ -292,3 +292,13 @@ fn encounter_areas_name_packs() {
         assert_eq!(packs, HashSet::from([pack]), "f{field:03}_{area:03}");
     }
 }
+
+#[test]
+fn skill_effect_files_give_their_timings() {
+    let Some(d) = text_asset("sobed", "dds3data/sobed/so001.bed.bytes") else {
+        eprintln!("AERUGO_GAME_DIR not set, skipping");
+        return;
+    };
+    let t = aerugo_sim::effect_files::CutTimes::parse(&d).expect("effect file");
+    assert_eq!((t.length, t.react), ([0, 55], [0, 12]));
+}

@@ -1500,6 +1500,13 @@ impl SceneState {
         }
     }
 
+    /// A held motion is let go of: the unit goes back to its waiting motion once it has ended.
+    pub fn release_motion(&mut self, unit: i32) {
+        if let Some(u) = self.unit_mut(unit).filter(|u| u.mode == MotionMode::Hold) {
+            u.mode = MotionMode::Single;
+        }
+    }
+
     /// Walk a unit to a point, `step` tenths of a unit each tick, turning `turn` hundredths of the way.
     pub fn walk(&mut self, unit: i32, point: i32, kind: i32, step: i32, turn: i32) {
         let Some(&Object::Point(p)) = self.object(point) else {

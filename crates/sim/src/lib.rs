@@ -11,6 +11,7 @@ pub mod battle_flow;
 pub mod battle_menu;
 mod battle_rule_tables;
 pub mod battle_rules;
+mod battle_skill_looks;
 pub mod battle_tint;
 pub mod battle_turns;
 pub mod battle_units;

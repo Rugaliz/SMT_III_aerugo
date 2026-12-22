@@ -53,6 +53,28 @@ pub struct EffectPart {
     pub timing: u32,
 }
 
+/// How long an effect file's two cuts last, and the tick of each at which the units react.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CutTimes {
+    pub length: [i32; CUT_COUNT],
+    pub react: [i32; CUT_COUNT],
+}
+
+/// Where a cut's reaction tick is.
+const CUT_REACT: usize = 4 + 8 + 36 + 24;
+
+impl CutTimes {
+    pub fn parse(d: &[u8]) -> Result<Self> {
+        ensure!(d.get(..3) == Some(b"BED".as_slice()), "not an effect file");
+        let mut out = Self::default();
+        for i in 0..CUT_COUNT {
+            let o = CUTS + i * (CUT_HEADER + PARTS_HEADER + PART_ENTRIES * PART);
+            (out.length[i], out.react[i]) = (u32_at(d, o)? as i32, u32_at(d, o + CUT_REACT)? as i32);
+        }
+        Ok(out)
+    }
+}
+
 /// An effect file: two cuts of parts.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EffectFile {

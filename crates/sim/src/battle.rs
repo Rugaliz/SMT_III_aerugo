@@ -144,6 +144,9 @@ const BATTLE_SKY_ALPHA: [(i32, i32); 81] = [
 ];
 const SKY_ALPHA_ROWS: usize = 80;
 
+/// The bundle of the skills' effect files.
+const SKILL_EFFECTS: &str = "sobed";
+
 /// The battle's main process; the sequence ends once it is gone.
 const PROCESS: &str = "BattleMain";
 const PRIORITY: u32 = 0x3FA;
@@ -334,7 +337,18 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
             extra_icon: g.flag(EXTRA_ICON_FLAG),
             state: b.start_state,
         };
-        b.fight = Some(Fight::new(setup, units, forms));
+        let mut fight = Fight::new(setup, units, forms);
+        for skill in fight.enemy_skills() {
+            let path = format!("dds3data/sobed/so{skill:03x}.bed.bytes");
+            let times =
+                ctx.event_file(SKILL_EFFECTS, &path).map(|d| crate::effect_files::CutTimes::parse(&d));
+            match times {
+                Some(Ok(t)) => fight.set_cut(skill, t),
+                Some(Err(e)) => log::error!("effect of skill {skill:#x}: {e:#}"),
+                None => log::warn!("skill {skill:#x} has no effect file"),
+            }
+        }
+        b.fight = Some(fight);
     }
     let Some(f) = &mut b.fight else { return false };
     let mut rng = ctx.scene().random;
@@ -354,6 +368,15 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 if let Some(id) = b.forms.get(place).and_then(|f| f.unit) {
                     ctx.scene().start_motion(id, motion, 0, 0, mode);
                 }
+            }
+            Event::Release(place) => {
+                if let Some(id) = b.forms.get(place).and_then(|f| f.unit) {
+                    ctx.scene().release_motion(id);
+                }
+            }
+            Event::SeNamed(name) => {
+                let (sounds, backend) = ctx.sounds();
+                sounds.play_effect_named(backend, name);
             }
             Event::Hide(place) => {
                 if let Some(id) = b.forms.get(place).and_then(|f| f.unit) {
