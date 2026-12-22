@@ -381,6 +381,32 @@ impl<C: EventHost> battle_script::Stage for ScriptStage<'_, C> {
     }
 }
 
+/// The most macca the party carries.
+const MOST_MACCA: i32 = 9_999_999;
+
+/// What the enemies there need: their scripts, and the timings of the effects of the skills they may use.
+fn prepare_enemies<C: EventHost>(ctx: &mut C, fight: &mut Fight) {
+    if fight.scripted() && !fight.has_scripts() {
+        let edition = ctx.global().flag(crate::name_tags::EDITION_FLAG);
+        ctx.load_enemy_texts(edition);
+        let second = edition || SECOND_SCRIPTS_FIELDS.contains(&ctx.field().field);
+        match ctx.enemy_scripts(second).map(|d| crate::script::Script::parse(&d)) {
+            Some(Ok(s)) => fight.set_scripts(std::rc::Rc::new(s)),
+            Some(Err(e)) => log::error!("the enemies' scripts: {e}"),
+            None => log::error!("the enemies' scripts are missing"),
+        }
+    }
+    for skill in fight.enemy_skills() {
+        let path = format!("dds3data/sobed/so{skill:03x}.bed.bytes");
+        let times = ctx.event_file(SKILL_EFFECTS, &path).map(|d| crate::effect_files::CutTimes::parse(&d));
+        match times {
+            Some(Ok(t)) => fight.set_cut(skill, t),
+            Some(Err(e)) => log::error!("effect of skill {skill:#x}: {e:#}"),
+            None => log::warn!("skill {skill:#x} has no effect file"),
+        }
+    }
+}
+
 /// The turns: started once both sides stand, run each tick, and the party's units handed back at the end. Whether
 /// the battle is over.
 fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
@@ -419,30 +445,13 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
         for n in SCRIPT_FLAGS {
             g.clear_flag(n);
         }
-        let edition = g.flag(crate::name_tags::EDITION_FLAG);
         let mut fight = Fight::new(setup, units, forms);
-        if fight.scripted() {
-            ctx.load_enemy_texts(edition);
-            let second = edition || SECOND_SCRIPTS_FIELDS.contains(&ctx.field().field);
-            match ctx.enemy_scripts(second).map(|d| crate::script::Script::parse(&d)) {
-                Some(Ok(s)) => fight.set_scripts(std::rc::Rc::new(s)),
-                Some(Err(e)) => log::error!("the enemies' scripts: {e}"),
-                None => log::error!("the enemies' scripts are missing"),
-            }
-        }
-        for skill in fight.enemy_skills() {
-            let path = format!("dds3data/sobed/so{skill:03x}.bed.bytes");
-            let times =
-                ctx.event_file(SKILL_EFFECTS, &path).map(|d| crate::effect_files::CutTimes::parse(&d));
-            match times {
-                Some(Ok(t)) => fight.set_cut(skill, t),
-                Some(Err(e)) => log::error!("effect of skill {skill:#x}: {e:#}"),
-                None => log::warn!("skill {skill:#x} has no effect file"),
-            }
-        }
+        prepare_enemies(ctx, &mut fight);
         b.fight = Some(fight);
     }
     let Some(f) = &mut b.fight else { return false };
+    f.macca = ctx.global().macca;
+    f.loading = b.forms.iter().any(|f| f.used && !f.gone && f.load != Load::In);
     let mut rng = ctx.scene().random;
     let mut ev = Vec::new();
     {
@@ -508,6 +517,25 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 }
             }
             Event::EncounterReset => crate::encounter::reset(ctx.global()),
+            Event::Macca(n) => {
+                let g = ctx.global();
+                g.macca = (g.macca + n).clamp(0, MOST_MACCA);
+            }
+            Event::Call { place, demon } => {
+                // Those that left make room, and everyone moves up.
+                for form in b.forms.iter_mut().filter(|f| f.gone) {
+                    form.used = false;
+                }
+                b.forms[place] = Form::called(demon);
+                b.enemy_gap = battle_units::line_up(&mut b.forms, true, b.enemy_gap);
+                let spots: Vec<_> =
+                    battle_units::ENEMIES.filter(|&i| b.forms[i].used).map(|i| (i, b.forms[i].pos)).collect();
+                let form = &b.forms[place];
+                let form = battle_flow::Form::new(form.visual, form.pos, form.rot, false, None);
+                let unit = battle_flow::enemy_unit(ctx.global(), demon);
+                f.join(place, unit, form, &spots);
+                prepare_enemies(ctx, f);
+            }
         }
     }
     // The units where the turns put them, and their colour once effects have touched it.
@@ -722,7 +750,8 @@ fn load_units<C: EventHost>(ctx: &mut C, b: &mut Battle) {
             let (unit, hidden) = (f.unit, f.hidden);
             if let Some(id) = unit.filter(|_| !hidden) {
                 ctx.scene().show_unit(id, true);
-                b.forms[i].fading = Some(0);
+                // One called during the battle fades in by the battle's own effects.
+                b.forms[i].fading = (!b.forms[i].called).then_some(0);
             }
         }
     }

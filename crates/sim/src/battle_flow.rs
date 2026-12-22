@@ -2,9 +2,10 @@
 //! ending), each action's steps (choosing, getting ready, striking, waiting out what it set off), the timed effects
 //! actions leave behind (life taken, icons used up, units falling and leaving), and the way out (won or escaped).
 //!
-//! Ported: the attack, pass and escape of the player's units, enemies choosing by their tables, attacks, enemies' damage skills, falling,
+//! Ported: the attack, pass and escape of the player's units, enemies choosing by their tables and calling others, attacks, enemies' skills,
+//! statuses (panicking and charmed units acting on their own), falling,
 //! the camera's shot changes as far as they move units, winning and escaping. The battle holds with a log line where
-//! it needs what is not ported yet (other enemy skills and actions, statuses, death scripts, game over).
+//! it needs what is not ported yet (other skills and actions, some statuses, death scripts, game over).
 
 use std::rc::Rc;
 
@@ -13,7 +14,7 @@ use crate::battle_menu::{self, Menu, Pad, Targets};
 use crate::battle_rule_tables::{DEMON_RULES, SPECIAL_VALUES};
 use crate::battle_rules::{self, Fighter, Hit, Strike, Taker};
 use crate::battle_script::{self, Running};
-use crate::battle_skill_looks::{MOTION_KINDS, SKILL_LOOKS, SKILL_MOTIONS};
+use crate::battle_skill_looks::{HERO_SKILL_MOTIONS, MOTION_KINDS, SKILL_LOOKS, SKILL_MOTIONS};
 use crate::battle_turns::{Outcome, Press, Waiting, order};
 use crate::devil_ai_tables::{DEVIL_AI, ENEMY_FORMATS};
 use crate::effect_files::CutTimes;
@@ -56,11 +57,19 @@ const NO_ESCAPE: [u16; 6] = [1, 2, 4, 0x10, 0x100, 0x400];
 const SHOCK: u16 = 1;
 const FREEZE: u16 = 2;
 const SLEEP: u16 = 4;
+const PANIC: u16 = 8;
+const CHARM: u16 = 0x80;
+/// The status bit of a curse.
+const CURSED: u16 = 0x8000;
+/// Stats by number.
+const AGILITY: usize = 4;
+const LUCK: usize = 5;
 const BIND: u16 = 0x10;
 const POISON: u16 = 0x40;
 const DEAD: u16 = 0x800;
-/// The statuses skills may put on a unit so far: shock, freeze, sleep, bind, mute, poison, paralysis and death.
-const ILL_PORTED: u16 = 0x977;
+/// The statuses skills may put on a unit so far: shock, freeze, sleep, panic, bind, mute, poison, charm,
+/// paralysis and death.
+const ILL_PORTED: u16 = 0x9FF;
 /// Those a unit waits in another motion under, and those it stands still under.
 const ILL_WAIT: u16 = 0x1EC;
 const ILL_STILL: [u16; 4] = [SHOCK, FREEZE, BIND, 0x400];
@@ -105,6 +114,8 @@ const AI: u8 = 2;
 const AISCR: u8 = 3;
 const TARSEL: u8 = 5;
 const READY: u8 = 7;
+/// A unit out of its mind, before it acts.
+const OUT_OF_MIND: u8 = 11;
 const SKILL: u8 = 8;
 const WAIT: u8 = 12;
 const ESCAPE: u8 = 13;
@@ -122,6 +133,55 @@ const C_SKILL: i32 = 1;
 const C_ESCAPE: i32 = 2;
 const C_PASS: i32 = 3;
 const C_LEAVE: i32 = 7;
+const C_DAZED: i32 = 8;
+/// What a unit out of its mind may do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Whim {
+    Attack,
+    Heal,
+    Raise,
+    Macca,
+    Talk,
+    Leave,
+    Nothing,
+}
+/// How likely each is (weights): charmed; panicking as the hero, as an enemy and as a demon of the party (talking not
+/// where the battle can't be left).
+const CHARMED: [(Whim, u32); 4] =
+    [(Whim::Attack, 40), (Whim::Heal, 20), (Whim::Raise, 20), (Whim::Nothing, 20)];
+const HERO_PANICS: [(Whim, u32); 3] = [(Whim::Macca, 20), (Whim::Talk, 30), (Whim::Nothing, 20)];
+const ENEMY_PANICS: [(Whim, u32); 3] = [(Whim::Macca, 30), (Whim::Leave, 20), (Whim::Nothing, 40)];
+const DEMON_PANICS: [(Whim, u32); 4] =
+    [(Whim::Macca, 20), (Whim::Talk, 20), (Whim::Leave, 10), (Whim::Nothing, 20)];
+/// A panicking unit acts by its own will this often (percent): an enemy, the player's side; a cursed one is taken
+/// over one time in this many.
+const WILL_ENEMY: u32 = 10;
+const WILL_PLAYER: u32 = 30;
+const CURSE_TAKES: u32 = 4;
+/// Tries at finding something to do; ticks before it is done (doing nothing, else).
+const WHIMS: u32 = 11;
+const DAZED_TICKS: u32 = 0x1F;
+const WHIM_TICKS: u32 = 0x29;
+/// The healing and strengthening skills a charmed unit turns to, and the macca scattered in panic.
+const HEALS: std::ops::RangeInclusive<i32> = 0x24..=0x29;
+const RAISES: std::ops::RangeInclusive<i32> = 0x40..=0x44;
+const SCATTER: usize = 0xF7;
+/// Place bit: it has scattered macca (an enemy does so once).
+const SCATTERED: u32 = 0x800;
+const SCATTER_TICKS: i32 = 0x1E;
+/// The kinds of skill result: another unit called, macca scattered. Demons past the first 256 don't leave in panic.
+const R_CALL: u8 = 6;
+const R_SCATTER: u8 = 9;
+const LEAVES_BELOW: u16 = 0x100;
+/// A called enemy: how long its caller is locked and done, when it starts to show and by how much, and its colour.
+const CALL_LOCK: i32 = 0xF;
+const CALL_END: i32 = 0x14;
+const CALL_ALPHA: i32 = 0xF;
+const CALL_COLOUR_AT: i32 = 0x10;
+const CALL_COLOUR: i32 = 0x14;
+/// The full alpha as the timed effects carry it, and the model's own colour.
+const FULL_ALPHA: i32 = 0x80 << 24;
+const OWN_COLOUR: i32 = 0x80;
 /// A unit that leaves: the fade to black and the one to clear, when each starts, when it is gone, how long its action
 /// takes and when its icon is used up; its place bit from the start.
 const LEAVE_FADE: i32 = 6;
@@ -169,6 +229,8 @@ const K_TARGET_EFFECT: u8 = 0x15;
 const K_LET_GO: u8 = 0x21;
 /// Packets of the port's own numbering: magic paid, and a skill's named sound (its value: 0 start, 1 target).
 const K_MP: u8 = 0xF0;
+/// Another enemy joins at a place (its value: the demon).
+const K_CALL: u8 = 0xC;
 const K_SKILL_SE: u8 = 0xF1;
 /// A status put on a unit (its value) or ended, the motions that go with them, and a hurt that shakes only.
 const K_ILL: u8 = 0x13;
@@ -276,6 +338,7 @@ const ATTACK_MOVE_FRAMES: u32 = 11;
 /// Turning: the speed of the turn toward a target (hundredths of the angle left per tick), its most a tick (a
 /// twentieth of a half turn), and when a unit faces its direction.
 const TURN_SPEED: i32 = 0x14;
+const FRIEND_TURN: i32 = 0x28;
 const TURN_MOST: f32 = 0.157_079_64;
 const TURN_DONE: f32 = 0.9998;
 /// The steps a status keeps a unit in, and a talk's result.
@@ -322,6 +385,10 @@ pub enum Event {
     ViewBack,
     /// The encounter counts start over.
     EncounterReset,
+    /// Demon `demon` joins the enemies at `place`.
+    Call { place: usize, demon: u16 },
+    /// The party's macca changes by this much.
+    Macca(i32),
 }
 
 /// An entry of an action's time list: when its place is free again, when it is done, and its life as the action
@@ -347,6 +414,10 @@ struct Action {
     command: i32,
     index: i32,
     select: u16,
+    /// The demon an enemy calls.
+    summon: u16,
+    /// Whether a panic or a curse was checked for.
+    minded: bool,
     timer: u32,
     times: [Times; PLACES],
     packettime: u32,
@@ -488,6 +559,12 @@ pub struct Fight {
     targets_new: bool,
     talk_checks_logged: bool,
     shot: Shots,
+    /// How often enemies may still call others (below 0: no end), the party's macca, and its change to be told.
+    calls: i32,
+    pub macca: i32,
+    macca_change: i32,
+    /// A called enemy's model is still loading.
+    pub loading: bool,
     /// The effect timings of the skills the enemies know.
     cuts: std::collections::BTreeMap<usize, CutTimes>,
     /// The enemies' scripts, and the step some of them count.
@@ -726,6 +803,10 @@ impl Form {
     }
 }
 
+fn encounter(n: i32) -> Option<&'static crate::encounter_tables::Encounter> {
+    usize::try_from(n).ok().and_then(|i| ENCOUNTERS.get(i))
+}
+
 impl Fight {
     /// The battle as both sides stand: places by number with their units (empty places: none).
     pub fn new(setup: Setup, units: Vec<Option<Unit>>, forms: Vec<Form>) -> Self {
@@ -765,6 +846,10 @@ impl Fight {
             camera: PressCamera { through: true, ..PressCamera::default() },
             players,
             enemies,
+            calls: encounter(setup.encounter).map_or(0, |e| match e.max_calls {
+                0 => -1,
+                n => i32::from(n),
+            }),
             ..Self::default()
         };
         let mut f = fight;
@@ -966,7 +1051,7 @@ impl Fight {
             3 => next = Some(if matches!(self.end, WON | 8) { 11 } else { 5 }),
             5 if self.camera.frame >= PRESS_CAMERA_ON => next = Some(4),
             4 if !self.camera.run => next = Some(6),
-            6 => next = Some(7),
+            6 => next = (!self.loading).then_some(7),
             7 => {
                 if self.actions.last().is_some_and(|a| a.seq >= CHECK3) {
                     next = Some(8);
@@ -1230,7 +1315,7 @@ impl Fight {
                 continue;
             }
             if !self.actions[k].passed {
-                let ok = self.check(k, ev);
+                let ok = self.check(k, rng, ev);
                 let a = &mut self.actions[k];
                 if ok {
                     a.passed = true;
@@ -1253,7 +1338,7 @@ impl Fight {
     }
 
     /// A step's check: whether it is done (its next step set).
-    fn check(&mut self, k: usize, ev: &mut Vec<Event>) -> bool {
+    fn check(&mut self, k: usize, rng: &mut Rng, ev: &mut Vec<Event>) -> bool {
         let a = self.actions[k].clone();
         match a.seq {
             NON => {
@@ -1276,7 +1361,14 @@ impl Fight {
                 let ai = DEVIL_AI.get(usize::from(id));
                 self.go(k, if ai.is_none_or(|ai| ai.script == 0) { AI } else { AISCR })
             }
+            BAD if matches!(self.places[a.actor].unit.bad_status & STATUS, PANIC | CHARM) => {
+                self.whim(k, rng) && self.go(k, OUT_OF_MIND)
+            }
             BAD => self.lose_turn(k),
+            OUT_OF_MIND => {
+                let ticks = if a.command == C_DAZED { DAZED_TICKS } else { WHIM_TICKS };
+                a.seqtime >= ticks && self.go(k, READY)
+            }
             COMM => {
                 let Some(m) = &mut self.menu else { return false };
                 if m.stat != battle_menu::CHOSEN {
@@ -1462,8 +1554,18 @@ impl Fight {
                     self.take_choice(k, c);
                 }
             }
-            READY => self.ready(k, ev),
-            SKILL => self.attack(k, rng),
+            READY => self.ready(k, rng, ev),
+            OUT_OF_MIND => {
+                self.shot(if self.state & ENEMY_TURN != 0 { SHOT_ENEMY_BAD } else { SHOT_COMMAND_BAD });
+                self.shot.state = 0;
+            }
+            SKILL => {
+                self.attack(k, rng);
+                let change = std::mem::take(&mut self.macca_change);
+                if change != 0 {
+                    ev.push(Event::Macca(change));
+                }
+            }
             LEAVE => {
                 let id = self.actions[k].id;
                 if self.state & ENEMY_TURN != 0 {
@@ -1480,7 +1582,8 @@ impl Fight {
             WAIT => {
                 let id = self.actions[k].id;
                 self.add(0, 0, K_OLD_PRESS, id, actor, 0, 0);
-                self.add_press(id, actor, Outcome::Pass);
+                let dazed = self.actions[k].command == C_DAZED;
+                self.add_press(id, actor, if dazed { Outcome::Normal } else { Outcome::Pass });
                 tl_set(&mut self.actions[k].times[actor], 0, PASS_TICKS, PASS_TICKS);
             }
             ESCAPE => {
@@ -1536,6 +1639,7 @@ impl Fight {
             players: self.players,
             enemies: self.enemies,
             hero_level: i32::from(self.places[0].unit.level),
+            open: self.open_places(),
             ..Situation::default()
         };
         let choice = match (ai.script, &self.scripts) {
@@ -1576,7 +1680,7 @@ impl Fight {
             return self.hold(&format!("enemy command {}", c.command));
         }
         let a = &mut self.actions[k];
-        (a.command, a.index, a.select) = (c.command, c.index, c.select);
+        (a.command, a.index, a.select, a.summon) = (c.command, c.index, c.select, c.summon);
     }
 
     /// One tick of the script an enemy is choosing by, if one runs. Its action goes on once it has ended.
@@ -1623,8 +1727,13 @@ impl Fight {
         }
     }
 
-    fn ready(&mut self, k: usize, ev: &mut Vec<Event>) {
+    fn ready(&mut self, k: usize, rng: &mut Rng, ev: &mut Vec<Event>) {
         let _ = ev;
+        if !std::mem::replace(&mut self.actions[k].minded, true) && self.out_of_mind(k, rng) {
+            let a = &mut self.actions[k];
+            (a.seq, a.seqtime, a.seqcnt, a.next) = (BAD, 0, 0, 0);
+            return;
+        }
         let (actor, id, command, select) = {
             let a = &self.actions[k];
             (a.actor, a.id, a.command, a.select)
@@ -1639,7 +1748,12 @@ impl Fight {
         self.actions[k].timer = 0;
         let skill = if command == C_SKILL { self.actions[k].index as usize } else { 0 };
         if !matches!(command, C_ATTACK | C_SKILL) {
-            log::debug!("battle: place {actor} {}", if command == C_PASS { "passes" } else { "retreats" });
+            let what = match command {
+                C_PASS => "passes",
+                C_DAZED => "does nothing",
+                _ => "retreats",
+            };
+            log::debug!("battle: place {actor} {what}");
             if command == C_PASS {
                 self.shot(SHOT_COMMAND_BAD);
                 if self.state & ENEMY_TURN != 0 {
@@ -1667,7 +1781,8 @@ impl Fight {
             "battle: place {actor} uses skill {skill:#x}, blow after {} ticks",
             self.actions[k].timer
         );
-        if skill != 0 {
+        // An action that finds nobody fails: it costs nothing.
+        if skill != 0 && select != 0 {
             let (hp, mp) = battle_rules::skill_cost(&self.places[actor].unit, skill);
             if hp != 0 {
                 self.add(1, 0, K_HP, id, actor, -hp, 0);
@@ -1704,11 +1819,12 @@ impl Fight {
             return;
         }
         let t = 15 - select.leading_zeros() as usize;
-        if n != 1 || battle_rules::friends(actor, t) {
-            log::warn!("moves to several targets or to a friend are not ported");
+        if n != 1 || t == actor {
+            log::warn!("moves to several targets or on the spot are not ported");
             return;
         }
-        if kind == 3 {
+        let friend = battle_rules::friends(actor, t);
+        if kind == 3 && !friend {
             log::warn!("move kind 3 (its extra distance) is not ported");
         }
         let (fa, ft) = (&self.forms[actor], &self.forms[t]);
@@ -1723,7 +1839,7 @@ impl Fight {
         let facing = flat_dir(ct, dest);
         let p = self.add(1, 0, K_MOVE, id, actor, 0, 0);
         (self.packets[p].v, self.packets[p].f) = (dest, MOVE_SPEED);
-        let p = self.add(1, 0, K_TURN, id, actor, TURN_SPEED, 0);
+        let p = self.add(1, 0, K_TURN, id, actor, if friend { FRIEND_TURN } else { TURN_SPEED }, 0);
         self.packets[p].v = facing;
     }
 
@@ -1742,7 +1858,7 @@ impl Fight {
         };
         let skill = if self.actions[k].command == C_SKILL { self.actions[k].index as usize } else { 0 };
         let look = SKILL_LOOKS[skill];
-        let cut = if look.effect { self.cuts.get(&skill).copied() } else { None };
+        let cut = if look.effect && select != 0 { self.cuts.get(&skill).copied() } else { None };
         // The base frame: the end of the effect on the user.
         let mut base = cut.map_or(0, |c| c.length[0]);
         let own = cut.map_or(ATTACKER_TICKS, |c| c.length[0]);
@@ -1771,6 +1887,10 @@ impl Fight {
         let mut list: Vec<usize> = (0..PLACES)
             .filter(|&i| select & 1 << i != 0)
             .filter(|&i| {
+                // An empty place (another is called to it) stays.
+                if self.forms[i].stat & F_USED == 0 {
+                    return true;
+                }
                 let t = self.actions[k].times[i];
                 self.places[i].flag & 0x20 == 0
                     && !(t.hp == 0 && battle_rules::can_fall(0, &self.places[i].unit))
@@ -1849,6 +1969,14 @@ impl Fight {
             }
             if r.hit == Hit::Special(MORE_ICONS) {
                 more_icons = i32::from(about.support_steps);
+                continue;
+            }
+            if r.hit == Hit::Special(R_CALL) {
+                self.call(k, d, frame);
+                continue;
+            }
+            if r.hit == Hit::Special(R_SCATTER) {
+                self.scatter(k, frame, rng);
                 continue;
             }
             if matches!(r.hit, Hit::Evaded | Hit::Missed) {
@@ -1992,24 +2120,38 @@ impl Fight {
             return Some(self.forms[actor].visual.unwrap_or(crate::unit_visuals::HERO).attack);
         }
         let kind = MOTION_KINDS.iter().position(|&k| k == SKILL_LOOKS[skill].motion)?;
+        if self.hero(actor) {
+            return Some(HERO_SKILL_MOTIONS[kind]);
+        }
         SKILL_MOTIONS.get(usize::from(self.places[actor].unit.id)).map(|m| m[kind])
     }
 
-    /// The skills the enemies may choose, for their effect timings.
+    /// The skills that may be used without the player's choice, for their effect timings (those not known yet).
     pub fn enemy_skills(&self) -> Vec<usize> {
         let mut v: Vec<usize> = ENEMY
             .filter(|&i| self.alive(i))
             .filter_map(|i| DEVIL_AI.get(usize::from(self.places[i].unit.id)))
             .flat_map(|ai| {
                 let own = self.scripts.iter().flat_map(|f| battle_script::skills(f, usize::from(ai.script)));
-                let table = ai.rows.iter().flatten().filter(|r| r.0 != 0).map(|r| usize::from(r.1));
+                let table = ai.rows.iter().flatten().filter(|r| r.0 != 0);
+                let table = table.map(|r| battle_ai::command_of(r.1)).filter(|c| c.command == C_SKILL);
+                let table = table.map(|c| c.index as usize);
                 table.chain(own).collect::<Vec<_>>()
             })
-            .filter(|&s| SKILL_LOOKS.get(s).is_some_and(|l| l.effect))
+            .chain([SCATTER])
+            .chain(PLAYER.filter(|&i| self.alive(i)).flat_map(|i| {
+                let own = self.places[i].skills_owned.iter();
+                own.filter(|&s| HEALS.contains(s) || RAISES.contains(s)).map(|&s| s as usize)
+            }))
+            .filter(|&s| SKILL_LOOKS.get(s).is_some_and(|l| l.effect) && !self.cuts.contains_key(&s))
             .collect();
         v.sort_unstable();
         v.dedup();
         v
+    }
+
+    pub fn has_scripts(&self) -> bool {
+        self.scripts.is_some()
     }
 
     /// The file of the enemies' scripts (before `enemy_skills`).
@@ -2038,6 +2180,17 @@ impl Fight {
         let ails = matches!(r.ailment_kind, 1 | 3);
         let bare = r.hp_kind == 0 && (ails || r.support != 0) && r.hits_max <= 1;
         let healing = matches!(r.hp_kind, 2 | 11) && r.kind == 1;
+        let calls = battle_ai::SUMMONS.contains(&c.index);
+        // Another is called, or macca scattered: nobody is struck.
+        let plain = calls || s == SCATTER;
+        if plain && SKILL_LOOKS[s].effect && !self.cuts.contains_key(&s) {
+            return Err("no effect timing");
+        }
+        if plain {
+            let there = calls || c.select != 0;
+            let calm = self.skill_motion(actor, s).is_some_and(|m| m.end_kind != 2 && m.move_kind != 3);
+            return if there && calm { Ok(()) } else { Err("its motion") };
+        }
         if r.kind > 1 || !(matches!(r.hp_kind, 1 | 3 | 6 | 8 | 0xC | 0xE) || healing || bare) {
             return Err("its kind of damage");
         }
@@ -2077,7 +2230,7 @@ impl Fight {
             1 if self.aim_dir(actor, t).1 >= AIM_WIDE => Ok(()),
             1 => Err("aiming far aside"),
             2 if r.target_kind != 0 => Ok(()),
-            2 if one && !battle_rules::friends(actor, t) => Ok(()),
+            2 if one && t != actor => Ok(()),
             _ => Err("its move"),
         }
     }
@@ -2142,6 +2295,210 @@ impl Fight {
             let (end, id) = (self.actions[k].times[d].end, self.actions[k].id);
             self.add(end, 0, K_RETURN, id, d, 1, 0);
         }
+    }
+
+    /// The empty places an enemy may call another to.
+    fn open_places(&self) -> u16 {
+        let most = encounter(self.setup.encounter).map_or(0, |e| usize::from(e.max_party));
+        if self.calls == 0 {
+            return 0;
+        }
+        let empty = |i: &usize| self.forms[*i].stat & F_USED == 0;
+        ENEMY.take(most).filter(empty).fold(0, |m, i| m | 1 << i)
+    }
+
+    /// An enemy calls another to place `d` at tick `frame` of its action.
+    fn call(&mut self, k: usize, d: usize, frame: i32) {
+        let (actor, id, demon) = {
+            let a = &self.actions[k];
+            (a.actor, a.id, a.summon)
+        };
+        if self.calls > 0 {
+            self.calls -= 1;
+        }
+        self.add(frame, 0, K_CALL, id, d, i32::from(demon), 0);
+        self.add(frame + 1, 0, K_COLOUR, id, d, 0, 0);
+        self.add(frame + 1, 0, K_ALPHA, id, d, CALL_ALPHA, FULL_ALPHA);
+        self.add(frame + CALL_COLOUR_AT, 0, K_COLOUR, id, d, CALL_COLOUR, OWN_COLOUR);
+        tl_set(&mut self.actions[k].times[actor], frame, CALL_LOCK, CALL_END);
+        let hp = ENEMY_FORMATS.get(usize::from(demon)).map_or(0, |f| i32::from(f.hp));
+        self.actions[k].times[d].hp = hp;
+        log::debug!("battle: place {actor} calls demon {demon} to place {d}");
+    }
+
+    /// The enemy called to `place` is there: every enemy at its new spot, and its turn to come in this side's order.
+    pub fn join(&mut self, place: usize, unit: Unit, form: Form, spots: &[(usize, [f32; 3])]) {
+        self.places[place] =
+            Place { flag: IN | ENEMY_SIDE, skills_owned: unit.skills.clone(), unit, ..Place::default() };
+        let stat = F_USED | F_MODEL | F_SHOWN | F_ENEMY_SIDE;
+        self.forms[place] = Form { stat, colour: 0, alpha: 0, tinted: true, ..form };
+        for &(i, at) in spots {
+            (self.forms[i].home, self.forms[i].pos) = (at, at);
+        }
+        self.enemies += 1;
+        self.loading = true;
+        for i in 0..ORDER {
+            if usize::try_from(self.order[i]).is_ok_and(|o| !self.alive(o)) {
+                self.order[i] = -1;
+            }
+        }
+        if self.state & ENEMY_TURN == 0 {
+            return;
+        }
+        let from = (self.order_index + 1).max(0) as usize;
+        let Some(slot) = (from..ORDER).find(|&i| self.order[i] < 0) else { return };
+        self.order[slot] = place as i8;
+        // The rest of the order by speed, empty entries where they are.
+        let at: Vec<usize> = (from..ORDER).filter(|&i| self.order[i] >= 0).collect();
+        let units: Vec<(usize, i32)> = at
+            .iter()
+            .map(|&i| self.order[i] as usize)
+            .map(|o| (o, party::stat(&self.places[o].unit, AGILITY)))
+            .collect();
+        for (&i, o) in at.iter().zip(order(&units)) {
+            self.order[i] = o as i8;
+        }
+    }
+
+    /// Macca scattered in panic: the party loses some of its own, or gets some of what an enemy carries.
+    fn scatter(&mut self, k: usize, frame: i32, rng: &mut Rng) {
+        let actor = self.actions[k].actor;
+        let luck = |u: &Unit| party::stat(u, LUCK) as f32 / (f32::from(u.level) / 5.0 + 4.0);
+        let unit = &self.places[actor].unit;
+        let enemy = self.places[actor].flag & ENEMY_SIDE != 0;
+        let base = if enemy {
+            let carried = ENEMY_FORMATS.get(usize::from(unit.id)).map_or(0, |f| f.macca);
+            (f32::from(carried) * luck(&self.places[0].unit)) as i32
+        } else {
+            let l = luck(unit);
+            if l.abs() < 0.001 { 0 } else { (self.macca as f32 / 20.0 / l) as i32 }
+        };
+        let r = rng.next_f32() - 0.5;
+        let mut n = ((r + r) * 0.1 * base as f32 + base as f32) as i32;
+        if !enemy && matches!(self.setup.difficulty, 0 | 1) {
+            n /= 10;
+        }
+        n = n.max(1);
+        if !enemy {
+            n = -n.min(self.macca);
+        }
+        self.macca_change += n;
+        tl_set(&mut self.actions[k].times[actor], frame, SCATTER_TICKS, SCATTER_TICKS);
+        log::debug!("battle: place {actor} scatters macca ({n})");
+    }
+
+    /// Whether a panic or a curse takes a unit over as it gets ready.
+    fn out_of_mind(&mut self, k: usize, rng: &mut Rng) -> bool {
+        let actor = self.actions[k].actor;
+        let u = &self.places[actor].unit;
+        if u.bad_status & STATUS == PANIC && self.actions[k].kind != 3 {
+            let enemy = u.flag & (HERO | 0x20) == 0x20;
+            if rng.below(100) >= if enemy { WILL_ENEMY } else { WILL_PLAYER } {
+                return true;
+            }
+        }
+        if u.bad_status & CURSED != 0 && rng.below(CURSE_TAKES) == 0 {
+            self.hold("what a curse makes a unit do");
+        }
+        false
+    }
+
+    /// A panicking or charmed unit picks something to do. False: the battle holds.
+    fn whim(&mut self, k: usize, rng: &mut Rng) -> bool {
+        let actor = self.actions[k].actor;
+        let u = &self.places[actor].unit;
+        let mut list = if u.bad_status & STATUS == CHARM {
+            CHARMED.to_vec()
+        } else if u.flag & HERO != 0 {
+            HERO_PANICS.to_vec()
+        } else if u.flag & 0x20 != 0 {
+            ENEMY_PANICS.to_vec()
+        } else {
+            DEMON_PANICS.to_vec()
+        };
+        if self.state & NO_LEAVE != 0 {
+            list.retain(|w| w.0 != Whim::Talk);
+        }
+        let mut c = Choice { command: C_DAZED, ..Choice::default() };
+        for _ in 0..WHIMS {
+            let sum: u32 = list.iter().map(|w| w.1).sum();
+            if sum == 0 {
+                break;
+            }
+            let r = rng.below(sum);
+            let mut acc = 0;
+            let n = list.iter().position(|w| {
+                acc += w.1;
+                r < acc
+            });
+            let Some(n) = n else { break };
+            if list[n].0 == Whim::Talk {
+                self.hold("a panicking unit's talk");
+                return false;
+            }
+            if let Some(found) = self.act_out(actor, list[n].0, rng) {
+                c = found;
+                break;
+            }
+            list[n].1 = 0;
+        }
+        log::debug!("battle: place {actor} is out of its mind: command {} ({:#x})", c.command, c.index);
+        if c.command == C_SKILL
+            && let Err(why) = self.skill_ported(actor, &c)
+        {
+            self.hold(&format!("skill {:#x} of a unit out of its mind ({why})", c.index));
+            return false;
+        }
+        let a = &mut self.actions[k];
+        (a.command, a.index, a.select, a.summon) = (c.command, c.index, c.select, 0);
+        true
+    }
+
+    /// The action of a whim, unless it can't be done.
+    fn act_out(&mut self, me: usize, whim: Whim, rng: &mut Rng) -> Option<Choice> {
+        let (command, index, turned) = match whim {
+            Whim::Attack => (C_ATTACK, 0, true),
+            Whim::Heal => (C_SKILL, self.own_skill(me, HEALS, rng)?, true),
+            Whim::Raise => (C_SKILL, self.own_skill(me, RAISES, rng)?, true),
+            Whim::Macca => {
+                if me < 4 && self.macca == 0 {
+                    return None;
+                }
+                let p = &mut self.places[me];
+                if p.unit.flag & 0x20 != 0 && p.flag & SCATTERED != 0 {
+                    return None;
+                }
+                p.flag |= SCATTERED;
+                (C_SKILL, SCATTER as i32, false)
+            }
+            Whim::Leave => {
+                let u = &self.places[me].unit;
+                let can = u.flag & HERO == 0 && u.id < LEAVES_BELOW;
+                return can.then(|| Choice { command: C_LEAVE, ..Choice::default() });
+            }
+            Whim::Talk | Whim::Nothing => return Some(Choice { command: C_DAZED, ..Choice::default() }),
+        };
+        let (kind, area, rule) = battle_ai::target_kind(&self.places, me, command, index, turned);
+        let mut valid = battle_ai::valid_targets(&self.places, me, kind, area, rule);
+        if valid.is_empty() {
+            return None;
+        }
+        if kind == 0 {
+            valid = vec![valid[rng.below(valid.len() as u32) as usize]];
+        }
+        let select = valid.iter().fold(0, |m, &i| m | 1 << i);
+        Some(Choice { command, index, select, summon: 0 })
+    }
+
+    /// One of the unit's own skills among `among`, by chance.
+    fn own_skill(&self, me: usize, among: std::ops::RangeInclusive<i32>, rng: &mut Rng) -> Option<i32> {
+        let own: Vec<i32> = if me < 4 {
+            self.places[me].unit.skills.iter().copied().filter(|s| among.contains(s)).collect()
+        } else {
+            let ai = DEVIL_AI.get(usize::from(self.places[me].unit.id))?;
+            ai.rows.iter().flatten().map(|r| i32::from(r.1)).filter(|s| among.contains(s)).collect()
+        };
+        (!own.is_empty()).then(|| own[rng.below(own.len() as u32) as usize])
     }
 
     /// A turn lost to a status.
@@ -2379,6 +2736,7 @@ impl Fight {
                     f.tinted = true;
                 }
             }
+            K_CALL => ev.push(Event::Call { place: d, demon: p.a as u16 }),
             K_RETURN => self.unit_returns(d, p.a != 0, ev),
             K_FORM_BITS => {
                 let f = &mut self.forms[d];
@@ -2766,7 +3124,7 @@ mod tests {
     fn enemy_skill_lands_when_its_effect_says() {
         // Agi (skill 1): the target reacts 12 ticks into a 55 tick effect.
         let mut f = against(61, 1);
-        let c = Choice { command: C_SKILL, index: 1, select: 1 };
+        let c = Choice { command: C_SKILL, index: 1, select: 1, summon: 0 };
         assert_eq!(f.skill_ported(4, &c), Ok(()));
         f.actions =
             vec![Action { id: 1, actor: 4, command: C_SKILL, index: 1, select: 1, ..Action::default() }];
@@ -2810,7 +3168,7 @@ mod tests {
         // Beast Eye gives two, Dragon Eye four.
         for (skill, n) in [(0xDB, 2), (0xDC, 4)] {
             let mut f = against(61, skill);
-            let c = Choice { command: C_SKILL, index: skill as i32, select: 1 << 4 };
+            let c = Choice { command: C_SKILL, index: skill as i32, select: 1 << 4, summon: 0 };
             assert_eq!(f.skill_ported(4, &c), Ok(()));
             f.press = Press { full: 1, total: 1 };
             f.actions = vec![Action {
@@ -2849,7 +3207,7 @@ mod tests {
         let mut f = against(61, 0x24);
         f.places[4].unit.hp = 1;
         f.places[4].unit.max_hp = 500;
-        let c = Choice { command: C_SKILL, index: 0x24, select: 1 << 4 };
+        let c = Choice { command: C_SKILL, index: 0x24, select: 1 << 4, summon: 0 };
         assert_eq!(f.skill_ported(4, &c), Ok(()));
         f.actions = vec![Action {
             id: 1,
@@ -2873,13 +3231,13 @@ mod tests {
 
     #[test]
     fn skills_with_unported_effects_are_not_ported() {
-        // Skill 0x3E charms.
-        let f = against(61, 0x3E);
-        assert!(f.skill_ported(4, &Choice { command: C_SKILL, index: 0x3E, select: 1 }).is_err());
+        // Petradi turns to stone.
+        let f = against(61, 0x30);
+        assert!(f.skill_ported(4, &Choice { command: C_SKILL, index: 0x30, select: 1, summon: 0 }).is_err());
         // Agi without magic to pay for it.
         let mut f = against(61, 1);
         f.places[4].unit.mp = 0;
-        assert!(f.skill_ported(4, &Choice { command: C_SKILL, index: 1, select: 1 }).is_err());
+        assert!(f.skill_ported(4, &Choice { command: C_SKILL, index: 1, select: 1, summon: 0 }).is_err());
     }
 
     #[test]
@@ -2887,11 +3245,78 @@ mod tests {
         let mut f = against(61, 1);
         f.actions =
             vec![Action { id: 1, actor: 4, command: C_SKILL, index: 1, select: 1, ..Action::default() }];
-        f.ready(0, &mut Vec::new());
+        f.ready(0, &mut Rng::seeded(1), &mut Vec::new());
         assert!(!f.held);
         let mp = f.packets.iter().find(|p| p.kind == K_MP).expect("its cost");
         assert_eq!((mp.start, mp.a), (1, -3));
         assert_eq!(f.shot.change, SHOT_SKILL_START);
         assert!(f.packets.iter().any(|p| p.kind == K_MOTION));
+    }
+
+    #[test]
+    fn a_charmed_unit_strikes_its_own_side() {
+        let mut f = fight(100, 40);
+        f.places[4].unit.bad_status = CHARM;
+        let mut rng = Rng::seeded(3);
+        let c = f.act_out(4, Whim::Attack, &mut rng);
+        // Alone on its side there is nobody else to strike.
+        assert_eq!(c, None);
+        f.places[5] = f.places[4].clone();
+        f.places[5].unit.bad_status = 0;
+        let c = f.act_out(4, Whim::Attack, &mut rng).unwrap();
+        assert_eq!((c.command, c.select), (C_ATTACK, 1 << 5));
+    }
+
+    #[test]
+    fn an_enemy_scatters_macca_once() {
+        let mut f = fight(100, 40);
+        f.places[4].unit.bad_status = PANIC;
+        let mut rng = Rng::seeded(3);
+        let c = f.act_out(4, Whim::Macca, &mut rng).unwrap();
+        assert_eq!((c.index, c.select), (SCATTER as i32, 1 << 4));
+        assert_eq!(f.act_out(4, Whim::Macca, &mut rng), None);
+        // The hero without macca has none to scatter; with some, a tenth of the share goes on the easier settings.
+        assert_eq!(f.act_out(0, Whim::Macca, &mut rng), None);
+        f.macca = 10_000;
+        f.actions.push(Action { actor: 0, ..Action::default() });
+        f.scatter(0, 0, &mut rng);
+        // 10000 / 20 over luck 5 / (30 / 5 + 4), a tenth of it, give or take a tenth.
+        assert!((-110..=-90).contains(&f.macca_change), "{}", f.macca_change);
+    }
+
+    #[test]
+    fn panic_takes_a_unit_over_by_its_side() {
+        let mut f = fight(100, 40);
+        let mut rng = Rng::seeded(9);
+        f.places[0].unit.bad_status = PANIC;
+        f.places[4].unit.bad_status = PANIC;
+        f.actions.push(Action::default());
+        let mut taken = |f: &mut Fight, actor| {
+            f.actions[0].actor = actor;
+            (0..2000).filter(|_| f.out_of_mind(0, &mut rng)).count()
+        };
+        assert!((1300..1500).contains(&taken(&mut f, 0)));
+        assert!((1750..1850).contains(&taken(&mut f, 4)));
+    }
+
+    #[test]
+    fn a_called_enemy_joins_the_order_by_speed() {
+        let mut f = fight(100, 40);
+        f.setup.encounter = 145;
+        f.calls = 4;
+        // Four places at most, the first taken.
+        assert_eq!(f.open_places(), 0b1110 << 4);
+        f.state |= ENEMY_TURN;
+        f.order = [-1; ORDER];
+        (f.order[0], f.order[1], f.order_index) = (4, 6, 0);
+        f.places[6] = f.places[4].clone();
+        f.forms[6].stat = F_USED | F_SHOWN | F_ENEMY_SIDE;
+        f.places[6].unit.stats[4] = 3;
+        let fast = unit(0x23, 52, 30, 5, [3, 0, 3, 3, 9, 3]);
+        f.join(5, fast, Form::default(), &[(4, [1.0, 0.0, 400.0])]);
+        assert_eq!(f.order[..4], [4, 5, 6, -1]);
+        assert!(f.loading && f.enemies == 2 && f.forms[4].home[0] == 1.0);
+        f.calls = 0;
+        assert_eq!(f.open_places(), 0);
     }
 }

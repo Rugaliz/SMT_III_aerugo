@@ -39,6 +39,8 @@ const ACT_ATTACK: u16 = 0x8000;
 const ACT_LEAVE: u16 = 0x8001;
 const ACT_PASS: u16 = 0x8002;
 const ACT_NINE: u16 = 0x8003;
+/// The skills enemies call others with.
+pub const SUMMONS: [i32; 7] = [0xDE, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xFC];
 /// Commands: attack, skill, pass, leave, the ninth.
 pub const ATTACK: i32 = 0;
 pub const SKILL: i32 = 1;
@@ -72,6 +74,8 @@ pub struct Situation {
     pub players: i32,
     pub enemies: i32,
     pub hero_level: i32,
+    /// The empty places an enemy may call another to (bit per place).
+    pub open: u16,
     /// What the choice needed that is not ported, once it met such a thing: the choice then does not count.
     pub missing: RefCell<Option<String>>,
 }
@@ -86,16 +90,17 @@ impl Situation {
     }
 }
 
-/// What an enemy chose: its command, the command's value (a skill) and its targets (bit per place).
+/// What an enemy chose: its command, the command's value (a skill), its targets (bit per place) and the demon it calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Choice {
     pub command: i32,
     pub index: i32,
     pub select: u16,
+    pub summon: u16,
 }
 
 const fn pass() -> Choice {
-    Choice { command: PASS, index: 0, select: 0 }
+    Choice { command: PASS, index: 0, select: 0, summon: 0 }
 }
 
 fn bit(i: usize) -> u32 {
@@ -219,8 +224,12 @@ fn check(ai: &DevilAi, p: &mut [Place], s: &Situation, n: usize, found: &mut u32
 
 /// The kind of targeting (0 one, 1 a side, 2 everyone), the area (1 own side, 2 the other, 3 both) and the rule of
 /// command `command` with skill `skill`.
-fn target_kind(p: &[Place], me: usize, command: i32, skill: i32) -> (u8, u8, u8) {
+/// `turned`: a unit out of its mind aims at the other side than usual, itself left out of its attacks.
+pub fn target_kind(p: &[Place], me: usize, command: i32, skill: i32, turned: bool) -> (u8, u8, u8) {
     if command == ATTACK {
+        if turned {
+            return (0, 1, 2);
+        }
         let all = p[me].skills_owned.contains(&ATTACK_ALL);
         return (u8::from(all), 2, 0);
     }
@@ -228,7 +237,7 @@ fn target_kind(p: &[Place], me: usize, command: i32, skill: i32) -> (u8, u8, u8)
     let kind = if matches!(r.target_kind, 1 | 2) { r.target_kind } else { 0 };
     let mut area = 0;
     if r.target_area & 1 != 0 {
-        area = 1;
+        area = if turned { 2 } else { 1 };
     }
     if r.target_area & 2 != 0 {
         area |= 2;
@@ -271,11 +280,17 @@ pub fn aim(
     if c.command > SKILL && c.command != 5 {
         return Some(0);
     }
-    let (kind, area, rule) = target_kind(p, s.me, c.command, c.index);
-    if rule & 0xC != 0 {
+    let (kind, area, rule) = target_kind(p, s.me, c.command, c.index, false);
+    let calls = c.command == SKILL && SUMMONS.contains(&c.index);
+    if rule & 0xC != 0 && !calls {
         s.miss(&format!("target rule {rule:#x} (summon places)"));
     }
-    let valid = valid_targets(p, s.me, kind, area, rule);
+    let valid = if calls {
+        (0..PLACES).filter(|&i| s.open & 1 << i != 0).collect()
+    } else {
+        valid_targets(p, s.me, kind, area, rule)
+    };
+    let code = if calls { 8 } else { code };
     if ai.level != 0 {
         s.miss(&format!("insight level {}", ai.level));
     }
@@ -332,13 +347,13 @@ pub fn aim(
 }
 
 /// Turn table action `act` into a command.
-fn command_of(s: &Situation, act: u16) -> Choice {
+pub fn command_of(act: u16) -> Choice {
     match act {
         ACT_ATTACK => Choice { command: ATTACK, ..pass() },
         ACT_LEAVE => Choice { command: LEAVE, ..pass() },
         ACT_PASS => pass(),
         ACT_NINE => Choice { command: NINE, ..pass() },
-        a if a < ACT_ATTACK => Choice { command: SKILL, index: i32::from(a), select: 0 },
+        a if a < ACT_ATTACK => Choice { command: SKILL, index: i32::from(a), ..pass() },
         a => {
             let index = match a & 0xF000 {
                 0x9000 => 0xE2,
@@ -349,8 +364,7 @@ fn command_of(s: &Situation, act: u16) -> Choice {
                 0xF000 => 0xDE,
                 _ => return Choice { command: NINE, ..pass() },
             };
-            s.miss(&format!("a summon or call ({a:#x})"));
-            Choice { command: SKILL, index, select: 0 }
+            Choice { command: SKILL, index, select: 0, summon: a & 0xFFF }
         }
     }
 }
@@ -374,7 +388,7 @@ pub fn run_row(ai: &DevilAi, p: &[Place], s: &Situation, found: u32, tbl: usize,
         }) else {
             return pass();
         };
-        let mut c = command_of(s, row[k].1);
+        let mut c = command_of(row[k].1);
         let target = row[k].2;
         match aim(ai, p, s, found, &c, target >> 16, target & 0xFFFF, rng) {
             Some(select) => {
@@ -400,7 +414,7 @@ pub fn flee_or_table(ai: &DevilAi, p: &mut [Place], s: &Situation, can_leave: bo
     if s.hero_level >= i32::from(me.level) + 15 && can_leave && percent(me) <= 60 {
         let r = rng.below(100) + 1;
         if r <= 30 {
-            return Choice { command: LEAVE, index: 0, select: 0 };
+            return Choice { command: LEAVE, ..pass() };
         }
     }
     run(ai, p, s, rng)

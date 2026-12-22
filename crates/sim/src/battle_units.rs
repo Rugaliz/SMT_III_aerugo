@@ -51,6 +51,24 @@ pub struct Form {
     pub stock: Option<usize>,
     /// Ticks since it began fading in (None: not fading).
     pub fading: Option<u32>,
+    /// Called during the battle: its fade is the battle's own.
+    pub called: bool,
+}
+
+impl Form {
+    /// An enemy called during the battle, its model asked for.
+    pub fn called(demon: u16) -> Self {
+        Self {
+            used: true,
+            enemy: true,
+            demon,
+            visual: visual(demon),
+            rot: [0.0, 0.0, 0.0, 1.0],
+            load: Load::Asked,
+            called: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// The entrance fade: the alpha rises over 15 steps from the tick after it starts, then the colour, black until

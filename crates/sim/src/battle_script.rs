@@ -41,6 +41,7 @@ const LEAVE: u16 = 49;
 const PASS: u16 = 50;
 const SKILL: u16 = 51;
 const RUN_TABLE: u16 = 61;
+const CALL: u16 = 226;
 const TURN: u16 = 224;
 const CERTAIN_CRITICAL: u16 = 246;
 const PRESS_ACTIONS: u16 = 332;
@@ -149,7 +150,7 @@ impl Host<'_, '_> {
     fn act(&mut self, command: i32, index: i32) {
         // Targets stay as they were until a command sets them.
         let select = self.choice.map_or(0, |c| c.select);
-        self.choice = Some(Choice { command, index, select });
+        self.choice = Some(Choice { command, index, select, summon: 0 });
     }
 }
 
@@ -230,6 +231,13 @@ impl ScriptHost for Host<'_, '_> {
             LEAVE => self.act(battle_ai::LEAVE, 0),
             PASS => self.act(battle_ai::PASS, 0),
             SKILL => self.act(battle_ai::SKILL, v),
+            CALL => {
+                self.act(battle_ai::SKILL, v);
+                let demon = work.int_arg(self, 1);
+                if let Some(c) = &mut self.choice {
+                    c.summon = demon as u16;
+                }
+            }
             TURN => work.set_return(self.s.turn),
             CERTAIN_CRITICAL => self.places[me].flag |= battle_ai::CERTAIN_CRITICAL,
             PRESS_ACTIONS => work.set_return(i32::from(self.places[me].counters[PRESS_COUNTER])),
@@ -316,7 +324,7 @@ pub fn skills(file: &Script, script: usize) -> Vec<usize> {
         .filter(|w| {
             Op::from_code(w[0]) == Some(Op::PushShort)
                 && Op::from_code(w[1]) == Some(Op::Command)
-                && operand(w[1]) == SKILL as i16
+                && [SKILL as i16, CALL as i16].contains(&operand(w[1]))
         })
         .filter_map(|w| usize::try_from(operand(w[0])).ok())
         .collect()
