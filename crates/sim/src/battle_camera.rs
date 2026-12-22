@@ -119,6 +119,16 @@ fn lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 }
 
 impl BattleCamera {
+    /// Stand at `pos`, turned by `rot`.
+    pub fn look_from(&mut self, pos: [f32; 3], rot: [f32; 4]) {
+        let [x, y, z, w] = rot;
+        // (0, 0, 1) turned the other way round: the original applies the turn inverted.
+        let d = [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)];
+        self.direction = d;
+        self.target = std::array::from_fn(|i| pos[i] + d[i]);
+        (self.distance, self.fovy) = (1.0, FOVY);
+    }
+
     /// Where the eye stands.
     pub fn eye(&self) -> [f32; 3] {
         std::array::from_fn(|i| self.target[i] - self.direction[i] * self.distance)
@@ -223,6 +233,18 @@ impl BattleCamera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_script_view_looks_at_the_enemy_it_shows() {
+        // A view the game's scripts use on an enemy standing at (0, 0, 400), seen from its left.
+        let mut c = BattleCamera::default();
+        c.look_from([-58.41, -110.9, 174.91], [-0.15, -0.14, 0.02, 0.98]);
+        let at = 225.0 / c.direction[2];
+        let x = -58.41 + c.direction[0] * at;
+        assert!(x.abs() < 15.0, "{x}");
+        assert!(c.direction[1] < 0.0, "{:?}", c.direction);
+        assert_eq!(c.eye().map(|v| (v * 10.0).round()), [-584.0, -1109.0, 1749.0]);
+    }
 
     #[test]
     fn start_camera_waits_for_the_enemies_then_finishes() {

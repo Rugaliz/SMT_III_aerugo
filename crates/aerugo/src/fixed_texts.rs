@@ -73,7 +73,7 @@ impl FixedTexts {
         Ok(d.to_vec())
     }
 
-    /// The enemies' script file `n` among the data (0 the usual one, 1 the late one).
+    /// The enemies' script file `n` among the data (0 the usual one, 1 the second).
     pub fn enemy_scripts(&self, n: usize) -> Result<Vec<u8>> {
         let marks = self.data.windows(SCRIPT_MARK.len()).enumerate();
         let mark = marks.filter(|(_, w)| *w == SCRIPT_MARK).map(|(i, _)| i).nth(n);

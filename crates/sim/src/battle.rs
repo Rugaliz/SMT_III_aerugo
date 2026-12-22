@@ -4,6 +4,7 @@
 
 use crate::battle_camera::{BattleCamera, Seen};
 use crate::battle_flow::{self, Event, Fight};
+use crate::battle_script;
 use crate::battle_tint::Tint;
 use crate::battle_units::{self, Form, Load};
 use crate::encounter_tables::{ENCOUNTERS, PACKS};
@@ -146,11 +147,10 @@ const SKY_ALPHA_ROWS: usize = 80;
 
 /// The bundle of the skills' effect files.
 const SKILL_EFFECTS: &str = "sobed";
-/// The event flags the enemies' scripts keep for one battle, and what makes them use the second file: a flag, or being
-/// in one of these fields.
+/// The event flags the enemies' scripts keep for one battle, and the fields in which they use the second
+/// file (which one edition uses everywhere).
 const SCRIPT_FLAGS: std::ops::Range<i32> = 0xBF0..0xC00;
-const LATE_SCRIPTS_FLAG: i32 = 0xE80;
-const LATE_SCRIPTS_FIELDS: [i32; 2] = [0x104, 0x105];
+const SECOND_SCRIPTS_FIELDS: [i32; 2] = [0x104, 0x105];
 
 /// The battle's main process; the sequence ends once it is gone.
 const PROCESS: &str = "BattleMain";
@@ -178,6 +178,8 @@ struct Battle {
     intro: Option<Intro>,
     intro_ticks: u32,
     camera: BattleCamera,
+    /// The camera as it was before an enemy's script placed it.
+    old_view: Option<BattleCamera>,
     stage_camera: Option<i32>,
     start_camera: bool,
     tint: Tint,
@@ -308,6 +310,58 @@ fn first_strike<C: EventHost>(ctx: &mut C, b: &mut Battle) {
     }
 }
 
+/// What the enemies' scripts reach while they run.
+struct ScriptStage<'a, C> {
+    ctx: &'a mut C,
+    forms: &'a [Form],
+    camera: &'a mut BattleCamera,
+    /// The camera as it was before scripts placed it.
+    old: &'a mut Option<BattleCamera>,
+}
+
+impl<C: EventHost> battle_script::Stage for ScriptStage<'_, C> {
+    fn global(&mut self) -> &mut crate::global::GlobalWork {
+        self.ctx.global()
+    }
+
+    fn start_messages(&mut self, data: Vec<u8>, demon: u16) -> i32 {
+        let handle = self.ctx.with_messages(|m, _| m.initialize(data));
+        let name = crate::field::variable_text(self.ctx, crate::field::VARIABLE_DEMON, i32::from(demon));
+        if let Some(name) = name.filter(|_| handle >= 0) {
+            self.ctx.with_messages(|m, _| m.set_variable(handle, 0, name));
+        }
+        handle
+    }
+
+    fn end_messages(&mut self, handle: i32) {
+        self.ctx.with_messages(|m, env| m.release(handle, env.view));
+    }
+
+    fn message(&mut self, handle: i32, n: i32) -> bool {
+        self.ctx.with_messages(|m, env| m.message_command(handle, n, env))
+    }
+
+    fn open_window(&mut self, handle: i32) {
+        self.ctx.with_messages(|m, _| m.open_window_command(handle));
+    }
+
+    fn close_window(&mut self, handle: i32) -> bool {
+        self.ctx.with_messages(|m, env| m.close_window_command(handle, env.view))
+    }
+
+    fn look_from(&mut self, pos: [f32; 3], rot: [f32; 4]) {
+        log::debug!("battle: a script looks from {pos:?}");
+        self.old.get_or_insert_with(|| self.camera.clone());
+        self.camera.look_from(pos, rot);
+    }
+
+    fn show(&mut self, place: usize, shown: bool) {
+        if let Some(id) = self.forms.get(place).filter(|f| f.used && !f.gone).and_then(|f| f.unit) {
+            self.ctx.scene().show_unit(id, shown);
+        }
+    }
+}
+
 /// The turns: started once both sides stand, run each tick, and the party's units handed back at the end. Whether
 /// the battle is over.
 fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
@@ -346,11 +400,12 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
         for n in SCRIPT_FLAGS {
             g.clear_flag(n);
         }
-        let late = g.flag(LATE_SCRIPTS_FLAG);
+        let edition = g.flag(crate::name_tags::EDITION_FLAG);
         let mut fight = Fight::new(setup, units, forms);
         if fight.scripted() {
-            let late = late || LATE_SCRIPTS_FIELDS.contains(&ctx.field().field);
-            match ctx.enemy_scripts(late).map(|d| crate::script::Script::parse(&d)) {
+            ctx.load_enemy_texts(edition);
+            let second = edition || SECOND_SCRIPTS_FIELDS.contains(&ctx.field().field);
+            match ctx.enemy_scripts(second).map(|d| crate::script::Script::parse(&d)) {
                 Some(Ok(s)) => fight.set_scripts(std::rc::Rc::new(s)),
                 Some(Err(e)) => log::error!("the enemies' scripts: {e}"),
                 None => log::error!("the enemies' scripts are missing"),
@@ -371,12 +426,15 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
     let Some(f) = &mut b.fight else { return false };
     let mut rng = ctx.scene().random;
     let mut ev = Vec::new();
-    let mut global = ctx.global().clone();
     {
         let pad = |button: u32, context: i32, check| ctx.name_pad(button, context, check);
-        f.tick(&pad, &mut global, &mut rng, &mut ev);
+        f.tick(&pad, &mut rng, &mut ev);
     }
-    *ctx.global() = global;
+    {
+        let mut stage =
+            ScriptStage { ctx: &mut *ctx, forms: &b.forms, camera: &mut b.camera, old: &mut b.old_view };
+        f.script_tick(&mut stage, &mut rng);
+    }
     ctx.scene().random = rng;
     for e in ev {
         match e {
@@ -404,6 +462,9 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 sounds.play_effect_named(backend, name);
             }
             Event::Hide(place) => {
+                if let Some(f) = b.forms.get_mut(place) {
+                    f.gone = true;
+                }
                 if let Some(id) = b.forms.get(place).and_then(|f| f.unit) {
                     ctx.scene().show_unit(id, false);
                 }
@@ -414,6 +475,17 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                     let (sounds, backend) = ctx.sounds();
                     let n = sounds.music_number(name);
                     sounds.fade_out_music_number(backend, n);
+                }
+            }
+            Event::ViewBack => {
+                if let Some(old) = b.old_view.take() {
+                    b.camera = old;
+                }
+                // The party is kept out of sight again (what the other shots show is not ported).
+                for form in &b.forms {
+                    if let Some(id) = form.unit.filter(|_| form.used && !form.gone) {
+                        ctx.scene().show_unit(id, form.enemy && !form.hidden);
+                    }
                 }
             }
             Event::EncounterReset => crate::encounter::reset(ctx.global()),
@@ -580,9 +652,7 @@ fn main<C: EventHost>(ctx: &mut C, b: &mut Battle) {
         (2, 2) => {
             b.start_camera = true;
             let e = &mut ctx.scene().effects.encounter;
-            if b.call.shows_at_once() {
-                log::warn!("encounters that show their enemies at once are not ported");
-            } else if e.on {
+            if !b.call.shows_at_once() && e.on {
                 e.fade();
             }
             b.step = 3;
@@ -687,7 +757,18 @@ fn intro<C: EventHost>(ctx: &mut C, b: &mut Battle) {
         }
         Intro::LetIn => {
             if at_once {
-                b.forms.iter_mut().filter(|f| f.enemy).for_each(|f| f.held = false);
+                // All at once, without their entrance, and the screen with them.
+                for f in b.forms.iter_mut().filter(|f| f.used && f.enemy) {
+                    (f.held, f.load) = (false, Load::In);
+                    if let Some(id) = f.unit {
+                        ctx.scene().show_unit(id, true);
+                    }
+                }
+                ctx.fade().fade_in(0, 0, 0, 0);
+                let e = &mut ctx.scene().effects.encounter;
+                if e.on {
+                    e.fade();
+                }
                 b.intro = Some(Intro::Party);
             } else if b.intro_ticks.is_multiple_of(LET_IN_EVERY) {
                 match b.forms.iter_mut().find(|f| f.used && f.enemy && f.held) {
@@ -724,7 +805,6 @@ fn intro<C: EventHost>(ctx: &mut C, b: &mut Battle) {
         }
     }
     b.intro_ticks += 1;
-    let _ = ctx;
 }
 
 /// One tick of the camera: the start camera once asked for, and the pose given to the stage's camera.

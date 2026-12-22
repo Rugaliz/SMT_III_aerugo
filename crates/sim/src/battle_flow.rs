@@ -12,13 +12,13 @@ use crate::battle_ai::{self, Choice, Place, Situation};
 use crate::battle_menu::{self, Menu, Pad, Targets};
 use crate::battle_rule_tables::{DEMON_RULES, SPECIAL_VALUES};
 use crate::battle_rules::{self, Fighter, Hit, Strike, Taker};
-use crate::battle_script;
+use crate::battle_script::{self, Running};
 use crate::battle_skill_looks::{MOTION_KINDS, SKILL_LOOKS, SKILL_MOTIONS};
 use crate::battle_turns::{Outcome, Press, Waiting, order};
 use crate::devil_ai_tables::{DEVIL_AI, ENEMY_FORMATS};
 use crate::effect_files::CutTimes;
 use crate::encounter_tables::{ENCOUNTERS, PACKS};
-use crate::global::{GlobalWork, Unit};
+use crate::global::Unit;
 use crate::party;
 use crate::rng::Rng;
 use crate::script::Script;
@@ -264,6 +264,7 @@ const SHOT_SKILL_END: u8 = 10;
 const SHOT_NEGO_END: u8 = 0x11;
 const SHOT_ENEMY_SIDE: u8 = 0x15;
 const SHOT_ENEMY_BAD: u8 = 0x19;
+const SHOT_SCRIPT: u8 = 28;
 /// Ticks the attack shot waits before putting the attacked side back.
 const ATTACK_MOVE_FRAMES: u32 = 11;
 /// Turning: the speed of the turn toward a target (hundredths of the angle left per tick), its most a tick (a
@@ -311,6 +312,8 @@ pub enum Event {
     WhiteOut(u16),
     /// The battle's music fades out.
     MusicFade,
+    /// The camera leaves the view a script gave it, and the units a script showed or hid are as before.
+    ViewBack,
     /// The encounter counts start over.
     EncounterReset,
 }
@@ -484,6 +487,8 @@ pub struct Fight {
     /// The enemies' scripts, and the step some of them count.
     scripts: Option<Rc<Script>>,
     script_step: i32,
+    /// The script an enemy is choosing by.
+    running: Option<Running>,
 }
 
 /// The camera's shot state as far as units are concerned: the shot, the one asked for, the ticks until the attacked
@@ -771,11 +776,11 @@ impl Fight {
 
     /// One tick, in the original's order: the actions, the target cursor and units, the turn's phases, the press
     /// camera, colours, the timed effects, then the menu.
-    pub fn tick(&mut self, pad: Pad, global: &mut GlobalWork, rng: &mut Rng, ev: &mut Vec<Event>) {
+    pub fn tick(&mut self, pad: Pad, rng: &mut Rng, ev: &mut Vec<Event>) {
         if self.done || self.held {
             return;
         }
-        self.actions_tick(global, rng, ev);
+        self.actions_tick(rng, ev);
         // Processes started this tick first run the next one.
         if let Some(t) = self.targets.as_mut().filter(|_| !std::mem::take(&mut self.targets_new)) {
             let mut se = Vec::new();
@@ -828,7 +833,7 @@ impl Fight {
     fn shots_tick(&mut self, ev: &mut Vec<Event>) {
         self.shot_from_step();
         if self.shot.state != self.shot.change {
-            let new = self.shot.change;
+            let (old, new) = (self.shot.state, self.shot.change);
             if ![SHOT_SKILL_START, 8, 9, 0, SHOT_SKILL_END].contains(&new) {
                 self.restart_motions(ev);
             }
@@ -836,17 +841,18 @@ impl Fight {
             match new {
                 SHOT_COMMAND | SHOT_COMMAND_BAD | SHOT_ENEMY_SIDE | SHOT_ENEMY_BAD => {
                     self.pop_positions(None);
-                    for f in &mut self.forms {
-                        if f.stat & (F_USED | F_MODEL) == F_USED | F_MODEL {
-                            f.rot = f.home_rot;
-                        }
-                    }
+                    self.turn_home();
                 }
                 SHOT_ATTACK => self.attack_shot(),
                 SHOT_START => log::warn!("the start shot after the intro is not ported"),
                 _ => {}
             }
-            log::debug!("battle: camera shot {new} (its view is not ported)");
+            if new != SHOT_SCRIPT {
+                if old == SHOT_SCRIPT {
+                    ev.push(Event::ViewBack);
+                }
+                log::debug!("battle: camera shot {new} (its view is not ported)");
+            }
         }
         if self.shot.state == SHOT_ATTACK && self.shot.move_frame != 0 {
             self.shot.move_frame -= 1;
@@ -1203,7 +1209,7 @@ impl Fight {
 
     // ---- Actions.
 
-    fn actions_tick(&mut self, global: &mut GlobalWork, rng: &mut Rng, ev: &mut Vec<Event>) {
+    fn actions_tick(&mut self, rng: &mut Rng, ev: &mut Vec<Event>) {
         for k in 0..self.actions.len() {
             if self.held {
                 return;
@@ -1229,7 +1235,7 @@ impl Fight {
                 let a = &mut self.actions[k];
                 (a.seq, a.seqtime, a.seqcnt, a.passed) = (a.next, 0, 0, false);
                 a.next = 0;
-                self.set(k, global, rng, ev);
+                self.set(k, rng, ev);
             }
         }
     }
@@ -1298,7 +1304,7 @@ impl Fight {
                     }
                 }
             }
-            AI | AISCR => self.go(k, READY),
+            AI | AISCR => self.running.is_none() && self.go(k, READY),
             TARSEL => {
                 let Some(t) = &self.targets else { return false };
                 match t.stat {
@@ -1420,7 +1426,7 @@ impl Fight {
     }
 
     /// A step's start.
-    fn set(&mut self, k: usize, global: &mut GlobalWork, rng: &mut Rng, ev: &mut Vec<Event>) {
+    fn set(&mut self, k: usize, rng: &mut Rng, ev: &mut Vec<Event>) {
         let seq = self.actions[k].seq;
         let actor = self.actions[k].actor;
         match seq {
@@ -1445,16 +1451,9 @@ impl Fight {
                     Some(Targets::new(valid.into_iter().map(|i| (i, self.forms[i].home[0])).collect()));
             }
             AI | AISCR => {
-                let Some(c) = self.enemy_choice(actor, global, rng) else { return };
-                if c.command == C_SKILL {
-                    if let Err(why) = self.skill_ported(actor, &c) {
-                        return self.hold(&format!("enemy skill {:#x} ({why})", c.index));
-                    }
-                } else if !matches!(c.command, C_ATTACK | C_PASS | C_LEAVE) {
-                    return self.hold(&format!("enemy command {}", c.command));
+                if let Some(c) = self.enemy_choice(actor, rng) {
+                    self.take_choice(k, c);
                 }
-                let a = &mut self.actions[k];
-                (a.command, a.index, a.select) = (c.command, c.index, c.select);
             }
             READY => self.ready(k, ev),
             SKILL => self.attack(k, rng),
@@ -1507,8 +1506,18 @@ impl Fight {
         }
     }
 
-    /// The enemy at `me` chooses: by its table, the flee script before it, or its own script of the game's file.
-    fn enemy_choice(&mut self, me: usize, global: &mut GlobalWork, rng: &mut Rng) -> Option<Choice> {
+    /// Whether the battle can be left as far as the encounter goes.
+    fn can_leave(&self) -> bool {
+        self.state & NO_LEAVE == 0
+            && usize::try_from(self.setup.encounter)
+                .ok()
+                .and_then(|i| ENCOUNTERS.get(i))
+                .is_none_or(|e| e.escape != 1)
+    }
+
+    /// The enemy at `me` chooses by its table, or the flee script before it. A script of its own is started and
+    /// chooses later (`script_tick`).
+    fn enemy_choice(&mut self, me: usize, rng: &mut Rng) -> Option<Choice> {
         let Some(ai) = DEVIL_AI.get(usize::from(self.places[me].unit.id)) else {
             self.hold(&format!("the AI of demon {}", self.places[me].unit.id));
             return None;
@@ -1522,40 +1531,85 @@ impl Fight {
             hero_level: i32::from(self.places[0].unit.level),
             ..Situation::default()
         };
-        let can_leave = self.state & NO_LEAVE == 0
-            && usize::try_from(self.setup.encounter)
-                .ok()
-                .and_then(|i| ENCOUNTERS.get(i))
-                .is_none_or(|e| e.escape != 1);
-        let choice = match (ai.script, self.scripts.clone()) {
-            (0, _) => Some(battle_ai::run(ai, &mut self.places, &s, rng)),
-            (FLEE_SCRIPT, _) => Some(battle_ai::flee_or_table(ai, &mut self.places, &s, can_leave, rng)),
-            (n, None) => {
-                s.miss(&format!("script {n}, whose file is missing"));
-                None
+        let choice = match (ai.script, &self.scripts) {
+            (0, _) => battle_ai::run(ai, &mut self.places, &s, rng),
+            (FLEE_SCRIPT, _) => {
+                let can = self.can_leave();
+                battle_ai::flee_or_table(ai, &mut self.places, &s, can, rng)
             }
-            (_, Some(file)) => {
-                let mut keep_order = self.state & KEEP_ORDER != 0;
-                let mut around = battle_script::Around {
-                    global,
-                    can_leave,
-                    moon_age: self.setup.moon_age,
-                    keep_order: &mut keep_order,
-                    step: &mut self.script_step,
-                };
-                let c = battle_script::run(&file, ai, &mut self.places, &s, &mut around, rng);
-                self.state = self.state & !KEEP_ORDER | if keep_order { KEEP_ORDER } else { 0 };
-                c
+            (n, None) => {
+                self.hold(&format!("enemy AI script {n}, whose file is missing,"));
+                return None;
+            }
+            (n, Some(file)) => {
+                self.running = Some(Running::new(file, n, s));
+                return None;
             }
         };
+        self.accept(&s, Some(choice))
+    }
+
+    /// A choice, unless it needed something not ported: then the battle holds.
+    fn accept(&mut self, s: &Situation, choice: Option<Choice>) -> Option<Choice> {
         if let Some(what) = s.missing.take() {
-            self.hold(&format!(
-                "the choice of demon {} (script {}): {what}",
-                self.places[me].unit.id, ai.script
-            ));
+            let id = self.places[s.me].unit.id;
+            self.hold(&format!("the choice of demon {id}: {what}"));
             return None;
         }
         choice
+    }
+
+    /// Give action `k` what its enemy chose, or hold when that is not ported.
+    fn take_choice(&mut self, k: usize, c: Choice) {
+        if c.command == C_SKILL {
+            if let Err(why) = self.skill_ported(self.actions[k].actor, &c) {
+                return self.hold(&format!("enemy skill {:#x} ({why})", c.index));
+            }
+        } else if !matches!(c.command, C_ATTACK | C_PASS | C_LEAVE) {
+            return self.hold(&format!("enemy command {}", c.command));
+        }
+        let a = &mut self.actions[k];
+        (a.command, a.index, a.select) = (c.command, c.index, c.select);
+    }
+
+    /// One tick of the script an enemy is choosing by, if one runs. Its action goes on once it has ended.
+    pub fn script_tick(&mut self, stage: &mut dyn battle_script::Stage, rng: &mut Rng) {
+        let Some(mut run) = self.running.take() else { return };
+        let me = run.s.me;
+        let Some(ai) = DEVIL_AI.get(usize::from(self.places[me].unit.id)) else { return };
+        let mut keep_order = self.state & KEEP_ORDER != 0;
+        let mut around = battle_script::Around {
+            encounter: self.setup.encounter,
+            can_leave: self.can_leave(),
+            moon_age: self.setup.moon_age,
+            keep_order: &mut keep_order,
+            step: &mut self.script_step,
+        };
+        let now = run.tick(ai, &mut self.places, &mut around, stage, rng);
+        self.state = self.state & !KEEP_ORDER | if keep_order { KEEP_ORDER } else { 0 };
+        if now.looked {
+            self.pop_positions(None);
+            self.turn_home();
+            self.shot(SHOT_SCRIPT);
+        }
+        match now.ended {
+            None => self.running = Some(run),
+            Some(choice) => {
+                let k = self.actions.iter().position(|a| a.actor == me && a.seq == AISCR);
+                if let (Some(c), Some(k)) = (self.accept(&run.s, choice), k) {
+                    self.take_choice(k, c);
+                }
+            }
+        }
+    }
+
+    /// Every unit faces as it was placed.
+    fn turn_home(&mut self) {
+        for f in &mut self.forms {
+            if f.stat & (F_USED | F_MODEL) == F_USED | F_MODEL {
+                f.rot = f.home_rot;
+            }
+        }
     }
 
     fn ready(&mut self, k: usize, ev: &mut Vec<Event>) {
@@ -2520,7 +2574,7 @@ mod tests {
         // 3 -> 5 (the setter, camera skipped), 4, 6, 7, then the action starts.
         let mut phases = Vec::new();
         for _ in 0..6 {
-            f.tick(&none, &mut GlobalWork::default(), &mut rng, &mut ev);
+            f.tick(&none, &mut rng, &mut ev);
             phases.push(f.phase);
         }
         assert_eq!(phases, vec![5, 4, 6, 7, 7, 7]);
@@ -2539,7 +2593,7 @@ mod tests {
         let script = [(8, battle_menu::PAD_CONFIRM), (12, battle_menu::PAD_CONFIRM)];
         let mut phases = Vec::new();
         while !f.done && tick < 400 {
-            f.tick(&keys(&script, tick), &mut GlobalWork::default(), &mut rng, &mut ev);
+            f.tick(&keys(&script, tick), &mut rng, &mut ev);
             if phases.last() != Some(&f.phase) {
                 phases.push(f.phase);
             }
@@ -2562,7 +2616,7 @@ mod tests {
             let mut ev = Vec::new();
             let mut seen = None;
             for tick in 0..400 {
-                f.tick(&keys(&script, tick), &mut GlobalWork::default(), &mut rng, &mut ev);
+                f.tick(&keys(&script, tick), &mut rng, &mut ev);
                 seen = seen.or(f
                     .packets
                     .iter()
@@ -2588,7 +2642,7 @@ mod tests {
             f.places[0].unit.hp = 50;
             let (mut rng, mut ev) = (Rng::seeded(1), Vec::new());
             for _ in 0..400 {
-                f.tick(&none, &mut GlobalWork::default(), &mut rng, &mut ev);
+                f.tick(&none, &mut rng, &mut ev);
                 if f.state & ENEMY_TURN != 0 || f.held {
                     break;
                 }
@@ -2634,7 +2688,7 @@ mod tests {
         (f.actions[0].times[0].hp, f.actions[0].times[4].hp) = (100, 40);
         let mut gone = None;
         for tick in 0..200 {
-            f.tick(&none, &mut GlobalWork::default(), &mut rng, &mut ev);
+            f.tick(&none, &mut rng, &mut ev);
             if gone.is_none() && ev.contains(&Event::Hide(4)) {
                 gone = Some(tick);
                 assert_eq!(f.press.total, 0);

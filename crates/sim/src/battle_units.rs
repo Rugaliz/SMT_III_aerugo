@@ -43,6 +43,8 @@ pub struct Form {
     /// Held back from entering (until let in), and entering hidden.
     pub held: bool,
     pub hidden: bool,
+    /// The unit left the battle or fell.
+    pub gone: bool,
     /// Its scene unit, once its model is there.
     pub unit: Option<i32>,
     /// The party's unit it stands for (the player's side).

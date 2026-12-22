@@ -10,6 +10,23 @@ use crate::rng::Rng;
 use crate::script::{GLOBAL_VARIABLES, Op, Script, ScriptHost, ScriptWork, Trace, operand};
 use crate::script_commands::COMMAND_ARGUMENTS;
 
+/// Commands: speaking, waiting, the panels, the camera and who is shown.
+const MESSAGE: u16 = 0;
+const OPEN_WINDOW: u16 = 1;
+const CLOSE_WINDOW: u16 = 2;
+const WAIT: u16 = 14;
+const PANELS_OFF: u16 = 62;
+const PANELS_ON: u16 = 63;
+const LOOK_FROM: u16 = 244;
+const LOOK_BACK: u16 = 245;
+const SHOW_ALL: u16 = 339;
+const SHOW_ENEMIES: u16 = 341;
+/// Places: the player's side, and all.
+const PLAYER_PLACES: usize = 4;
+const PLACES: usize = 16;
+/// The encounter in which hiding the panels also ends some effects.
+const PANELS_OFF_ENDS_EFFECTS: i32 = 0x5D;
+
 /// Commands: flags, the draw, the actions, the targets, the table, values and the turn order.
 const FLAG_CHECK: u16 = 7;
 const FLAG_SET: u16 = 8;
@@ -73,18 +90,38 @@ fn condition(command: u16) -> Option<u32> {
     })
 }
 
-/// What the scripts read and change besides the places: the event flags, the state bit that keeps the turn order,
-/// and the step some scripts count.
+/// What the scripts read and change of the battle besides the places: whether it can be left, the state bit that keeps
+/// the turn order, and the step some scripts count.
 #[derive(Debug)]
 pub struct Around<'a> {
-    pub global: &'a mut GlobalWork,
+    pub encounter: i32,
     pub can_leave: bool,
     pub moon_age: i32,
     pub keep_order: &'a mut bool,
     pub step: &'a mut i32,
 }
 
+/// What the scripts reach outside the turns: the global work, the messages, the camera and the units shown.
+pub trait Stage {
+    fn global(&mut self) -> &mut GlobalWork;
+    /// Set up the script's messages, spoken by `demon`. Returns their handle.
+    fn start_messages(&mut self, data: Vec<u8>, demon: u16) -> i32;
+    fn end_messages(&mut self, handle: i32);
+    /// Show message `n`: whether it is over.
+    fn message(&mut self, handle: i32, n: i32) -> bool;
+    fn open_window(&mut self, handle: i32);
+    /// Close the window: whether it is closed.
+    fn close_window(&mut self, handle: i32) -> bool;
+    /// The camera stands at `pos`, turned by `rot`.
+    fn look_from(&mut self, pos: [f32; 3], rot: [f32; 4]);
+    /// Show or hide the unit at `place`, if there is one.
+    fn show(&mut self, place: usize, shown: bool);
+}
+
 struct Host<'a, 'b> {
+    stage: &'a mut dyn Stage,
+    /// The camera was placed.
+    looked: bool,
     ai: &'a DevilAi,
     places: &'a mut [Place],
     s: &'a Situation,
@@ -105,11 +142,11 @@ impl Host<'_, '_> {
 
 impl ScriptHost for Host<'_, '_> {
     fn global_ints(&mut self) -> &mut [i32; GLOBAL_VARIABLES] {
-        &mut self.around.global.ints
+        &mut self.stage.global().ints
     }
 
     fn global_floats(&mut self) -> &mut [f32; GLOBAL_VARIABLES] {
-        &mut self.around.global.floats
+        &mut self.stage.global().floats
     }
 
     fn command_arguments(&self, index: u16) -> usize {
@@ -138,10 +175,30 @@ impl ScriptHost for Host<'_, '_> {
             }
             return !self.s.stopped();
         }
+        let handle = work.message_handle;
         match index {
-            FLAG_CHECK => work.set_return(i32::from(self.around.global.flag(v))),
-            FLAG_SET => self.around.global.set_flag(v),
-            FLAG_CLEAR => self.around.global.clear_flag(v),
+            MESSAGE => return handle < 0 || self.stage.message(handle, v),
+            OPEN_WINDOW if handle >= 0 => self.stage.open_window(handle),
+            CLOSE_WINDOW => return handle < 0 || self.stage.close_window(handle),
+            WAIT => return v < 1 || work.command_timer >= v,
+            PANELS_OFF if self.around.encounter == PANELS_OFF_ENDS_EFFECTS => {
+                self.s.miss("the effects that end as the panels go");
+            }
+            // The panels are not drawn yet; the camera goes back by its next shot.
+            OPEN_WINDOW | PANELS_OFF | PANELS_ON | LOOK_BACK => {}
+            LOOK_FROM => {
+                let a: [f32; 7] = std::array::from_fn(|i| work.float_arg(self, i));
+                self.stage.look_from([a[0], a[1], a[2]], [a[3], a[4], a[5], a[6]]);
+                self.looked = true;
+            }
+            SHOW_ALL | SHOW_ENEMIES => {
+                for i in 0..PLACES {
+                    self.stage.show(i, index == SHOW_ALL || i >= PLAYER_PLACES);
+                }
+            }
+            FLAG_CHECK => work.set_return(i32::from(self.stage.global().flag(v))),
+            FLAG_SET => self.stage.global().set_flag(v),
+            FLAG_CLEAR => self.stage.global().clear_flag(v),
             RANDOM => work.set_return(self.rng.below(v as u32) as i32 + 1),
             RUN_ROW => {
                 let row = usize::try_from(v).unwrap_or(usize::MAX);
@@ -171,26 +228,62 @@ impl ScriptHost for Host<'_, '_> {
     }
 }
 
-/// Run procedure `ai.script` of `file` for the enemy `s.me`. None: it stopped on something not ported (see
-/// `Situation::missing`) or set no action.
-pub fn run(
-    file: &Rc<Script>,
-    ai: &DevilAi,
-    places: &mut [Place],
-    s: &Situation,
-    around: &mut Around,
-    rng: &mut Rng,
-) -> Option<Choice> {
-    let mut work = ScriptWork::new(file.clone(), usize::from(ai.script));
-    let mut host = Host { ai, places, s, around, rng, choice: None, found: 0 };
-    let end = work.trace(&mut host);
-    let choice = host.choice;
-    if end != Trace::Ended {
-        s.miss("a script that waits");
-    } else if choice.is_none() {
-        s.miss("a script that sets no action");
+/// A script an enemy is choosing by. It may take many ticks (speaking).
+#[derive(Clone, Debug)]
+pub struct Running {
+    pub s: Situation,
+    work: ScriptWork,
+    choice: Option<Choice>,
+    found: u32,
+    started: bool,
+}
+
+/// How a script is doing after a tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// It ended; the action it set (None: it stopped on something not ported, see `Situation::missing`).
+    pub ended: Option<Option<Choice>>,
+    /// It placed the camera this tick.
+    pub looked: bool,
+}
+
+impl Running {
+    /// Procedure `script` of `file` for the enemy `s.me`.
+    pub fn new(file: &Rc<Script>, script: u16, s: Situation) -> Self {
+        let work = ScriptWork::new(file.clone(), usize::from(script));
+        Self { s, work, choice: None, found: 0, started: false }
     }
-    if s.stopped() { None } else { choice }
+
+    /// One tick.
+    pub fn tick(
+        &mut self,
+        ai: &DevilAi,
+        places: &mut [Place],
+        around: &mut Around,
+        stage: &mut dyn Stage,
+        rng: &mut Rng,
+    ) -> Progress {
+        if !std::mem::replace(&mut self.started, true) && !self.work.script.messages.is_empty() {
+            let demon = places[self.s.me].unit.id;
+            self.work.message_handle = stage.start_messages(self.work.script.messages.clone(), demon);
+        }
+        let (choice, found) = (self.choice, self.found);
+        let mut host = Host { stage, looked: false, ai, places, s: &self.s, around, rng, choice, found };
+        let ended = self.work.trace(&mut host) == Trace::Ended;
+        let looked = host.looked;
+        (self.choice, self.found) = (host.choice, host.found);
+        if ended && self.choice.is_none() {
+            self.s.miss("a script that sets no action");
+        }
+        let stopped = self.s.stopped();
+        if !ended && !stopped {
+            return Progress { ended: None, looked };
+        }
+        if self.work.message_handle >= 0 {
+            stage.end_messages(self.work.message_handle);
+        }
+        Progress { ended: Some(self.choice.filter(|_| !stopped)), looked }
+    }
 }
 
 /// The skills procedure `script` of `file` may choose by itself.

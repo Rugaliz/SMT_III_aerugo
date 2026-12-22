@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use aerugo_sim::Rng;
 use aerugo_sim::battle_ai::{self, Choice, Place, Situation};
-use aerugo_sim::battle_script::{self, Around};
+use aerugo_sim::battle_script::{self, Around, Progress, Running, Stage};
 use aerugo_sim::devil_ai_tables::DevilAi;
 use aerugo_sim::effects::{Effect, EffectMesh};
 use aerugo_sim::global::{GlobalWork, Unit};
@@ -333,7 +333,6 @@ fn enemy_scripts(n: usize) -> Option<Script> {
 struct Run {
     places: Vec<Place>,
     s: Situation,
-    global: GlobalWork,
     script: u16,
 }
 
@@ -345,26 +344,74 @@ impl Run {
         places[4].unit = Unit { flag: 0x23, id: 61, hp: 40, max_hp: 40, level: 10, ..Unit::default() };
         (places[0].flag, places[4].flag) = (1, 3);
         let s = Situation { me: 4, state: 8, players: 1, enemies: 1, hero_level: 10, ..Situation::default() };
-        Self { places, s, global: GlobalWork::default(), script }
+        Self { places, s, script }
     }
 
+    fn start(&self, file: &Rc<Script>) -> Running {
+        Running::new(file, self.script, self.s.clone())
+    }
+
+    /// One tick of a script, the enemy's table being to always pass.
+    fn tick(&mut self, run: &mut Running, stage: &mut Quiet, rng: &mut Rng) -> Progress {
+        let ai = passes(self.script);
+        let mut around =
+            Around { encounter: 1, can_leave: true, moon_age: 0, keep_order: &mut false, step: &mut 0 };
+        run.tick(&ai, &mut self.places, &mut around, stage, rng)
+    }
+
+    /// The choice of a script that does not wait.
     fn choose(&mut self, file: &Rc<Script>, rng: &mut Rng) -> Option<Choice> {
-        // Its table: always pass.
-        let ai = DevilAi {
-            script: self.script,
-            level: 0,
-            checks: [([0, 0], 0); 3],
-            rows: [[(100, 0x8002, 0); 5]; 3],
-            dead_script: 0,
-        };
-        let mut around = Around {
-            global: &mut self.global,
-            can_leave: true,
-            moon_age: 0,
-            keep_order: &mut false,
-            step: &mut 0,
-        };
-        battle_script::run(file, &ai, &mut self.places, &self.s, &mut around, rng)
+        let (mut run, mut stage) = (self.start(file), Quiet::default());
+        self.tick(&mut run, &mut stage, rng).ended.expect("ended at once")
+    }
+}
+
+fn passes(script: u16) -> DevilAi {
+    let (checks, rows) = ([([0, 0], 0); 3], [[(100, 0x8002, 0); 5]; 3]);
+    DevilAi { script, level: 0, checks, rows, dead_script: 0 }
+}
+
+/// A stage that notes what scripts do; messages take a tick.
+#[derive(Default)]
+struct Quiet {
+    global: GlobalWork,
+    said: Vec<i32>,
+    camera: Option<[f32; 3]>,
+    hidden: Vec<usize>,
+    open: bool,
+}
+
+impl Stage for Quiet {
+    fn global(&mut self) -> &mut GlobalWork {
+        &mut self.global
+    }
+    fn start_messages(&mut self, _: Vec<u8>, _: u16) -> i32 {
+        0
+    }
+    fn end_messages(&mut self, _: i32) {
+        self.open = false;
+    }
+    fn message(&mut self, _: i32, n: i32) -> bool {
+        let over = self.said.last() == Some(&n);
+        if !over {
+            self.said.push(n);
+        }
+        over
+    }
+    fn open_window(&mut self, _: i32) {
+        self.open = true;
+    }
+    fn close_window(&mut self, _: i32) -> bool {
+        self.open = false;
+        true
+    }
+    fn look_from(&mut self, pos: [f32; 3], _: [f32; 4]) {
+        self.camera = Some(pos);
+    }
+    fn show(&mut self, place: usize, shown: bool) {
+        if !shown {
+            self.hidden.push(place);
+        }
     }
 }
 
@@ -382,14 +429,7 @@ fn the_flee_script_file_matches_the_flee_rule() {
         let (mut a, mut b) = (Rng::seeded(seed), Rng::seeded(seed));
         let c = r.choose(&file, &mut a).expect("a choice");
         let mut places = r.places.clone();
-        let ai = DevilAi {
-            script: 70,
-            level: 0,
-            checks: [([0, 0], 0); 3],
-            rows: [[(100, 0x8002, 0); 5]; 3],
-            dead_script: 0,
-        };
-        let want = battle_ai::flee_or_table(&ai, &mut places, &r.s, true, &mut b);
+        let want = battle_ai::flee_or_table(&passes(70), &mut places, &r.s, true, &mut b);
         assert_eq!((c, a), (want, b), "seed {seed} level {level} life {hp}");
         left += u32::from(c.command == battle_ai::LEAVE);
     }

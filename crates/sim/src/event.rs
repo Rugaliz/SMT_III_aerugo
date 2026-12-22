@@ -31,8 +31,10 @@ pub trait EventHost: ScriptProcessHost {
     fn load_event_bundle(&mut self, key: &str);
     /// Bytes of file `path` (without the bundle's asset prefix) in bundle `key`.
     fn event_file(&mut self, key: &str, path: &str) -> Option<Vec<u8>>;
-    /// The file of the enemies' scripts: the first, or the one used late in the game.
-    fn enemy_scripts(&mut self, late: bool) -> Option<Vec<u8>>;
+    /// The file of the enemies' scripts: the usual one, or the second.
+    fn enemy_scripts(&mut self, second: bool) -> Option<Vec<u8>>;
+    /// Load what the enemies say in battle: one of two tables with the same labels, by the edition played.
+    fn load_enemy_texts(&mut self, edition: bool);
     /// Load event text table `name` from bundle `key`.
     fn load_event_text(&mut self, key: &str, name: &str);
     /// Load text table `name` of bundle `key`, if there is one.
