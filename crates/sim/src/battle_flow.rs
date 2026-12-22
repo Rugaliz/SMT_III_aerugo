@@ -174,6 +174,10 @@ const K_SKILL_SE: u8 = 0xF1;
 const K_ILL: u8 = 0x13;
 /// A support skill's effect (its bits, its steps).
 const K_SUPPORT: u8 = 0x32;
+/// The kind of skill that only gives its side more icons (its support bits are not used), and how long after the
+/// action's own icon they come.
+const MORE_ICONS: u8 = 13;
+const MORE_ICONS_AFTER: i32 = 20;
 /// Every support bit the original knows.
 const SUPPORT_PORTED: u32 = 0x107_F7FF;
 /// A healed target is locked and done after these; one whose counters change after those.
@@ -1793,6 +1797,7 @@ impl Fight {
         let mut kept = 1.0;
         let mut last = 0;
         let mut on_user = false;
+        let mut more_icons = 0;
         for &(d, count) in &list {
             let start = base.max(self.actions[k].times[d].lock);
             let (su, du) = (self.places[actor].unit.clone(), self.places[d].unit.clone());
@@ -1834,6 +1839,10 @@ impl Fight {
             }
             if let Some(g) = r.clears_guard {
                 self.places[d].counters[g] = 0;
+            }
+            if r.hit == Hit::Special(MORE_ICONS) {
+                more_icons = i32::from(about.support_steps);
+                continue;
             }
             if matches!(r.hit, Hit::Evaded | Hit::Missed) {
                 if r.hit == Hit::Evaded {
@@ -1929,6 +1938,10 @@ impl Fight {
             let o = if list.is_empty() { Outcome::Normal } else { outcome };
             self.add(last, 0, K_OLD_PRESS, id, actor, 0, 0);
             self.add_press_at(last, id, actor, o);
+        }
+        if more_icons > 0 {
+            let (dp, dt) = self.press.gain(more_icons);
+            self.add(last + MORE_ICONS_AFTER, 0, K_PRESS, id, actor, dp, dt);
         }
         // The skill's colour ends (and with it its shot) when every effect has; the attacker stays locked for most
         // of that.
@@ -2027,7 +2040,7 @@ impl Fight {
         if ails && r.ailments & 0x7FFF & !ILL_PORTED != 0 {
             return Err("its status");
         }
-        if !ails && r.ailment_kind != 0 || r.mp_kind != 0 || r.program != 0 {
+        if !ails && r.ailment_kind != 0 || r.mp_kind != 0 || !matches!(r.program, 0 | MORE_ICONS) {
             return Err("more than damage");
         }
         if matches!(s, 0x9E | 0x9F) || usize::from(look.order) >= ORDER_GAPS.len() {
@@ -2782,6 +2795,45 @@ mod tests {
             // A lone target takes one hit or two, whatever the skill's count.
             let l = random_targets(&[2], 5, &mut Rng::seeded(seed));
             assert!(l.len() == 1 && l[0].0 == 2 && (1..=2).contains(&l[0].1), "{l:?}");
+        }
+    }
+
+    #[test]
+    fn more_icons_come_after_the_skill_uses_its_own() {
+        // Beast Eye gives two, Dragon Eye four.
+        for (skill, n) in [(0xDB, 2), (0xDC, 4)] {
+            let mut f = against(61, skill);
+            let c = Choice { command: C_SKILL, index: skill as i32, select: 1 << 4 };
+            assert_eq!(f.skill_ported(4, &c), Ok(()));
+            f.press = Press { full: 1, total: 1 };
+            f.actions = vec![Action {
+                id: 1,
+                actor: 4,
+                command: C_SKILL,
+                index: skill as i32,
+                select: 1 << 4,
+                ..Action::default()
+            }];
+            for (i, t) in f.actions[0].times.iter_mut().enumerate() {
+                t.hp = i32::from(f.places[i].unit.hp);
+            }
+            let (mut rng, before) = (Rng::seeded(1), Rng::seeded(1));
+            f.attack(0, &mut rng);
+            // Nothing is rolled, and no guard is set.
+            assert_eq!(rng, before);
+            assert!(!f.packets.iter().any(|p| p.kind == K_SUPPORT));
+            let starts: Vec<i32> = f.packets.iter().filter(|p| p.kind == K_PRESS).map(|p| p.start).collect();
+            assert_eq!(starts.len(), 2);
+            assert_eq!(starts[1] - starts[0], MORE_ICONS_AFTER);
+            let mut ev = Vec::new();
+            for _ in 0..=starts[0] {
+                f.packets_tick(&mut ev);
+            }
+            assert_eq!(f.press, Press { full: 0, total: 0 });
+            for _ in 0..MORE_ICONS_AFTER {
+                f.packets_tick(&mut ev);
+            }
+            assert_eq!(f.press, Press { full: 0, total: n });
         }
     }
 

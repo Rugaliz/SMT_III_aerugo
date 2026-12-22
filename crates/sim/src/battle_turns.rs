@@ -79,6 +79,11 @@ impl Press {
         (dp, dt)
     }
 
+    /// The change when a skill gives its side `n` more icons, all blinking: (full, total).
+    pub fn gain(&self, n: i32) -> (i32, i32) {
+        (0, n.min(MOST_ICONS - self.total))
+    }
+
     /// Use up icons for an outcome (never below none).
     pub fn spend(&mut self, o: Outcome) {
         let (dp, dt) = self.change(o);
@@ -142,6 +147,12 @@ mod tests {
         let mut q = Press::new(&[false; 4], true);
         q.spend(Outcome::Repel);
         assert_eq!(q, Press { full: 0, total: 0 });
+    }
+
+    #[test]
+    fn gained_icons_blink_up_to_eight() {
+        assert_eq!(Press { full: 1, total: 1 }.gain(4), (0, 4));
+        assert_eq!(Press { full: 2, total: 6 }.gain(4), (0, 2));
     }
 
     #[test]
