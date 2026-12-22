@@ -618,6 +618,25 @@ impl ModelInstance {
         }
     }
 
+    /// The object named `name`: as it is, with '_' for its spaces, or with its spine or neck named in English.
+    pub fn bone(&self, name: &str) -> Option<usize> {
+        let find = |s: &str| self.model.nodes.iter().position(|n| n.name == s);
+        let u = name.replace(' ', "_");
+        find(name)
+            .or_else(|| find(&u))
+            .or_else(|| find(&u.replace("脊椎", "spine")))
+            .or_else(|| find(&u.replace("脊椎", "Spine")))
+            .or_else(|| find(&u.replace('首', "neck")))
+            .or_else(|| find(&u.replace('首', "Neck")))
+    }
+
+    /// The world matrix of object `n` with the instance placed at `root`.
+    pub fn world_of(&self, n: usize, root: (Vec3, Quat, Vec3)) -> Mat4 {
+        let (p, q, s) = if n == 0 { root } else { self.locals[n] };
+        let m = Mat4::trs(p, q, s);
+        self.model.nodes[n].parent.map_or(m, |p| self.world_of(p, root).mul(&m))
+    }
+
     /// World matrices of every object.
     pub fn world(&self) -> Vec<Mat4> {
         let mut out: Vec<Mat4> = Vec::with_capacity(self.locals.len());

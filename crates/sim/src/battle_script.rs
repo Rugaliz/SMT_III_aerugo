@@ -19,6 +19,9 @@ const PANELS_OFF: u16 = 62;
 const PANELS_ON: u16 = 63;
 const LOOK_FROM: u16 = 244;
 const LOOK_BACK: u16 = 245;
+/// A close-up of the unit itself, or of its side moving in on it.
+const LOOK_AT_ME: u16 = 250;
+const LOOK_AT_SIDE: u16 = 252;
 const SHOW_ALL: u16 = 339;
 const SHOW_ENEMIES: u16 = 341;
 /// Places: the player's side, and all.
@@ -114,14 +117,24 @@ pub trait Stage {
     fn close_window(&mut self, handle: i32) -> bool;
     /// The camera stands at `pos`, turned by `rot`.
     fn look_from(&mut self, pos: [f32; 3], rot: [f32; 4]);
+    /// Look at the unit at `place` alone, or at its whole `side` first. False: the point to look at is not known.
+    fn close_up(&mut self, place: usize, side: bool) -> bool;
     /// Show or hide the unit at `place`, if there is one.
     fn show(&mut self, place: usize, shown: bool);
+}
+
+/// A view a script asked for: a fixed one, or a close-up of its unit alone or from its side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Fixed,
+    One,
+    Side,
 }
 
 struct Host<'a, 'b> {
     stage: &'a mut dyn Stage,
     /// The camera was placed.
-    looked: bool,
+    looked: Option<View>,
     ai: &'a DevilAi,
     places: &'a mut [Place],
     s: &'a Situation,
@@ -189,7 +202,14 @@ impl ScriptHost for Host<'_, '_> {
             LOOK_FROM => {
                 let a: [f32; 7] = std::array::from_fn(|i| work.float_arg(self, i));
                 self.stage.look_from([a[0], a[1], a[2]], [a[3], a[4], a[5], a[6]]);
-                self.looked = true;
+                self.looked = Some(View::Fixed);
+            }
+            LOOK_AT_ME | LOOK_AT_SIDE => {
+                if self.stage.close_up(me, index == LOOK_AT_SIDE) {
+                    self.looked = Some(if index == LOOK_AT_SIDE { View::Side } else { View::One });
+                } else {
+                    self.s.miss("the point a close-up looks at");
+                }
             }
             SHOW_ALL | SHOW_ENEMIES => {
                 for i in 0..PLACES {
@@ -244,7 +264,7 @@ pub struct Progress {
     /// It ended; the action it set (None: it stopped on something not ported, see `Situation::missing`).
     pub ended: Option<Option<Choice>>,
     /// It placed the camera this tick.
-    pub looked: bool,
+    pub looked: Option<View>,
 }
 
 impl Running {
@@ -268,7 +288,7 @@ impl Running {
             self.work.message_handle = stage.start_messages(self.work.script.messages.clone(), demon);
         }
         let (choice, found) = (self.choice, self.found);
-        let mut host = Host { stage, looked: false, ai, places, s: &self.s, around, rng, choice, found };
+        let mut host = Host { stage, looked: None, ai, places, s: &self.s, around, rng, choice, found };
         let ended = self.work.trace(&mut host) == Trace::Ended;
         let looked = host.looked;
         (self.choice, self.found) = (host.choice, host.found);

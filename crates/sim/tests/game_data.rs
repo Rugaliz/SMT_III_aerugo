@@ -408,6 +408,9 @@ impl Stage for Quiet {
     fn look_from(&mut self, pos: [f32; 3], _: [f32; 4]) {
         self.camera = Some(pos);
     }
+    fn close_up(&mut self, _: usize, _: bool) -> bool {
+        true
+    }
     fn show(&mut self, place: usize, shown: bool) {
         if !shown {
             self.hidden.push(place);

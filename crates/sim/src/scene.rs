@@ -793,6 +793,10 @@ pub trait SceneView {
     fn group_ended(&self, id: i32, group: usize) -> bool;
     /// Hold a unit's motion at `seconds` from its start (at most its end), letting it run on from there.
     fn pose_motion(&mut self, id: i32, seconds: f32);
+    /// Where a point `at` from the bone named `bone` of a unit's model is (none: it has no such bone).
+    fn bone_point(&self, _unit: &Unit, _bone: &str, _at: [f32; 3]) -> Option<[f32; 3]> {
+        None
+    }
 }
 
 /// What the scene needs from the game.

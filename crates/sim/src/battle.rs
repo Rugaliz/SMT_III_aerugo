@@ -355,6 +355,25 @@ impl<C: EventHost> battle_script::Stage for ScriptStage<'_, C> {
         self.camera.look_from(pos, rot);
     }
 
+    fn close_up(&mut self, place: usize, side: bool) -> bool {
+        let Some(me) = self.forms.get(place) else { return false };
+        let Some(v) = me.visual.filter(|_| mark(me.demon).is_some()) else { return false };
+        log::debug!("battle: a script looks at place {place}{}", if side { " from its side" } else { "" });
+        self.old.get_or_insert_with(|| self.camera.clone());
+        if side {
+            self.camera.look_at_side(place, &seen(self.forms, me.enemy));
+        } else {
+            self.camera.look_at(place, me.rot, v.one_shot * v.scale);
+        }
+        let shown: Vec<bool> = (0..self.forms.len())
+            .map(|i| if side { self.forms[i].enemy == me.enemy } else { i == place })
+            .collect();
+        for (i, shown) in shown.into_iter().enumerate() {
+            battle_script::Stage::show(self, i, shown);
+        }
+        true
+    }
+
     fn show(&mut self, place: usize, shown: bool) {
         if let Some(id) = self.forms.get(place).filter(|f| f.used && !f.gone).and_then(|f| f.unit) {
             self.ctx.scene().show_unit(id, shown);
@@ -807,28 +826,66 @@ fn intro<C: EventHost>(ctx: &mut C, b: &mut Battle) {
     b.intro_ticks += 1;
 }
 
+/// The point close-ups of a demon look at, if known: its bone and where it is from there.
+fn mark(demon: u16) -> Option<(&'static str, [f32; 3])> {
+    crate::mark_points::MARKS.iter().find(|m| m.0 == demon).map(|m| (m.1, m.2))
+}
+
+/// A unit's middle: its centre turned with it (the other way round, as the original turns it).
+fn middle(pos: [f32; 3], [x, y, z, w]: [f32; 4], c: [f32; 4]) -> [f32; 3] {
+    [
+        pos[0]
+            + c[0] * (1.0 - 2.0 * (y * y + z * z))
+            + c[1] * 2.0 * (x * y + w * z)
+            + c[2] * 2.0 * (x * z - w * y),
+        pos[1]
+            + c[0] * 2.0 * (x * y - w * z)
+            + c[1] * (1.0 - 2.0 * (x * x + z * z))
+            + c[2] * 2.0 * (y * z + w * x),
+        pos[2]
+            + c[0] * 2.0 * (x * z + w * y)
+            + c[1] * 2.0 * (y * z - w * x)
+            + c[2] * (1.0 - 2.0 * (x * x + y * y)),
+    ]
+}
+
+/// One side's units as the camera sees them.
+fn seen(forms: &[Form], enemy: bool) -> Vec<Seen> {
+    forms
+        .iter()
+        .filter(|f| f.used && f.enemy == enemy)
+        .filter_map(|f| {
+            let v = f.visual?;
+            Some(Seen {
+                pos: f.pos,
+                center: [v.center[0], v.center[1], v.center[2]],
+                r: v.size,
+                h: v.height,
+                scl: v.scale,
+            })
+        })
+        .collect()
+}
+
 /// One tick of the camera: the start camera once asked for, and the pose given to the stage's camera.
 fn camera<C: EventHost>(ctx: &mut C, b: &mut Battle) {
     if std::mem::take(&mut b.start_camera) {
-        let enemies: Vec<Seen> = b
-            .forms
-            .iter()
-            .filter(|f| f.used && f.enemy)
-            .filter_map(|f| {
-                let v = f.visual?;
-                Some(Seen {
-                    pos: f.pos,
-                    center: [v.center[0], v.center[1], v.center[2]],
-                    r: v.size,
-                    h: v.height,
-                    scl: v.scale,
-                })
-            })
-            .collect();
-        b.camera.start(&enemies, b.enemy_gap);
+        b.camera.start(&seen(&b.forms, true), b.enemy_gap);
     }
     let loaded = b.forms.iter().filter(|f| f.used && f.enemy).all(|f| f.unit.is_some());
     b.camera.tick(loaded);
+    if let Some(form) = b.camera.close_place().and_then(|p| b.forms.get(p)).filter(|f| f.used && !f.gone)
+        && let Some(v) = form.visual
+    {
+        // The point on its body, or its middle.
+        let point = mark(form.demon).zip(form.unit).and_then(|((bone, at), id)| {
+            let (scene, view) = ctx.scene_view();
+            let unit = scene.units.iter().find(|u| u.id == id)?;
+            view.bone_point(unit, bone, at)
+        });
+        let point = point.unwrap_or_else(|| middle(form.pos, form.rot, v.center.map(|c| c * v.scale)));
+        b.camera.close_tick(point, v.one_shot * v.scale);
+    }
     let Some(id) = b.stage_camera else { return };
     let (eye, rot, fovy) = (b.camera.eye(), scene::looking(b.camera.direction), b.camera.fovy);
     let scene = ctx.scene();

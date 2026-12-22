@@ -366,8 +366,7 @@ impl SceneScreen {
                         let size = k.size.last + (k.size.now - k.size.last) * alpha;
                         (place(p), quat_euler([k.lean, 0.0, 0.0], 0), [size; 3])
                     }
-                    None if u.half_turn => (place(p), quat_mul(turn(r), quat_y(180.0)), u.place.scale),
-                    None => (place(p), turn(r), u.place.scale),
+                    None => unit_root(u, p, r),
                 });
                 let t = scene::unit_light(&m.prefab).unwrap_or(scene::UnitLight {
                     ramp: 0.0,
@@ -876,6 +875,12 @@ fn turn(r: [f32; 4]) -> [f32; 4] {
     [r[0], -r[1], r[2], r[3]]
 }
 
+/// A unit's model placed at `p`, turned by `r`.
+fn unit_root(u: &Unit, p: [f32; 3], r: [f32; 4]) -> ([f32; 3], [f32; 4], [f32; 3]) {
+    let r = if u.half_turn { quat_mul(turn(r), quat_y(180.0)) } else { turn(r) };
+    (place(p), r, u.place.scale)
+}
+
 /// The matrix normals follow: the transposed inverse.
 fn normals(m: &Mat4) -> Mat4 {
     let i = m.affine_inverse();
@@ -1075,6 +1080,16 @@ impl SceneView for SceneScreen {
             }
             Err(e) => log::error!("unit {}: {e:#}", unit.prefab),
         }
+    }
+
+    fn bone_point(&self, unit: &Unit, bone: &str, at: [f32; 3]) -> Option<[f32; 3]> {
+        let m = &self.units.get(&unit.id)?.instance;
+        let w = m.world_of(m.bone(bone)?, unit_root(unit, unit.place.pos, unit.place.rot));
+        // The bone's place in scene units; the offset turned and scaled with it, in the model's axes.
+        let v = [-at[0], at[2], -at[1]];
+        let p: [f32; 3] =
+            std::array::from_fn(|r| w.c[3][r] * UNIT + (0..3).map(|k| w.c[k][r] * v[k]).sum::<f32>());
+        Some([p[0], -p[1], p[2]])
     }
 
     fn remove_unit(&mut self, id: i32) {

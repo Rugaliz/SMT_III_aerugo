@@ -268,6 +268,8 @@ const SHOT_SKILL_END: u8 = 10;
 const SHOT_NEGO_END: u8 = 0x11;
 const SHOT_ENEMY_SIDE: u8 = 0x15;
 const SHOT_ENEMY_BAD: u8 = 0x19;
+const SHOT_CLOSE_UP: u8 = 26;
+const SHOT_SIDE: u8 = 27;
 const SHOT_SCRIPT: u8 = 28;
 /// Ticks the attack shot waits before putting the attacked side back.
 const ATTACK_MOVE_FRAMES: u32 = 11;
@@ -851,8 +853,9 @@ impl Fight {
                 SHOT_START => log::warn!("the start shot after the intro is not ported"),
                 _ => {}
             }
-            if new != SHOT_SCRIPT {
-                if old == SHOT_SCRIPT {
+            let scripted = |s| matches!(s, SHOT_CLOSE_UP | SHOT_SIDE | SHOT_SCRIPT);
+            if !scripted(new) {
+                if scripted(old) {
                     ev.push(Event::ViewBack);
                 }
                 log::debug!("battle: camera shot {new} (its view is not ported)");
@@ -1591,10 +1594,14 @@ impl Fight {
         };
         let now = run.tick(ai, &mut self.places, &mut around, stage, rng);
         self.state = self.state & !KEEP_ORDER | if keep_order { KEEP_ORDER } else { 0 };
-        if now.looked {
+        if let Some(view) = now.looked {
             self.pop_positions(None);
             self.turn_home();
-            self.shot(SHOT_SCRIPT);
+            self.shot(match view {
+                battle_script::View::Fixed => SHOT_SCRIPT,
+                battle_script::View::One => SHOT_CLOSE_UP,
+                battle_script::View::Side => SHOT_SIDE,
+            });
         }
         match now.ended {
             None => self.running = Some(run),

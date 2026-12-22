@@ -10,7 +10,29 @@ pub struct BattleCamera {
     pub distance: f32,
     pub fovy: f32,
     start: Option<StartPath>,
+    /// A close-up under way, and the place it looks at.
+    close: Option<(usize, Close)>,
 }
+
+/// A close-up asked for by an enemy's script: on one unit, or from its whole side toward it (ticks run, how much of
+/// the first view is left, and that view's target and distance).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Close {
+    One,
+    Side { frame: u32, rate: f32, target: [f32; 3], distance: f32 },
+}
+
+/// The slope a close-up's distance is reckoned with, and how much wider the one that starts from a side ends.
+const CLOSE_SLOPE: f32 = 0.349_065_84;
+const SIDE_WIDER: f32 = 1.25;
+/// The view of a side: the slopes for one unit and for more (halved), its least half size, the eye's height, and the
+/// ticks before it moves in, by this share a tick.
+const SIDE_ONE: f32 = 0.698_131_7;
+const SIDE_MORE: f32 = 0.930_842_3;
+const SIDE_LEAST: f32 = 400.0;
+const SIDE_EYE: f32 = -160.0;
+const SIDE_WAIT: u32 = 8;
+const SIDE_SHARE: f32 = 0.835;
 
 /// The view of the whole stage the battle starts with.
 const ALL_TARGET: [f32; 3] = [-195.3, -321.2, -884.7];
@@ -20,7 +42,14 @@ pub const FOVY: f32 = 0.698_131_7;
 
 impl Default for BattleCamera {
     fn default() -> Self {
-        Self { target: ALL_TARGET, direction: ALL_DIRECTION, distance: ALL_DISTANCE, fovy: FOVY, start: None }
+        Self {
+            target: ALL_TARGET,
+            direction: ALL_DIRECTION,
+            distance: ALL_DISTANCE,
+            fovy: FOVY,
+            start: None,
+            close: None,
+        }
     }
 }
 
@@ -127,6 +156,70 @@ impl BattleCamera {
         self.direction = d;
         self.target = std::array::from_fn(|i| pos[i] + d[i]);
         (self.distance, self.fovy) = (1.0, FOVY);
+        self.close = None;
+    }
+
+    /// A close-up of the unit at `place`, turned by `rot`, from in front of it; `size` is its close-up size, scaled.
+    pub fn look_at(&mut self, place: usize, rot: [f32; 4], size: f32) {
+        let [x, y, z, w] = rot;
+        // (0, 0, -1) turned the other way round, as for the scripts' own views.
+        self.direction = [-2.0 * (x * z - w * y), -2.0 * (y * z + w * x), 2.0 * (x * x + y * y) - 1.0];
+        (self.distance, self.fovy) = (size / atan(CLOSE_SLOPE), FOVY);
+        self.close = Some((place, Close::One));
+    }
+
+    /// The whole side `seen` of the unit at `place`, then moving in on that unit.
+    pub fn look_at_side(&mut self, place: usize, seen: &[Seen]) {
+        if seen.is_empty() {
+            return;
+        }
+        let width: f32 = seen.iter().map(|e| 2.0 * e.scl * e.r).sum();
+        let height = seen.iter().map(Seen::height).fold(0.0, f32::max);
+        let slope = atan(if seen.len() > 1 { SIDE_MORE } else { SIDE_ONE } * 0.5);
+        let half = (width.max(height) * 0.5).max(SIDE_LEAST);
+        let z = PARTY_DISTANCE * 0.5;
+        self.target = [0.0, -height * 0.5, z];
+        let way = sub(self.target, [0.0, SIDE_EYE, z - half / slope]);
+        self.distance = length(way);
+        self.direction = way.map(|v| v / self.distance);
+        // Asked for again while it runs, it goes on from where it was.
+        let run = match self.close {
+            Some((_, run @ Close::Side { .. })) => run,
+            _ => Close::Side { frame: 0, rate: 1.0, target: self.target, distance: self.distance },
+        };
+        self.close = Some((place, run));
+    }
+
+    /// The place a close-up looks at.
+    pub fn close_place(&self) -> Option<usize> {
+        self.close.map(|c| c.0)
+    }
+
+    /// One tick of the close-up: its unit's point is at `point`, and its close-up size, scaled, is `size`.
+    pub fn close_tick(&mut self, point: [f32; 3], size: f32) {
+        match &mut self.close {
+            None => {}
+            Some((_, Close::One)) => self.target = point,
+            Some((_, Close::Side { frame, rate, target, distance })) => {
+                if *frame >= SIDE_WAIT {
+                    *rate *= SIDE_SHARE;
+                    let (from, far, rate) = (*target, *distance, *rate);
+                    let eye = self.eye();
+                    self.target = lerp(point, from, rate);
+                    if rate > STOPPED {
+                        let way = sub(self.target, eye);
+                        let l = length(way);
+                        self.direction = way.map(|v| v / l);
+                    }
+                    self.fovy = FOVY;
+                    let near = size * SIDE_WIDER / atan(CLOSE_SLOPE);
+                    self.distance = ((far - near) * rate + near).max(near);
+                }
+                if let Some((_, Close::Side { frame, .. })) = &mut self.close {
+                    *frame += 1;
+                }
+            }
+        }
     }
 
     /// Where the eye stands.
@@ -244,6 +337,39 @@ mod tests {
         assert!(x.abs() < 15.0, "{x}");
         assert!(c.direction[1] < 0.0, "{:?}", c.direction);
         assert_eq!(c.eye().map(|v| (v * 10.0).round()), [-584.0, -1109.0, 1749.0]);
+    }
+
+    #[test]
+    fn close_ups_look_at_the_unit_from_its_front() {
+        // An enemy that faces the party (turned half around): seen from the party's side.
+        let mut c = BattleCamera::default();
+        c.look_at(4, [0.0, 1.0, 0.0, 0.0], 95.0);
+        c.close_tick([10.0, -120.0, 400.0], 95.0);
+        assert_eq!((c.target, c.direction), ([10.0, -120.0, 400.0], [0.0, 0.0, 1.0]));
+        assert!(c.eye()[2] < 400.0);
+    }
+
+    #[test]
+    fn a_side_view_waits_then_moves_in() {
+        let mut c = BattleCamera::default();
+        let e = Seen { pos: [0.0, 0.0, 400.0], center: [0.0, -100.0, 0.0], r: 60.0, h: 200.0, scl: 1.0 };
+        c.look_at_side(4, &[e, e]);
+        // Tall as 200: half of it up; the eye far enough back for the least half size.
+        assert_eq!(c.target, [0.0, -100.0, 400.0]);
+        assert!((c.eye()[1] - SIDE_EYE).abs() < 0.01);
+        let first = c.clone();
+        let point = [50.0, -150.0, 400.0];
+        for _ in 0..SIDE_WAIT {
+            c.close_tick(point, 60.0);
+        }
+        assert_eq!((c.target, c.distance), (first.target, first.distance));
+        c.close_tick(point, 60.0);
+        assert!(c.distance < first.distance && c.target[0] > 0.0);
+        for _ in 0..80 {
+            c.close_tick(point, 60.0);
+        }
+        assert!((c.target[0] - 50.0).abs() < 0.01);
+        assert!((c.distance - 75.0 / atan(CLOSE_SLOPE)).abs() < 0.1);
     }
 
     #[test]
