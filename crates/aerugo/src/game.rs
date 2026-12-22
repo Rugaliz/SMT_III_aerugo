@@ -692,6 +692,9 @@ impl EventHost for Game {
     fn event_file(&mut self, key: &str, path: &str) -> Option<Vec<u8>> {
         self.assets.borrow_mut().file_bytes(key, path).inspect_err(|e| log::error!("{e:#}")).ok()
     }
+    fn enemy_scripts(&mut self, late: bool) -> Option<Vec<u8>> {
+        self.fixed(|t| t.enemy_scripts(usize::from(late)))
+    }
     fn load_more_text(&mut self, key: &str, name: &str) {
         let mut assets = self.assets.borrow_mut();
         if messages::exists(&mut assets, key, name, self.language as usize) {

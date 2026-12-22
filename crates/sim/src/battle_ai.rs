@@ -1,6 +1,8 @@
 //! How an enemy chooses its action from its table: three checks pick a row of actions, one action of the row is
 //! drawn by its share, and its target is found by the action's rule.
 
+use std::cell::RefCell;
+
 use crate::battle_rules;
 use crate::devil_ai_tables::DevilAi;
 use crate::global::Unit;
@@ -19,12 +21,16 @@ const HERO: u32 = 4;
 pub const BACK_ATTACK: u32 = 0x10;
 pub const FIRST_STRIKE: u32 = 0x80;
 pub const ENEMY_TURN: u32 = 8;
-/// Counters: hits taken; the checks' own counts (one per check, from 1); charge; their highest value.
-const HITS_TAKEN: usize = 0;
+/// Counters: the checks' own counts (one per check, from 1); charge; their highest value.
 const CHARGE: usize = 0xF;
 const COUNT_MOST: i16 = 0x7F;
 /// The skill that makes the attack hit every target.
 const ATTACK_ALL: i32 = 0x130;
+/// Place bit: its next hits are critical.
+pub const CERTAIN_CRITICAL: u32 = 0x100;
+/// How far a counter can be raised, and lowered.
+const RAISED_MOST: i16 = 4;
+const LOWERED_MOST: i16 = -4;
 /// Status kinds (low twelve bits); flying.
 const STATUS: u16 = 0xFFF;
 const FLY: u16 = 0x200;
@@ -57,7 +63,7 @@ impl Place {
 }
 
 /// What the AI reads besides the places.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Situation {
     pub me: usize,
     pub turn: i32,
@@ -66,6 +72,18 @@ pub struct Situation {
     pub players: i32,
     pub enemies: i32,
     pub hero_level: i32,
+    /// What the choice needed that is not ported, once it met such a thing: the choice then does not count.
+    pub missing: RefCell<Option<String>>,
+}
+
+impl Situation {
+    pub fn miss(&self, what: &str) {
+        self.missing.borrow_mut().get_or_insert_with(|| what.to_string());
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.missing.borrow().is_some()
+    }
 }
 
 /// What an enemy chose: its command, the command's value (a skill) and its targets (bit per place).
@@ -97,6 +115,24 @@ fn foes(p: &[Place]) -> impl Iterator<Item = usize> + '_ {
     (0..FIRST_ENEMY).filter(|&i| p[i].alive())
 }
 
+/// Whether a counter of a place is raised (even `n`), lowered (odd) or set (from 0xB), or is so as far as it goes.
+fn counter_is(p: &Place, n: u32, most: bool) -> bool {
+    let k = n as usize;
+    match n {
+        0..=9 if k.is_multiple_of(2) => p.counters[4 + k / 2] >= if most { RAISED_MOST } else { 1 },
+        0..=9 => p.counters[4 + k / 2] <= if most { LOWERED_MOST } else { -1 },
+        0xB..=0x11 => p.counters[k - 2] >= 1,
+        _ => false,
+    }
+}
+
+/// Whether condition `jo` holds when a script asks, and the units it found.
+pub fn ask(p: &mut [Place], s: &Situation, jo: u32, found: &mut u32) -> bool {
+    let met = condition(p, s, 0, jo);
+    *found = met.unwrap_or(0);
+    met.is_some()
+}
+
 /// A condition `jo` (kind in the high half, value in the low): whether it holds and the units it found.
 fn condition(p: &mut [Place], s: &Situation, check_row: usize, jo: u32) -> Option<u32> {
     let (code, v) = (jo >> 16, jo & 0xFFFF);
@@ -108,7 +144,6 @@ fn condition(p: &mut [Place], s: &Situation, check_row: usize, jo: u32) -> Optio
     match code {
         1 => (percent(&p[me].unit) <= v).then_some(bit(me)),
         2 => mask(friends(p).filter(|&i| percent(&p[i].unit) <= v).collect()),
-        3 => (i32::from(p[me].counters[HITS_TAKEN]) >= v as i32).then_some(bit(me)),
         4 | 21 => {
             let k = check_row + 1;
             let mut c = p[me].counters[k];
@@ -129,6 +164,8 @@ fn condition(p: &mut [Place], s: &Situation, check_row: usize, jo: u32) -> Optio
         }
         11 => mask(foes(p).filter(|&i| p[i].unit.flag & HERO == 0 && u32::from(p[i].unit.id) == v).collect()),
         12 => mask(friends(p).filter(|&i| i != me && u32::from(p[i].unit.id) == v).collect()),
+        13 => mask(foes(p).filter(|&i| counter_is(&p[i], v, false)).collect()),
+        14 => mask(friends(p).filter(|&i| counter_is(&p[i], v, false)).collect()),
         15 => (s.state & BACK_ATTACK != 0).then(|| foes(p).fold(0, |m, i| m | bit(i))),
         18 => (p[me].counters[CHARGE] >= 1).then_some(bit(me)),
         19 => (s.hero_level >= v as i32).then_some(0),
@@ -143,8 +180,13 @@ fn condition(p: &mut [Place], s: &Situation, check_row: usize, jo: u32) -> Optio
         22 => (s.turn >= v as i32).then_some(0),
         23 => (s.state & FIRST_STRIKE != 0).then(|| foes(p).fold(0, |m, i| m | bit(i))),
         24 => (u32::from(p[me].unit.mp) <= v).then_some(bit(me)),
+        25 => mask(foes(p).filter(|&i| counter_is(&p[i], v, true)).collect()),
+        26 => mask(friends(p).filter(|&i| counter_is(&p[i], v, true)).collect()),
+        28 => {
+            (battle_rules::can_use(&p[me].unit, v as usize) != battle_rules::Usable::Yes).then_some(bit(me))
+        }
         _ => {
-            log::warn!("enemy AI condition {code} is not ported: taken as not met");
+            s.miss(&format!("condition {code}"));
             None
         }
     }
@@ -216,7 +258,7 @@ pub fn valid_targets(p: &[Place], me: usize, kind: u8, area: u8, rule: u8) -> Ve
 
 /// Mark the target of an action by its rule (`code`, value `v`). Returns the targets, or none when the rule fails.
 #[allow(clippy::too_many_arguments)]
-fn aim(
+pub fn aim(
     ai: &DevilAi,
     p: &[Place],
     s: &Situation,
@@ -231,18 +273,17 @@ fn aim(
     }
     let (kind, area, rule) = target_kind(p, s.me, c.command, c.index);
     if rule & 0xC != 0 {
-        log::warn!("target rule {rule:#x} (summon places) is not ported");
+        s.miss(&format!("target rule {rule:#x} (summon places)"));
     }
     let valid = valid_targets(p, s.me, kind, area, rule);
     if ai.level != 0 {
-        log::warn!("enemy AI insight level {} is not ported: taken as 0", ai.level);
+        s.miss(&format!("insight level {}", ai.level));
     }
-    let mut code = if code > 10 { 0 } else { code };
+    let code = if code > 10 { 0 } else { code };
     let mut marked: Vec<usize> = Vec::new();
     if kind == 0 {
         if (4..=5).contains(&code) {
-            log::warn!("enemy target rule {code} (light/dark) is not ported");
-            code = 0;
+            s.miss(&format!("target rule {code} (light and dark)"));
         }
         marked = match code {
             1 => {
@@ -291,15 +332,15 @@ fn aim(
 }
 
 /// Turn table action `act` into a command.
-fn command_of(act: u16) -> Choice {
+fn command_of(s: &Situation, act: u16) -> Choice {
     match act {
         ACT_ATTACK => Choice { command: ATTACK, ..pass() },
         ACT_LEAVE => Choice { command: LEAVE, ..pass() },
         ACT_PASS => pass(),
         ACT_NINE => Choice { command: NINE, ..pass() },
-        s if s < ACT_ATTACK => Choice { command: SKILL, index: i32::from(s), select: 0 },
-        s => {
-            let index = match s & 0xF000 {
+        a if a < ACT_ATTACK => Choice { command: SKILL, index: i32::from(a), select: 0 },
+        a => {
+            let index = match a & 0xF000 {
                 0x9000 => 0xE2,
                 0xA000 => 0xE3,
                 0xB000 => 0xE5,
@@ -308,7 +349,7 @@ fn command_of(act: u16) -> Choice {
                 0xF000 => 0xDE,
                 _ => return Choice { command: NINE, ..pass() },
             };
-            log::warn!("enemy summons and calls ({s:#x}) are not ported");
+            s.miss(&format!("a summon or call ({a:#x})"));
             Choice { command: SKILL, index, select: 0 }
         }
     }
@@ -333,7 +374,7 @@ pub fn run_row(ai: &DevilAi, p: &[Place], s: &Situation, found: u32, tbl: usize,
         }) else {
             return pass();
         };
-        let mut c = command_of(row[k].1);
+        let mut c = command_of(s, row[k].1);
         let target = row[k].2;
         match aim(ai, p, s, found, &c, target >> 16, target & 0xFFFF, rng) {
             Some(select) => {
@@ -477,7 +518,7 @@ mod tests {
         assert_eq!(flee_or_table(&a, &mut p, &s, true, &mut Rng::seeded(leaves)).command, LEAVE);
         assert_eq!(flee_or_table(&a, &mut p, &s, true, &mut Rng::seeded(stays)).command, PASS);
         // Not low enough below the hero: no draw.
-        let s = Situation { hero_level: 16, ..s };
+        let s = Situation { hero_level: 16, ..s.clone() };
         let (mut rng, mut check) = (Rng::seeded(leaves), Rng::seeded(leaves));
         assert_eq!(flee_or_table(&a, &mut p, &s, true, &mut rng).command, PASS);
         check.below(100);

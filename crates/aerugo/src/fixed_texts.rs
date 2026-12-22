@@ -19,6 +19,8 @@ const COUNT: usize = 35171;
 const MESSAGE_HEADER: usize = 0x100;
 const MESSAGE_MARK: &[u8] = b"MSG1";
 const MESSAGE_MARK_AT: usize = 8;
+/// A script file's mark (as far into it as a message file's).
+const SCRIPT_MARK: &[u8] = b"FLW0";
 
 pub struct FixedTexts {
     data: Vec<u8>,
@@ -68,6 +70,15 @@ impl FixedTexts {
         let mark = self.data[from..label].windows(MESSAGE_MARK.len()).rposition(|w| w == MESSAGE_MARK);
         let start = mark.and_then(|m| (from + m).checked_sub(MESSAGE_MARK_AT)).context("no message file")?;
         let d = self.data.get(start..start + self.at(start + 4)?).context("message file cut short")?;
+        Ok(d.to_vec())
+    }
+
+    /// The enemies' script file `n` among the data (0 the usual one, 1 the late one).
+    pub fn enemy_scripts(&self, n: usize) -> Result<Vec<u8>> {
+        let marks = self.data.windows(SCRIPT_MARK.len()).enumerate();
+        let mark = marks.filter(|(_, w)| *w == SCRIPT_MARK).map(|(i, _)| i).nth(n);
+        let start = mark.and_then(|m| m.checked_sub(MESSAGE_MARK_AT)).context("no script file")?;
+        let d = self.data.get(start..start + self.at(start + 4)?).context("script file cut short")?;
         Ok(d.to_vec())
     }
 

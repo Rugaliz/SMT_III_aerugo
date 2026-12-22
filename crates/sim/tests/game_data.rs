@@ -2,10 +2,16 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use aerugo_sim::Rng;
+use aerugo_sim::battle_ai::{self, Choice, Place, Situation};
+use aerugo_sim::battle_script::{self, Around};
+use aerugo_sim::devil_ai_tables::DevilAi;
 use aerugo_sim::effects::{Effect, EffectMesh};
+use aerugo_sim::global::{GlobalWork, Unit};
 use aerugo_sim::particles::{Picture, SpriteBatch};
+use aerugo_sim::script::Script;
 use aerugo_unity::{Archive, ReadOpts};
 
 /// The bytes of text asset `path` in bundle `bundle`.
@@ -301,4 +307,113 @@ fn skill_effect_files_give_their_timings() {
     };
     let t = aerugo_sim::effect_files::CutTimes::parse(&d).expect("effect file");
     assert_eq!((t.length, t.react), ([0, 55], [0, 12]));
+}
+
+/// The enemies' script file `n` of the installation.
+fn enemy_scripts(n: usize) -> Option<Script> {
+    let game = PathBuf::from(std::env::var_os("AERUGO_GAME_DIR")?);
+    let mut dirs = vec![game.join("smt3hd_Data")];
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = e.path();
+            if path.is_dir() && !path.ends_with("StreamingAssets") {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|x| x == "dat") {
+                let d = std::fs::read(path).unwrap();
+                let at: Vec<usize> = (8..d.len() - 4).filter(|&i| &d[i..i + 4] == b"FLW0").collect();
+                if let Some(at) = at.get(n) {
+                    return Some(Script::parse(&d[at - 8..]).expect("script file"));
+                }
+            }
+        }
+    }
+    panic!("no script file");
+}
+
+struct Run {
+    places: Vec<Place>,
+    s: Situation,
+    global: GlobalWork,
+    script: u16,
+}
+
+impl Run {
+    /// Demon at place 4 with procedure `script`, one foe, the hero, at place 0.
+    fn new(script: u16) -> Self {
+        let mut places = vec![Place::default(); 16];
+        places[0].unit = Unit { flag: 7, hp: 50, max_hp: 50, level: 10, ..Unit::default() };
+        places[4].unit = Unit { flag: 0x23, id: 61, hp: 40, max_hp: 40, level: 10, ..Unit::default() };
+        (places[0].flag, places[4].flag) = (1, 3);
+        let s = Situation { me: 4, state: 8, players: 1, enemies: 1, hero_level: 10, ..Situation::default() };
+        Self { places, s, global: GlobalWork::default(), script }
+    }
+
+    fn choose(&mut self, file: &Rc<Script>, rng: &mut Rng) -> Option<Choice> {
+        // Its table: always pass.
+        let ai = DevilAi {
+            script: self.script,
+            level: 0,
+            checks: [([0, 0], 0); 3],
+            rows: [[(100, 0x8002, 0); 5]; 3],
+            dead_script: 0,
+        };
+        let mut around = Around {
+            global: &mut self.global,
+            can_leave: true,
+            moon_age: 0,
+            keep_order: &mut false,
+            step: &mut 0,
+        };
+        battle_script::run(file, &ai, &mut self.places, &self.s, &mut around, rng)
+    }
+}
+
+#[test]
+fn the_flee_script_file_matches_the_flee_rule() {
+    let Some(file) = enemy_scripts(0) else {
+        eprintln!("AERUGO_GAME_DIR not set, skipping");
+        return;
+    };
+    let file = Rc::new(file);
+    let mut left = 0;
+    for (seed, level, hp) in (0..200).flat_map(|n| [(n, 25, 24), (n, 24, 24), (n, 25, 25)]) {
+        let mut r = Run::new(70);
+        (r.s.hero_level, r.places[4].unit.hp) = (level, hp);
+        let (mut a, mut b) = (Rng::seeded(seed), Rng::seeded(seed));
+        let c = r.choose(&file, &mut a).expect("a choice");
+        let mut places = r.places.clone();
+        let ai = DevilAi {
+            script: 70,
+            level: 0,
+            checks: [([0, 0], 0); 3],
+            rows: [[(100, 0x8002, 0); 5]; 3],
+            dead_script: 0,
+        };
+        let want = battle_ai::flee_or_table(&ai, &mut places, &r.s, true, &mut b);
+        assert_eq!((c, a), (want, b), "seed {seed} level {level} life {hp}");
+        left += u32::from(c.command == battle_ai::LEAVE);
+    }
+    assert!((30..90).contains(&left), "{left}");
+}
+
+#[test]
+fn an_enemy_script_attacks_the_frozen() {
+    let Some(file) = enemy_scripts(0) else {
+        eprintln!("AERUGO_GAME_DIR not set, skipping");
+        return;
+    };
+    let file = Rc::new(file);
+    // Procedure 32 from level 35 on: a frozen foe is attacked, otherwise half the time skill 10 is used.
+    let mut r = Run::new(32);
+    r.places[4].unit.level = 40;
+    r.s.hero_level = 40;
+    r.places[0].unit.bad_status = 2;
+    let c = r.choose(&file, &mut Rng::seeded(1)).expect("a choice");
+    assert_eq!((c.command, c.select), (battle_ai::ATTACK, 1));
+    r.places[0].unit.bad_status = 0;
+    let used = (0..100).filter(|&n| {
+        r.choose(&file, &mut Rng::seeded(n)).is_some_and(|c| c.command == battle_ai::SKILL && c.index == 10)
+    });
+    assert!((30..70).contains(&used.count()));
+    assert!(battle_script::skills(&file, 32).contains(&10));
 }

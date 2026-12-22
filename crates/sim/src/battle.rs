@@ -146,6 +146,11 @@ const SKY_ALPHA_ROWS: usize = 80;
 
 /// The bundle of the skills' effect files.
 const SKILL_EFFECTS: &str = "sobed";
+/// The event flags the enemies' scripts keep for one battle, and what makes them use the second file: a flag, or being
+/// in one of these fields.
+const SCRIPT_FLAGS: std::ops::Range<i32> = 0xBF0..0xC00;
+const LATE_SCRIPTS_FLAG: i32 = 0xE80;
+const LATE_SCRIPTS_FIELDS: [i32; 2] = [0x104, 0x105];
 
 /// The battle's main process; the sequence ends once it is gone.
 const PROCESS: &str = "BattleMain";
@@ -337,7 +342,20 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
             extra_icon: g.flag(EXTRA_ICON_FLAG),
             state: b.start_state,
         };
+        // The flags the enemies' scripts keep for one battle.
+        for n in SCRIPT_FLAGS {
+            g.clear_flag(n);
+        }
+        let late = g.flag(LATE_SCRIPTS_FLAG);
         let mut fight = Fight::new(setup, units, forms);
+        if fight.scripted() {
+            let late = late || LATE_SCRIPTS_FIELDS.contains(&ctx.field().field);
+            match ctx.enemy_scripts(late).map(|d| crate::script::Script::parse(&d)) {
+                Some(Ok(s)) => fight.set_scripts(std::rc::Rc::new(s)),
+                Some(Err(e)) => log::error!("the enemies' scripts: {e}"),
+                None => log::error!("the enemies' scripts are missing"),
+            }
+        }
         for skill in fight.enemy_skills() {
             let path = format!("dds3data/sobed/so{skill:03x}.bed.bytes");
             let times =
@@ -353,10 +371,12 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
     let Some(f) = &mut b.fight else { return false };
     let mut rng = ctx.scene().random;
     let mut ev = Vec::new();
+    let mut global = ctx.global().clone();
     {
         let pad = |button: u32, context: i32, check| ctx.name_pad(button, context, check);
-        f.tick(&pad, &mut rng, &mut ev);
+        f.tick(&pad, &mut global, &mut rng, &mut ev);
     }
+    *ctx.global() = global;
     ctx.scene().random = rng;
     for e in ev {
         match e {

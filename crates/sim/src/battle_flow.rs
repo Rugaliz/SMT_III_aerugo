@@ -6,18 +6,22 @@
 //! the camera's shot changes as far as they move units, winning and escaping. The battle holds with a log line where
 //! it needs what is not ported yet (other enemy skills and actions, statuses, death scripts, game over).
 
+use std::rc::Rc;
+
 use crate::battle_ai::{self, Choice, Place, Situation};
 use crate::battle_menu::{self, Menu, Pad, Targets};
 use crate::battle_rule_tables::{DEMON_RULES, SPECIAL_VALUES};
 use crate::battle_rules::{self, Fighter, Hit, Strike, Taker};
+use crate::battle_script;
 use crate::battle_skill_looks::{MOTION_KINDS, SKILL_LOOKS, SKILL_MOTIONS};
 use crate::battle_turns::{Outcome, Press, Waiting, order};
 use crate::devil_ai_tables::{DEVIL_AI, ENEMY_FORMATS};
 use crate::effect_files::CutTimes;
 use crate::encounter_tables::{ENCOUNTERS, PACKS};
-use crate::global::Unit;
+use crate::global::{GlobalWork, Unit};
 use crate::party;
 use crate::rng::Rng;
+use crate::script::Script;
 use crate::unit_visuals::Visual;
 
 /// Places: the player's side (0 to 3) and the enemies' (4 to 13) of 16.
@@ -477,6 +481,9 @@ pub struct Fight {
     shot: Shots,
     /// The effect timings of the skills the enemies know.
     cuts: std::collections::BTreeMap<usize, CutTimes>,
+    /// The enemies' scripts, and the step some of them count.
+    scripts: Option<Rc<Script>>,
+    script_step: i32,
 }
 
 /// The camera's shot state as far as units are concerned: the shot, the one asked for, the ticks until the attacked
@@ -764,11 +771,11 @@ impl Fight {
 
     /// One tick, in the original's order: the actions, the target cursor and units, the turn's phases, the press
     /// camera, colours, the timed effects, then the menu.
-    pub fn tick(&mut self, pad: Pad, rng: &mut Rng, ev: &mut Vec<Event>) {
+    pub fn tick(&mut self, pad: Pad, global: &mut GlobalWork, rng: &mut Rng, ev: &mut Vec<Event>) {
         if self.done || self.held {
             return;
         }
-        self.actions_tick(rng, ev);
+        self.actions_tick(global, rng, ev);
         // Processes started this tick first run the next one.
         if let Some(t) = self.targets.as_mut().filter(|_| !std::mem::take(&mut self.targets_new)) {
             let mut se = Vec::new();
@@ -1196,7 +1203,7 @@ impl Fight {
 
     // ---- Actions.
 
-    fn actions_tick(&mut self, rng: &mut Rng, ev: &mut Vec<Event>) {
+    fn actions_tick(&mut self, global: &mut GlobalWork, rng: &mut Rng, ev: &mut Vec<Event>) {
         for k in 0..self.actions.len() {
             if self.held {
                 return;
@@ -1222,7 +1229,7 @@ impl Fight {
                 let a = &mut self.actions[k];
                 (a.seq, a.seqtime, a.seqcnt, a.passed) = (a.next, 0, 0, false);
                 a.next = 0;
-                self.set(k, rng, ev);
+                self.set(k, global, rng, ev);
             }
         }
     }
@@ -1238,6 +1245,7 @@ impl Fight {
         match a.seq {
             NON => {
                 let p = &mut self.places[a.actor];
+                p.flag &= !battle_ai::CERTAIN_CRITICAL;
                 for c in [ALL_ACTIONS, PRESS_ACTIONS] {
                     p.counters[c] = (p.counters[c] + 1).min(COUNT_MOST);
                 }
@@ -1412,7 +1420,7 @@ impl Fight {
     }
 
     /// A step's start.
-    fn set(&mut self, k: usize, rng: &mut Rng, ev: &mut Vec<Event>) {
+    fn set(&mut self, k: usize, global: &mut GlobalWork, rng: &mut Rng, ev: &mut Vec<Event>) {
         let seq = self.actions[k].seq;
         let actor = self.actions[k].actor;
         match seq {
@@ -1437,7 +1445,7 @@ impl Fight {
                     Some(Targets::new(valid.into_iter().map(|i| (i, self.forms[i].home[0])).collect()));
             }
             AI | AISCR => {
-                let Some(c) = self.enemy_choice(actor, rng) else { return };
+                let Some(c) = self.enemy_choice(actor, global, rng) else { return };
                 if c.command == C_SKILL {
                     if let Err(why) = self.skill_ported(actor, &c) {
                         return self.hold(&format!("enemy skill {:#x} ({why})", c.index));
@@ -1499,8 +1507,8 @@ impl Fight {
         }
     }
 
-    /// The enemy at `me` chooses (its table, or the flee script before it); other scripts are not ported (pass).
-    fn enemy_choice(&mut self, me: usize, rng: &mut Rng) -> Option<Choice> {
+    /// The enemy at `me` chooses: by its table, the flee script before it, or its own script of the game's file.
+    fn enemy_choice(&mut self, me: usize, global: &mut GlobalWork, rng: &mut Rng) -> Option<Choice> {
         let Some(ai) = DEVIL_AI.get(usize::from(self.places[me].unit.id)) else {
             self.hold(&format!("the AI of demon {}", self.places[me].unit.id));
             return None;
@@ -1512,22 +1520,42 @@ impl Fight {
             players: self.players,
             enemies: self.enemies,
             hero_level: i32::from(self.places[0].unit.level),
+            ..Situation::default()
         };
-        match ai.script {
-            0 => Some(battle_ai::run(ai, &mut self.places, &s, rng)),
-            FLEE_SCRIPT => {
-                let can = self.state & NO_LEAVE == 0
-                    && usize::try_from(self.setup.encounter)
-                        .ok()
-                        .and_then(|i| ENCOUNTERS.get(i))
-                        .is_none_or(|e| e.escape != 1);
-                Some(battle_ai::flee_or_table(ai, &mut self.places, &s, can, rng))
-            }
-            n => {
-                self.hold(&format!("enemy AI script {n}"));
+        let can_leave = self.state & NO_LEAVE == 0
+            && usize::try_from(self.setup.encounter)
+                .ok()
+                .and_then(|i| ENCOUNTERS.get(i))
+                .is_none_or(|e| e.escape != 1);
+        let choice = match (ai.script, self.scripts.clone()) {
+            (0, _) => Some(battle_ai::run(ai, &mut self.places, &s, rng)),
+            (FLEE_SCRIPT, _) => Some(battle_ai::flee_or_table(ai, &mut self.places, &s, can_leave, rng)),
+            (n, None) => {
+                s.miss(&format!("script {n}, whose file is missing"));
                 None
             }
+            (_, Some(file)) => {
+                let mut keep_order = self.state & KEEP_ORDER != 0;
+                let mut around = battle_script::Around {
+                    global,
+                    can_leave,
+                    moon_age: self.setup.moon_age,
+                    keep_order: &mut keep_order,
+                    step: &mut self.script_step,
+                };
+                let c = battle_script::run(&file, ai, &mut self.places, &s, &mut around, rng);
+                self.state = self.state & !KEEP_ORDER | if keep_order { KEEP_ORDER } else { 0 };
+                c
+            }
+        };
+        if let Some(what) = s.missing.take() {
+            self.hold(&format!(
+                "the choice of demon {} (script {}): {what}",
+                self.places[me].unit.id, ai.script
+            ));
+            return None;
         }
+        choice
     }
 
     fn ready(&mut self, k: usize, ev: &mut Vec<Event>) {
@@ -1898,14 +1926,29 @@ impl Fight {
         let mut v: Vec<usize> = ENEMY
             .filter(|&i| self.alive(i))
             .filter_map(|i| DEVIL_AI.get(usize::from(self.places[i].unit.id)))
-            .flat_map(|ai| ai.rows.iter().flatten())
-            .filter(|r| r.0 != 0)
-            .map(|r| usize::from(r.1))
+            .flat_map(|ai| {
+                let own = self.scripts.iter().flat_map(|f| battle_script::skills(f, usize::from(ai.script)));
+                let table = ai.rows.iter().flatten().filter(|r| r.0 != 0).map(|r| usize::from(r.1));
+                table.chain(own).collect::<Vec<_>>()
+            })
             .filter(|&s| SKILL_LOOKS.get(s).is_some_and(|l| l.effect))
             .collect();
         v.sort_unstable();
         v.dedup();
         v
+    }
+
+    /// The file of the enemies' scripts (before `enemy_skills`).
+    pub fn set_scripts(&mut self, file: Rc<Script>) {
+        self.scripts = Some(file);
+    }
+
+    /// Whether an enemy chooses by a script of its own.
+    pub fn scripted(&self) -> bool {
+        ENEMY
+            .filter(|&i| self.alive(i))
+            .filter_map(|i| DEVIL_AI.get(usize::from(self.places[i].unit.id)))
+            .any(|ai| !matches!(ai.script, 0 | FLEE_SCRIPT))
     }
 
     pub fn set_cut(&mut self, skill: usize, times: CutTimes) {
@@ -2477,7 +2520,7 @@ mod tests {
         // 3 -> 5 (the setter, camera skipped), 4, 6, 7, then the action starts.
         let mut phases = Vec::new();
         for _ in 0..6 {
-            f.tick(&none, &mut rng, &mut ev);
+            f.tick(&none, &mut GlobalWork::default(), &mut rng, &mut ev);
             phases.push(f.phase);
         }
         assert_eq!(phases, vec![5, 4, 6, 7, 7, 7]);
@@ -2496,7 +2539,7 @@ mod tests {
         let script = [(8, battle_menu::PAD_CONFIRM), (12, battle_menu::PAD_CONFIRM)];
         let mut phases = Vec::new();
         while !f.done && tick < 400 {
-            f.tick(&keys(&script, tick), &mut rng, &mut ev);
+            f.tick(&keys(&script, tick), &mut GlobalWork::default(), &mut rng, &mut ev);
             if phases.last() != Some(&f.phase) {
                 phases.push(f.phase);
             }
@@ -2519,7 +2562,7 @@ mod tests {
             let mut ev = Vec::new();
             let mut seen = None;
             for tick in 0..400 {
-                f.tick(&keys(&script, tick), &mut rng, &mut ev);
+                f.tick(&keys(&script, tick), &mut GlobalWork::default(), &mut rng, &mut ev);
                 seen = seen.or(f
                     .packets
                     .iter()
@@ -2545,7 +2588,7 @@ mod tests {
             f.places[0].unit.hp = 50;
             let (mut rng, mut ev) = (Rng::seeded(1), Vec::new());
             for _ in 0..400 {
-                f.tick(&none, &mut rng, &mut ev);
+                f.tick(&none, &mut GlobalWork::default(), &mut rng, &mut ev);
                 if f.state & ENEMY_TURN != 0 || f.held {
                     break;
                 }
@@ -2591,7 +2634,7 @@ mod tests {
         (f.actions[0].times[0].hp, f.actions[0].times[4].hp) = (100, 40);
         let mut gone = None;
         for tick in 0..200 {
-            f.tick(&none, &mut rng, &mut ev);
+            f.tick(&none, &mut GlobalWork::default(), &mut rng, &mut ev);
             if gone.is_none() && ev.contains(&Event::Hide(4)) {
                 gone = Some(tick);
                 assert_eq!(f.press.total, 0);
