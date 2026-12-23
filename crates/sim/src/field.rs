@@ -401,6 +401,7 @@ pub trait FieldView {
 
 /// What gives access to the field.
 pub trait FieldHost {
+    fn battle_view(&mut self) -> &mut dyn crate::battle_panel::BattleView;
     fn field_view(&mut self) -> &mut dyn FieldView;
     fn field(&mut self) -> &mut FieldState;
     /// The pad as walking reads it.

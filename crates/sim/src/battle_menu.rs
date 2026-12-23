@@ -85,7 +85,7 @@ impl Menu {
         }
     }
 
-    fn rows(&self, t: usize) -> usize {
+    pub fn rows(&self, t: usize) -> usize {
         if t == SUMMON_TAB { SUMMON_ROWS } else { ROWS[t] }
     }
 

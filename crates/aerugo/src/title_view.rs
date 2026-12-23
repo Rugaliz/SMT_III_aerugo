@@ -117,6 +117,8 @@ pub struct TitleScreens {
     pub(crate) config: Option<crate::config_view::ConfigNodes>,
     /// What the keyboard's keys are called, by number.
     pub key_names: HashMap<i32, String>,
+    /// The battle's interface, while there is one.
+    pub(crate) battle: Option<crate::battle_view::BattleNodes>,
     pub(crate) prompt: Option<NodeId>,
     pub(crate) location: Option<NodeId>,
     pub(crate) location_shown: bool,
@@ -150,6 +152,7 @@ impl TitleScreens {
             config: None,
             key_names: HashMap::new(),
             license_scroll: 1.0,
+            battle: None,
             prompt: None,
             location: None,
             location_shown: false,

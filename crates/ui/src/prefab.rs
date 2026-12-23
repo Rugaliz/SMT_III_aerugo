@@ -613,6 +613,11 @@ impl<'a> Loader<'a> {
             color: Color::new(f32_of(&c["r"])?, f32_of(&c["g"])?, f32_of(&c["b"])?, f32_of(&c["a"])?),
             sprite,
             kind: v["m_Type"].as_i64().unwrap_or(0) as i32,
+            // (Other ways to fill are drawn whole.)
+            fill_amount: match (v["m_FillMethod"].as_i64(), v["m_FillOrigin"].as_i64()) {
+                (Some(0), Some(0)) => v["m_FillAmount"].as_f64().map_or(1.0, |x| x as f32),
+                _ => 1.0,
+            },
             preserve_aspect: flag("m_PreserveAspect"),
             use_sprite_mesh: flag("m_UseSpriteMesh"),
             fill_center: flag("m_FillCenter"),

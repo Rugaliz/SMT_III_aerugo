@@ -4,6 +4,7 @@
 
 use crate::battle_camera::{BattleCamera, Seen};
 use crate::battle_flow::{self, Event, Fight};
+use crate::battle_panel::{self, Gauge};
 use crate::battle_script;
 use crate::battle_tint::Tint;
 use crate::battle_units::{self, Form, Load};
@@ -170,6 +171,8 @@ struct Battle {
     event_loading: bool,
     stage: Stage,
     music: Option<String>,
+    /// Ticks it has run.
+    time: u32,
     /// The places and who stands there, and the gap between enemies.
     forms: Vec<Form>,
     enemy_gap: f32,
@@ -255,6 +258,7 @@ fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
     if let Some(id) = s.find_by_priority(PRIORITY as i32) {
         s.kill(ctx, id, 1);
     }
+    ctx.battle_view().end_battle();
     ctx.scene().begin(0);
     0
 }
@@ -262,6 +266,7 @@ fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
 /// One tick of the battle: the preparation, the stage, then the main phases, in the original's order.
 fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<ProcessFn<C>> {
     let mut b = s.data_mut(id)?.downcast_mut::<Battle>()?.clone();
+    b.time += 1;
     if b.phase >= 1 {
         load_units(ctx, &mut b);
         prepare(ctx, &mut b);
@@ -277,6 +282,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
         camera(ctx, &mut b);
         fade_units(ctx, &mut b);
     }
+    show_panels(ctx, &b);
     if let Some(d) = s.data_mut(id).and_then(|d| d.downcast_mut::<Battle>()) {
         *d = b;
     }
@@ -284,6 +290,117 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
         s.request_end(id);
     }
     None
+}
+
+/// The text tables the battle's interface reads: names of commands and what commands and skills do.
+const PANEL_TEXTS: [(&str, &str); 3] =
+    [("battle", "MISCACTION"), ("battle", "DATACTIONMISCHELP"), ("common", "DATSKILLHELP")];
+/// Where a skill's help text ends.
+const HELP_END: &str = "<AF_DEL>";
+/// Ticks the arrows of a longer list blink over, and those they are shown for.
+const ARROW_CYCLE: u32 = 25;
+const ARROW_SHOWN: u32 = 13;
+
+/// The battle's interface as it is this tick.
+fn show_panels<C: EventHost>(ctx: &mut C, b: &Battle) {
+    let Some(p) = b.fight.as_ref().filter(|_| b.phase >= 3).and_then(Fight::panel) else {
+        return ctx.battle_view().show_battle(None);
+    };
+    let mut screen = battle_panel::BattleScreen { icons: p.icons, ..Default::default() };
+    for (unit, window, order) in p.members {
+        let Some(u) = unit else {
+            screen.party.push(battle_panel::Member { window, ..Default::default() });
+            continue;
+        };
+        screen.party.push(battle_panel::Member {
+            name: unit_name(ctx, u),
+            life: Gauge::new(u.hp.into(), u.max_hp.into()),
+            magic: Gauge::new(u.mp.into(), u.max_mp.into()),
+            status: battle_panel::status_sign(u.bad_status & 0xFFF & (u.bad_status & 0xFFF).wrapping_neg()),
+            window,
+            order,
+        });
+    }
+    if let Some((m, unit)) = p.menu {
+        screen.menu = Some(menu_screen(ctx, m, unit, b.time));
+    }
+    let (eye, direction, fovy) = (b.camera.eye(), b.camera.direction, b.camera.fovy);
+    for place in p.aimed {
+        let Some(form) = b.forms.get(place) else { continue };
+        let mark = crate::mark_points::CURSOR_MARKS.iter().find(|m| m.0 == form.demon);
+        let at = mark.zip(form.unit).and_then(|((_, bone, at), id)| {
+            let (scene, view) = ctx.scene_view();
+            let unit = scene.units.iter().find(|u| u.id == id)?;
+            view.bone_point(unit, bone, *at)
+        });
+        let at = at.and_then(|p| battle_panel::on_canvas(p, eye, direction, fovy));
+        screen.cursors.extend(at.map(|at| (place, at)));
+    }
+    ctx.battle_view().show_battle(Some(&screen));
+}
+
+fn unit_name<C: EventHost>(ctx: &mut C, u: &crate::global::Unit) -> String {
+    if u.flag & battle_flow::HERO != 0 {
+        let names = ctx.global().names.clone();
+        let language = ctx.text_language();
+        names.text(crate::names::NameKind::Nick, 0, language, &|id| ctx.localized(id))
+    } else {
+        let kind = crate::field::VARIABLE_DEMON;
+        crate::field::variable_text(ctx, kind, i32::from(u.id)).unwrap_or_default()
+    }
+}
+
+/// The menu `m` of `unit`, `ticks` into the battle.
+fn menu_screen<C: EventHost>(
+    ctx: &mut C,
+    m: &crate::battle_menu::Menu,
+    unit: &crate::global::Unit,
+    ticks: u32,
+) -> battle_panel::MenuScreen {
+    let plain = ctx.global().flag(crate::name_tags::EDITION_FLAG);
+    let (tab, list) = (m.tab, &m.lists[m.tab]);
+    let (top, cursor, shown) = (m.top[tab], m.cursor[tab], m.rows(tab));
+    let mut rows = Vec::new();
+    for (i, &(entry, refused)) in list.iter().enumerate().skip(top).take(shown.min(battle_panel::ROWS)) {
+        let (text, cost) = match battle_panel::entry_texts(entry) {
+            Some((name, _)) => (ctx.localized(name), None),
+            None => {
+                let cost = match crate::battle_rules::skill_cost(unit, entry.into()) {
+                    (0, 0) => None,
+                    (0, magic) => Some(battle_panel::Cost::Magic(magic)),
+                    (life, _) => Some(battle_panel::Cost::Life(life)),
+                };
+                (ctx.localized(&crate::name_tags::skill_tag(entry.into(), plain)), cost)
+            }
+        };
+        let look = if refused != 0 {
+            battle_panel::Look::Refused
+        } else if i == cursor {
+            battle_panel::Look::Chosen
+        } else {
+            battle_panel::Look::Plain
+        };
+        rows.push(battle_panel::Row { text, look, cost });
+    }
+    let help = list.get(cursor).map_or(String::new(), |&(entry, _)| match battle_panel::entry_texts(entry) {
+        Some((_, help)) => ctx.localized(help),
+        None => {
+            let text = ctx.localized(&format!("<DATSKILLHELP_L{entry:04}>"));
+            text.split(HELP_END).next().unwrap_or_default().to_string()
+        }
+    });
+    let filled = |r: std::ops::Range<usize>| r.filter(|&t| !m.lists[t].is_empty()).count();
+    let blink = ticks % ARROW_CYCLE <= ARROW_SHOWN;
+    battle_panel::MenuScreen {
+        tab,
+        before: filled(0..tab),
+        tabs: filled(0..m.lists.len()),
+        rows,
+        cursor: cursor.checked_sub(top),
+        above: blink && top > 0,
+        below: blink && top + shown < list.len(),
+        help: help.replace('\n', ""),
+    }
 }
 
 /// Event flags: no first strikes; the extra press icon of some story battles.
@@ -386,6 +503,9 @@ const MOST_MACCA: i32 = 9_999_999;
 
 /// What the enemies there need: their scripts, and the timings of the effects of the skills they may use.
 fn prepare_enemies<C: EventHost>(ctx: &mut C, fight: &mut Fight) {
+    for (key, table) in PANEL_TEXTS {
+        ctx.load_more_text(key, table);
+    }
     if fight.scripted() && !fight.has_scripts() {
         let edition = ctx.global().flag(crate::name_tags::EDITION_FLAG);
         ctx.load_enemy_texts(edition);

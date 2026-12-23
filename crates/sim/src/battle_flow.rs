@@ -12,6 +12,7 @@ use std::rc::Rc;
 use crate::battle_ai::{self, Choice, Place, Situation};
 use crate::battle_events::{self, FallScene};
 use crate::battle_menu::{self, Menu, Pad, Targets};
+use crate::battle_panel::Icons;
 use crate::battle_rule_tables::{DEMON_RULES, SPECIAL_VALUES};
 use crate::battle_rules::{self, Fighter, Hit, Strike, Taker};
 use crate::battle_script::{self, Running};
@@ -49,7 +50,7 @@ const F_MODEL: u32 = 2;
 const F_PLAYER_SIDE: u32 = 0x100;
 const F_ENEMY_SIDE: u32 = 0x200;
 /// Unit bits: the hero; a demon that acts twice (its table flag).
-const HERO: u32 = 4;
+pub const HERO: u32 = 4;
 const TWICE: u32 = 0x10;
 /// Statuses (low twelve bits): those that keep a unit from acting, from leaving and poison.
 const STATUS: u16 = 0xFFF;
@@ -321,6 +322,8 @@ const SCRIPTED_FADE: i32 = 10;
 const SCRIPTED_GONE_AT: i32 = 25;
 /// When a skill that costs its user's life takes it, after the blow frame (Sacrifice and Kamikaze, others).
 const SACRIFICE: usize = 0x73;
+/// Ticks a closed menu is still shown.
+const MENU_STAYS: u8 = 3;
 /// The skill that leaves the battle.
 const TRAFURI: usize = 0x48;
 const KAMIKAZE: usize = 0x74;
@@ -579,6 +582,16 @@ fn move_kind(skill: usize, kind: i16) -> i16 {
     if skill == SACRIFICE { 2 } else { kind }
 }
 
+/// What the interface shows: the open menu with its unit, the party's rows (unit, look, place in the order), the icons
+/// and the enemies aimed at.
+#[derive(Debug)]
+pub struct Panel<'a> {
+    pub menu: Option<(&'a Menu, &'a Unit)>,
+    pub members: Vec<(Option<&'a Unit>, i32, Option<usize>)>,
+    pub icons: Icons,
+    pub aimed: Vec<usize>,
+}
+
 /// The battle from its first turn on.
 #[derive(Clone, Debug, Default)]
 pub struct Fight {
@@ -624,6 +637,11 @@ pub struct Fight {
     script_step: i32,
     /// The script an enemy is choosing by.
     running: Option<Running>,
+    /// Whether the panels are shown, whether the last icons went by a miss or a block, and the ticks a closed menu
+    /// stays.
+    panels: bool,
+    icons_lost: bool,
+    menu_stays: u8,
     /// The scene a fall leads to once the screen is white, and the one playing with its tick.
     coming: Option<FallScene>,
     scene: Option<(FallScene, i32)>,
@@ -951,6 +969,10 @@ impl Fight {
             m.tick(pad, &mut se);
             ev.extend(se.into_iter().map(Event::Se));
         }
+        self.menu_stays = match &self.menu {
+            Some(m) if m.stat != battle_menu::CLOSING => MENU_STAYS,
+            _ => self.menu_stays.saturating_sub(1),
+        };
         // An action process that ended is gone at the end of the next tick.
         self.actions.retain(|a| a.over < 2);
         for a in &mut self.actions {
@@ -1169,6 +1191,7 @@ impl Fight {
             3 => {
                 if let Some(s) = self.coming.take() {
                     log::debug!("battle: scene {}", s.number);
+                    self.panels = false;
                     self.end = 0;
                     self.scene = Some((s, 0));
                     // Units leaving leave now; of the rest only sounds and the screen's fades go on.
@@ -1219,6 +1242,7 @@ impl Fight {
                 self.after = Some(2);
             }
             12 => {
+                self.panels = false;
                 if matches!(self.end, WON | 4 | 9) {
                     log::warn!("the results screen (experience, macca, items) is not ported");
                 } else {
@@ -1642,6 +1666,9 @@ impl Fight {
     fn set(&mut self, k: usize, rng: &mut Rng, ev: &mut Vec<Event>) {
         let seq = self.actions[k].seq;
         let actor = self.actions[k].actor;
+        if matches!(seq, COMM | READY | BAD) {
+            self.panels = true;
+        }
         match seq {
             COMM => {
                 let p = &self.places[actor];
@@ -1944,6 +1971,7 @@ impl Fight {
             moon_age: self.setup.moon_age,
             keep_order: &mut keep_order,
             step: &mut self.script_step,
+            panels: &mut self.panels,
         };
         let now = run.tick(ai, &mut self.places, &mut around, stage, rng);
         self.state = self.state & !KEEP_ORDER | if keep_order { KEEP_ORDER } else { 0 };
@@ -2986,6 +3014,7 @@ impl Fight {
     }
 
     fn add_press_at(&mut self, start: i32, id: u32, place: usize, o: Outcome) {
+        self.icons_lost = matches!(o, Outcome::Miss | Outcome::Null | Outcome::Repel | Outcome::Drain);
         let (dp, dt) = self.press.change(o);
         self.add(start, 0, K_PRESS, id, place, dp, dt);
     }
@@ -3236,6 +3265,49 @@ impl Fight {
                 }
             }
         }
+    }
+
+    /// What the interface shows, but for the texts and the cursors' places. None while it is put away.
+    pub fn panel(&self) -> Option<Panel<'_>> {
+        if !self.panels {
+            return None;
+        }
+        let aimed = self.targets.as_ref().map_or(0, Targets::chosen);
+        let players = self.state & ENEMY_TURN == 0;
+        let at = usize::try_from(self.order_index).unwrap_or(0);
+        let members = PLAYER.map(|i| {
+            let stat = self.forms[i].stat;
+            if stat & F_USED == 0 || stat & F_SHOWN == 0 || self.order_index < 0 {
+                return (None, 4, None);
+            }
+            let turn = (0..ORDER).filter(|n| self.order[(at + n) % ORDER] >= 0);
+            let order = turn.enumerate().find(|(_, n)| self.order[(at + n) % ORDER] == i as i8).map(|p| p.0);
+            let order = order.filter(|_| players);
+            let acting = order == Some(0);
+            let window = match (aimed & 0xF != 0, aimed & 1 << i != 0, acting) {
+                (false, _, true) => 2,
+                (false, _, false) => 0,
+                (true, true, true) => 3,
+                (true, true, false) => 1,
+                (true, false, true) => 6,
+                (true, false, false) => 5,
+            };
+            (Some(&self.places[i].unit), window, order)
+        });
+        let actor = self.actions.last().map_or(0, |a| a.actor);
+        let open =
+            |m: &&Menu| self.targets.is_none() && (m.stat != battle_menu::CLOSING || self.menu_stays > 0);
+        Some(Panel {
+            menu: self.menu.as_ref().filter(open).map(|m| (m, &self.places[actor].unit)),
+            members: members.collect(),
+            icons: Icons {
+                enemy: !players,
+                total: self.press.total,
+                full: self.press.full,
+                lost: self.icons_lost,
+            },
+            aimed: ENEMY.filter(|i| aimed & 1 << i != 0).collect(),
+        })
     }
 
     /// The units of the player's side as they leave the battle (by their party unit).

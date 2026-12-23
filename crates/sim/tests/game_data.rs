@@ -354,8 +354,14 @@ impl Run {
     /// One tick of a script, the enemy's table being to always pass.
     fn tick(&mut self, run: &mut Running, stage: &mut Quiet, rng: &mut Rng) -> Progress {
         let ai = passes(self.script);
-        let mut around =
-            Around { encounter: 1, can_leave: true, moon_age: 0, keep_order: &mut false, step: &mut 0 };
+        let mut around = Around {
+            encounter: 1,
+            can_leave: true,
+            moon_age: 0,
+            keep_order: &mut false,
+            step: &mut 0,
+            panels: &mut true,
+        };
         run.tick(&ai, &mut self.places, &mut around, stage, rng)
     }
 

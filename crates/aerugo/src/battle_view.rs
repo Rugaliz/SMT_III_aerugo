@@ -1,0 +1,407 @@
+//! The battle's interface: the command menu, the party's panel, the press-turn icons and the target cursors, made of
+//! the game's own screens.
+
+use aerugo_sim::battle_panel::{
+    BattleScreen, BattleView, Cost, Gauge, Icons, Look, Member, MenuScreen, ROWS,
+};
+use aerugo_ui::localize::LANGUAGE_TAGS;
+use aerugo_ui::tex_switch::language_texture;
+use aerugo_ui::{Color, NodeId, Sprite, load_sprites};
+
+use crate::title_view::TitleScreens;
+
+const BUNDLE: &str = "common";
+const DIR: &str = "dds3data/UI/battleUI";
+const MENU: &str = "bmenuset";
+const PARTY: &str = "bparty";
+const TURNS: &str = "bturnset";
+const CURSOR: &str = "bcursur_chara";
+const DIGITS: &str = "Assets/AssetBundle/AssetData/dds3data/UI/tex/commonUI_num01_ja.png";
+/// The digits' colours: white, yellow, red.
+const DIGIT_COLORS: [char; 3] = ['c', 'y', 'r'];
+/// Tabs, titles and dots of the menu; its cursor's height over the first row, and the rows' gap.
+const TABS: usize = 5;
+const TITLES: usize = 6;
+const CURSOR_TOP: f32 = -66.0;
+const ROW_GAP: f32 = 50.0;
+/// How bright a refused skill's cost is.
+const REFUSED_COST: f32 = 0.5;
+const MEMBERS: usize = 4;
+
+/// Icons at most; the ticks icons wait when the side changes, and how long they take to come and to go.
+const ICONS: usize = 8;
+const SIDE_WAIT: u32 = 12;
+const COMING_TICKS: i32 = 13;
+const GOING_TICKS: u32 = 10;
+/// The icons' animation: there, blinking, used up, lost; the banners': there, going.
+const PARAM_ICON: &str = "bpressturn";
+const ICON_THERE: i32 = 1;
+const ICON_BLINKS: i32 = 2;
+const ICON_USED: i32 = 3;
+const ICON_LOST: i32 = 4;
+const BLINKING: &str = "bpressturn_charge";
+const PARAM_BANNER: &str = "bturn";
+const BANNER_THERE: i32 = 1;
+const BANNER_GOES: i32 = 2;
+
+/// The screens while a battle shows them.
+#[derive(Debug)]
+pub struct BattleNodes {
+    menu: Option<NodeId>,
+    party: Option<NodeId>,
+    turns: Option<NodeId>,
+    cursors: Vec<(usize, NodeId)>,
+    digits: Vec<Sprite>,
+    gauge: IconGauge,
+}
+
+/// How the icons shown follow the side's.
+#[derive(Clone, Copy, Debug, Default)]
+struct IconGauge {
+    started: bool,
+    /// The side shown, and the side whose turn it was last tick.
+    enemy: bool,
+    last: bool,
+    /// The icons counted so far and those aimed for (all, full).
+    shown: i32,
+    goal: (i32, i32),
+    frame: u32,
+    wait: u32,
+    /// The icon looked at this tick, and whether icons may come.
+    at: usize,
+    coming: bool,
+    blinking: i32,
+}
+
+fn icon_set(enemy: bool) -> (&'static str, &'static str, &'static str) {
+    if enemy {
+        ("bturn_enemy", "bpturn_en", "bpturn_en0")
+    } else {
+        ("bturn_player", "bpturn_pl", "bpturn_pl0")
+    }
+}
+
+impl TitleScreens {
+    fn below(&self, root: Option<NodeId>, path: &str) -> Option<NodeId> {
+        self.ui.find(root?, path)
+    }
+
+    fn turn_on(&mut self, node: Option<NodeId>, on: bool) {
+        if let Some(n) = node.filter(|&n| self.ui.active_self(n) != on) {
+            self.ui.set_active(n, on);
+        }
+    }
+
+    /// Set an animation's number when it changes.
+    fn animate(&mut self, node: Option<NodeId>, param: &str, v: i32) {
+        if let Some(n) = node.filter(|&n| self.ui.animator_int(n, param) != Some(v)) {
+            self.ui.set_animator_int(n, param, v);
+        }
+    }
+
+    fn write(&mut self, node: Option<NodeId>, text: &str) {
+        if let Some(n) = node.filter(|&n| self.ui.text(n).is_some_and(|t| t.text != text)) {
+            self.ui.set_text(n, text);
+        }
+    }
+
+    fn load_battle(&mut self) -> BattleNodes {
+        let mut digits = Vec::new();
+        if let Some((bundle, path)) = language_texture(DIGITS, self.language()) {
+            let mut a = self.assets.borrow_mut();
+            match a.bundle(&bundle).and_then(|ar| load_sprites(ar, &bundle, &path)) {
+                Ok(s) => digits = s,
+                Err(e) => log::error!("digits: {e:#}"),
+            }
+        }
+        let [turns, party, menu] = [TURNS, PARTY, MENU].map(|name| {
+            let n = self.instantiate(BUNDLE, DIR, name);
+            if let Some(n) = n {
+                // Behind the messages.
+                self.ui.move_first(n);
+                self.ui.set_active(n, false);
+            }
+            n
+        });
+        for path in ["bturn_player", "bturn_enemy", "bpturn_pl", "bpturn_en"] {
+            self.turn_on(self.below(turns, path), false);
+        }
+        log::debug!("battle interface made ({})", LANGUAGE_TAGS[self.language()]);
+        BattleNodes { menu, party, turns, cursors: Vec::new(), digits, gauge: IconGauge::default() }
+    }
+
+    /// A number over the nodes `names` of `root` (the last digit first), without leading zeros.
+    fn number(
+        &mut self,
+        digits: &[Sprite],
+        root: Option<NodeId>,
+        names: [&str; 3],
+        value: i32,
+        color: usize,
+        light: f32,
+    ) {
+        let mut rest = value.max(0);
+        for (i, name) in names.into_iter().enumerate() {
+            let node = self.below(root, name);
+            let shown = i == 0 || rest > 0;
+            self.turn_on(node, shown);
+            let Some(n) = node.filter(|_| shown) else { continue };
+            let sprite = format!("num_{}{}", DIGIT_COLORS[color.min(2)], rest % 10);
+            let now = self.ui.node(n).image.as_ref().and_then(|i| i.sprite);
+            if now.is_none_or(|i| self.ui.sprites[i].name != sprite)
+                && let Some(s) = digits.iter().find(|s| s.name == sprite)
+            {
+                self.ui.set_sprite(n, s.clone());
+            }
+            self.ui.set_image_color(n, Color::new(light, light, light, 1.0));
+            rest /= 10;
+        }
+    }
+
+    fn draw_menu(&mut self, nodes: &BattleNodes, screen: Option<&MenuScreen>) {
+        let set = nodes.menu;
+        self.turn_on(set, screen.is_some());
+        let Some(m) = screen else { return };
+        let menu = self.below(set, "bmenu");
+        for j in 0..TABS {
+            self.turn_on(self.below(menu, &format!("bmenu_tab/bmenu_tab0{}", j + 1)), j == m.before);
+            self.turn_on(self.below(menu, &format!("bmenu_tabpt/bmenu_tabpt0{}", j + 1)), j < m.tabs);
+        }
+        for j in 0..TITLES {
+            self.turn_on(self.below(menu, &format!("bmenu_title/bmenu_title0{}", j + 1)), j == m.tab);
+        }
+        self.turn_on(self.below(menu, "bmenu_scroll_up/bmenu_scroll_on"), m.above);
+        self.turn_on(self.below(menu, "bmenu_scroll_down/bmenu_scroll_on"), m.below);
+        // The summon list, which has rows of its own, is not filled yet.
+        self.turn_on(self.below(menu, "summon_command"), false);
+        let commands = self.below(menu, "normal_command");
+        self.turn_on(commands, true);
+        for r in 0..ROWS {
+            let row = self.below(commands, &format!("bmenu_command/bmenu_command0{}", r + 1));
+            let shown = m.rows.get(r);
+            self.turn_on(row, shown.is_some());
+            let Some(c) = shown else { continue };
+            for name in ["num_item_count01", "num_item_count02", "bmenu_multiply"] {
+                self.turn_on(self.below(row, name), false);
+            }
+            let color = match c.look {
+                Look::Plain => 0,
+                Look::Chosen => 1,
+                Look::Refused => 2,
+            };
+            let text = format!("<material=\"TMC{color:02}\">{}", c.text);
+            self.write(self.below(row, "bmenu_text01TM"), &text);
+            self.turn_on(self.below(row, "bmenu_hp"), matches!(c.cost, Some(Cost::Life(_))));
+            self.turn_on(self.below(row, "bmenu_mp"), matches!(c.cost, Some(Cost::Magic(_))));
+            let light = if c.look == Look::Refused { REFUSED_COST } else { 1.0 };
+            match c.cost {
+                Some(Cost::Life(n) | Cost::Magic(n)) => {
+                    self.number(&nodes.digits, row, ["num_hp03", "num_hp02", "num_hp01"], n, 0, light);
+                }
+                None => {
+                    for name in ["num_hp01", "num_hp02", "num_hp03"] {
+                        self.turn_on(self.below(row, name), false);
+                    }
+                }
+            }
+        }
+        if let (Some(n), Some(r)) = (self.below(commands, "bmenu_cursur"), m.cursor) {
+            let [x, _, z] = self.ui.local_position(n);
+            self.ui.set_local_position(n, [x, CURSOR_TOP - ROW_GAP * r as f32, z]);
+        }
+        self.write(self.below(set, "bhelp_window/text_mask/TextTM"), &m.help);
+    }
+
+    fn draw_gauge(&mut self, digits: &[Sprite], row: Option<NodeId>, kind: &str, g: Gauge) {
+        let bar = self.below(row, &format!("bar{kind}"));
+        if let Some(n) = self.below(bar, &format!("bar{kind}_color"))
+            && let Some(i) = self.ui.node_mut(n).image.as_mut()
+        {
+            i.fill_amount = g.full;
+        }
+        let names = [3, 2, 1].map(|d| format!("num_{kind}0{d}"));
+        self.number(digits, bar, names.each_ref().map(String::as_str), g.now, g.color, 1.0);
+    }
+
+    fn draw_member(&mut self, nodes: &BattleNodes, i: usize, m: &Member) {
+        let row = self.below(nodes.party, &format!("bparty_window0{}", i + 1));
+        self.animate(row, "bparty_window", m.window);
+        self.write(self.below(row, "bparty_text01TM"), &m.name);
+        self.animate(self.below(row, "steff"), "steff", m.status);
+        for n in 0..MEMBERS {
+            let badge = self.below(row, &format!("bparty_pc_num/bparty_pc_num{}", n + 1));
+            self.turn_on(badge, m.order == Some(n));
+        }
+        self.draw_gauge(&nodes.digits, row, "hp", m.life);
+        self.draw_gauge(&nodes.digits, row, "mp", m.magic);
+        self.turn_on(self.below(row, "barmp/barmp_graycolor"), false);
+    }
+
+    /// One tick of the icons: a side's banner and icons come as its turn starts, and icons used up go one by one.
+    fn draw_icons(&mut self, turns: Option<NodeId>, g: &mut IconGauge, now: Icons) {
+        if g.frame == 0 {
+            g.goal = (now.total, now.full);
+        }
+        if g.started && now.enemy != g.last {
+            g.wait = SIDE_WAIT;
+        }
+        g.last = now.enemy;
+        // The banners.
+        if !g.started {
+            (g.started, g.enemy) = (now.total != 0, now.enemy);
+            if !g.started {
+                return;
+            }
+        }
+        let banner = |s: &Self, enemy| s.below(turns, icon_set(enemy).0);
+        let (mine, other) = (banner(self, g.enemy), banner(self, !g.enemy));
+        if let Some(n) = other.filter(|&n| self.ui.active_self(n)) {
+            let sign = self.ui.find(n, "bturn");
+            let going = sign.and_then(|s| self.ui.animator_int(s, PARAM_BANNER)) == Some(BANNER_GOES);
+            if going && sign.is_none_or(|s| self.ui.animator_finished(s)) {
+                self.ui.set_active(n, false);
+            }
+            self.animate(sign, PARAM_BANNER, BANNER_GOES);
+        }
+        if mine.is_some_and(|n| !self.ui.active_self(n)) {
+            self.turn_on(mine, true);
+            self.animate(self.below(mine, "bturn"), PARAM_BANNER, BANNER_THERE);
+        }
+        // The icons.
+        let (_, set, icon) = icon_set(g.enemy);
+        let set = self.below(turns, set);
+        self.turn_on(set, true);
+        self.turn_on(self.below(turns, icon_set(!g.enemy).1), false);
+        let icons: [Option<NodeId>; ICONS] =
+            std::array::from_fn(|i| self.below(set, &format!("{icon}{}", i + 1)));
+        let on = |s: &Self, i: usize| icons[i].is_some_and(|n| s.ui.active_self(n));
+        let (total, full) = g.goal;
+        if g.shown == 0 {
+            if total > 0 {
+                for n in icons {
+                    self.turn_on(n, false);
+                }
+            }
+            if g.at == 0 && !on(self, 0) {
+                g.coming = false;
+            }
+        }
+        if g.coming {
+            if (g.at as i32) < g.shown {
+                self.turn_on(icons[g.at], true);
+            }
+            for (i, n) in icons.into_iter().enumerate().skip(g.shown.max(0) as usize) {
+                let gone = n.filter(|_| on(self, i)).is_some_and(|n| {
+                    matches!(self.ui.animator_int(n, PARAM_ICON), Some(ICON_USED | ICON_LOST))
+                        && self.ui.animator_finished(n)
+                });
+                if gone {
+                    self.turn_on(n, false);
+                }
+            }
+        }
+        g.at += 1;
+        if g.at >= ICONS {
+            (g.at, g.coming) = (0, true);
+        }
+        if g.shown < total {
+            if g.wait > 0 {
+                g.wait -= 1;
+                if g.wait == 0 {
+                    g.enemy = now.enemy;
+                }
+            } else {
+                g.frame += 1;
+                if g.frame as i32 >= (total - g.shown) * 2 + COMING_TICKS {
+                    (g.shown, g.frame) = (total, 0);
+                }
+            }
+            return;
+        }
+        for (i, n) in icons.into_iter().enumerate().take(total.max(0) as usize) {
+            let n = n.filter(|_| on(self, i));
+            if (i as i32) < full {
+                self.animate(n, PARAM_ICON, ICON_THERE);
+            } else {
+                self.animate(n, PARAM_ICON, ICON_BLINKS);
+                // Together, whenever another starts.
+                if let Some(n) = n.filter(|_| g.blinking != total - full) {
+                    self.ui.animator_play(n, BLINKING, 0.0);
+                }
+            }
+        }
+        g.blinking = total - full;
+        if g.shown > total {
+            g.frame += 1;
+            let was = g.shown;
+            if g.frame >= GOING_TICKS {
+                (g.shown, g.frame) = (total, 0);
+            }
+            for i in total..was {
+                let v = if now.lost && was != 1 { ICON_LOST } else { ICON_USED };
+                let n = icons[i as usize].filter(|_| on(self, i as usize));
+                self.animate(n, PARAM_ICON, v);
+            }
+        } else if g.wait > 0 {
+            // A side without icons to come yet.
+            g.wait -= 1;
+            if g.wait == 0 {
+                g.enemy = now.enemy;
+            }
+        }
+    }
+
+    fn draw_cursors(&mut self, nodes: &mut BattleNodes, at: &[(usize, [f32; 2])]) {
+        for &(place, _) in at {
+            if !nodes.cursors.iter().any(|c| c.0 == place)
+                && let Some(n) = self.instantiate(BUNDLE, DIR, CURSOR)
+            {
+                self.ui.move_first(n);
+                self.ui.set_active(n, false);
+                nodes.cursors.push((place, n));
+            }
+        }
+        for &(place, n) in &nodes.cursors {
+            let there = at.iter().find(|c| c.0 == place);
+            let was = self.ui.active_self(n);
+            self.turn_on(Some(n), there.is_some());
+            if let Some(&(_, [x, y])) = there {
+                self.ui.set_local_position(n, [x, y, 0.0]);
+                if !was || !self.ui.clip_playing(n) {
+                    self.ui.play_clip(n, CURSOR);
+                }
+            }
+        }
+    }
+}
+
+impl BattleView for TitleScreens {
+    fn show_battle(&mut self, screen: Option<&BattleScreen>) {
+        let mut nodes = match (self.battle.take(), screen) {
+            (None, None) => return,
+            (Some(n), _) => n,
+            (None, Some(_)) => self.load_battle(),
+        };
+        self.draw_menu(&nodes, screen.and_then(|s| s.menu.as_ref()));
+        for n in [nodes.party, nodes.turns] {
+            self.turn_on(n, screen.is_some());
+        }
+        if let Some(s) = screen {
+            for (i, m) in s.party.iter().enumerate().take(MEMBERS) {
+                self.draw_member(&nodes, i, m);
+            }
+            let mut gauge = nodes.gauge;
+            self.draw_icons(nodes.turns, &mut gauge, s.icons);
+            nodes.gauge = gauge;
+        }
+        self.draw_cursors(&mut nodes, screen.map_or(&[], |s| s.cursors.as_slice()));
+        self.battle = Some(nodes);
+    }
+
+    fn end_battle(&mut self) {
+        let Some(n) = self.battle.take() else { return };
+        for id in [n.menu, n.party, n.turns].into_iter().flatten().chain(n.cursors.into_iter().map(|c| c.1)) {
+            self.ui.destroy(id);
+        }
+    }
+}

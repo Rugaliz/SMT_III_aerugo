@@ -141,6 +141,12 @@ impl UiTree {
                     self.image_quad(&simple, rect, pivot, m).into_iter().collect()
                 }
             }
+            (IMAGE_FILLED, Some(_)) => {
+                let share = img.fill_amount.clamp(0.0, 1.0);
+                let whole = Image { kind: IMAGE_SIMPLE, ..img.clone() };
+                let quad = self.image_quad(&whole, rect, pivot, m).filter(|_| share > 0.0);
+                quad.into_iter().map(|q| filled(q, share)).collect()
+            }
             _ => self.image_quad(img, rect, pivot, m).into_iter().collect(),
         }
     }
@@ -250,6 +256,17 @@ fn local_rect(m: &Affine, r: [f32; 4]) -> [f32; 4] {
     [x(r[0]), y(r[1]), x(r[2]), y(r[3])]
 }
 
+/// The left `share` of a quad.
+fn filled(mut q: UiQuad, share: f32) -> UiQuad {
+    for (left, right) in [(0, 2), (1, 3)] {
+        for a in 0..2 {
+            q.pos[right][a] = q.pos[left][a] + (q.pos[right][a] - q.pos[left][a]) * share;
+            q.uv[right][a] = q.uv[left][a] + (q.uv[right][a] - q.uv[left][a]) * share;
+        }
+    }
+    q
+}
+
 /// Cut an upright quad (corners: bottom left, top left, then those on the right) to `clip`. False if nothing is
 /// left.
 pub fn clip_quad(pos: &mut [[f32; 2]; 4], uv: &mut [[f32; 2]; 4], clip: [f32; 4]) -> bool {
@@ -281,6 +298,7 @@ pub fn clip_quad(pos: &mut [[f32; 2]; 4], uv: &mut [[f32; 2]; 4], clip: [f32; 4]
 /// Image kinds.
 const IMAGE_SIMPLE: i32 = 0;
 const IMAGE_SLICED: i32 = 1;
+const IMAGE_FILLED: i32 = 3;
 /// Sprite pixels per canvas unit of the root canvas.
 pub const REFERENCE_PIXELS_PER_UNIT: f32 = 100.0;
 
@@ -331,6 +349,7 @@ mod tests {
             enabled: true,
             color: Color::WHITE,
             sprite: Some(0),
+            fill_amount: 1.0,
             kind: 0,
             preserve_aspect: false,
             use_sprite_mesh: false,
@@ -430,5 +449,19 @@ mod tests {
         let mut expected = order.clone();
         expected.rotate_left(order.len() / 2);
         assert_eq!(colors(&ui), expected);
+    }
+
+    #[test]
+    fn filled_images_show_their_left_share() {
+        let q = UiQuad {
+            texture: None,
+            pos: [[0.0, 0.0], [0.0, 10.0], [100.0, 0.0], [100.0, 10.0]],
+            uv: [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]],
+            color: Color32([255; 4]),
+            material: ImageMaterial::default(),
+        };
+        let q = filled(q, 0.25);
+        assert_eq!((q.pos[2], q.pos[3]), ([25.0, 0.0], [25.0, 10.0]));
+        assert_eq!((q.uv[2], q.uv[0]), ([0.25, 0.0], [0.0, 0.0]));
     }
 }

@@ -104,6 +104,8 @@ pub struct Around<'a> {
     pub moon_age: i32,
     pub keep_order: &'a mut bool,
     pub step: &'a mut i32,
+    /// Whether the battle's panels are shown.
+    pub panels: &'a mut bool,
 }
 
 /// What the scripts reach outside the turns: the global work, the messages, the camera and the units shown.
@@ -201,8 +203,10 @@ impl ScriptHost for Host<'_, '_> {
             PANELS_OFF if self.around.encounter == PANELS_OFF_ENDS_EFFECTS => {
                 self.s.miss("the effects that end as the panels go");
             }
-            // The panels are not drawn yet; the camera goes back by its next shot.
-            OPEN_WINDOW | PANELS_OFF | PANELS_ON | LOOK_BACK => {}
+            PANELS_OFF => *self.around.panels = false,
+            PANELS_ON => *self.around.panels = true,
+            // The camera goes back by its next shot.
+            OPEN_WINDOW | LOOK_BACK => {}
             LOOK_FROM => {
                 let a: [f32; 7] = std::array::from_fn(|i| work.float_arg(self, i));
                 self.stage.look_from([a[0], a[1], a[2]], [a[3], a[4], a[5], a[6]]);

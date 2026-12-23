@@ -10,6 +10,7 @@
 //! scancode name, e.g. `Space`) for that one tick. `AERUGO_EXIT=<tick>` quits once that game tick is reached.
 
 mod assets;
+mod battle_view;
 mod config_view;
 mod credits_view;
 mod field_view;

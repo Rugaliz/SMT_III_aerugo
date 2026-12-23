@@ -47,8 +47,13 @@ pub enum Property {
     TextColor(ColorChannel),
     /// Local scale along an axis (0..3).
     Scale(u8),
+    /// Turn about an axis (0..3), in degrees.
+    Turn(u8),
     AnchoredX,
     AnchoredY,
+    /// Width and height beyond the anchors.
+    Width,
+    Height,
     GroupAlpha,
     Active,
 }
@@ -59,8 +64,12 @@ const CLASS_TRANSFORM: u64 = 4;
 const CLASS_MONO_BEHAVIOUR: u64 = 114;
 const CLASS_RECT_TRANSFORM: u64 = 224;
 const CLASS_CANVAS_GROUP: u64 = 225;
+/// The clip number of a state without one.
+const NO_CLIP: usize = u32::MAX as usize;
 /// Attribute number (not a hash) of a transform's scale: one binding for three curves.
 const ATTRIBUTE_SCALE: u32 = 3;
+/// Likewise of its turn (angles).
+const ATTRIBUTE_TURN: u32 = 4;
 
 impl Property {
     /// The properties (one per curve) bound by class id `class` and attribute hash `attr`.
@@ -70,11 +79,16 @@ impl Property {
             CLASS_TRANSFORM if attr == ATTRIBUTE_SCALE => {
                 return Some((0..3).map(Self::Scale).collect());
             }
+            CLASS_TRANSFORM if attr == ATTRIBUTE_TURN => {
+                return Some((0..3).map(Self::Turn).collect());
+            }
             CLASS_MONO_BEHAVIOUR => ColorChannel::from_hash("m_Color", attr)
                 .map(Self::ImageColor)
                 .or_else(|| ColorChannel::from_hash("m_fontColor", attr).map(Self::TextColor)),
             CLASS_RECT_TRANSFORM if is("m_AnchoredPosition.x") => Some(Self::AnchoredX),
             CLASS_RECT_TRANSFORM if is("m_AnchoredPosition.y") => Some(Self::AnchoredY),
+            CLASS_RECT_TRANSFORM if is("m_SizeDelta.x") => Some(Self::Width),
+            CLASS_RECT_TRANSFORM if is("m_SizeDelta.y") => Some(Self::Height),
             CLASS_CANVAS_GROUP if is("m_Alpha") => Some(Self::GroupAlpha),
             CLASS_GAME_OBJECT if is("m_IsActive") => Some(Self::Active),
             _ => None,
@@ -245,6 +259,8 @@ pub struct Transition {
     pub exit_time: Option<f32>,
     /// Seconds (or normalized) of cross-fade; only instant transitions are played as written.
     pub duration: f32,
+    /// The duration is in seconds, not in lengths of the state left.
+    pub fixed: bool,
     /// Normalized time the destination starts at.
     pub offset: f32,
     pub can_transition_to_self: bool,
@@ -327,6 +343,7 @@ impl AnimatorDef {
                 conditions,
                 exit_time: flag(&d["m_HasExitTime"]).then(|| f32_of(&d["m_ExitTime"])).transpose()?,
                 duration: f32_of(&d["m_TransitionDuration"])?,
+                fixed: flag(&d["m_HasFixedDuration"]),
                 offset: f32_of(&d["m_TransitionOffset"])?,
                 can_transition_to_self: flag(&d["m_CanTransitionToSelf"]),
             })
@@ -343,7 +360,11 @@ impl AnimatorDef {
                     let nodes = t["data"]["m_NodeArray"].as_array().context("blend nodes")?;
                     ensure!(nodes.len() == 1, "blend trees are not supported");
                     let clip_id = u64_of(&nodes[0]["data"]["m_ClipID"], "clip id")? as usize;
-                    Some(AnimClip::load(clips.get(clip_id).context("clip index")?)?)
+                    // A state without a motion names no clip.
+                    match clip_id {
+                        NO_CLIP => None,
+                        n => Some(AnimClip::load(clips.get(n).context("clip index")?)?),
+                    }
                 }
                 _ => bail!("only single-motion states are supported"),
             };
@@ -403,6 +424,15 @@ impl AnimatorDef {
     }
 }
 
+/// A state being left: its time, how far the next one has faded in, and how long that takes (seconds).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Leaving {
+    state: usize,
+    elapsed: f32,
+    faded: f32,
+    lasts: f32,
+}
+
 /// Play state of one animator instance.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnimatorState {
@@ -411,6 +441,8 @@ pub struct AnimatorState {
     pub state: usize,
     /// Seconds played in the current state.
     pub elapsed: f32,
+    /// The state being left while the new one fades in.
+    leaving: Option<Leaving>,
     pub ints: Vec<i32>,
     /// Values of every bound property from before the animator first wrote them.
     pub defaults: Option<Vec<f32>>,
@@ -420,13 +452,14 @@ impl AnimatorState {
     pub fn new(def: std::rc::Rc<AnimatorDef>) -> Self {
         let enabled = def.enabled;
         let ints = def.params.iter().map(|p| p.default).collect();
-        Self { state: def.default_state, def, enabled, elapsed: 0.0, ints, defaults: None }
+        Self { state: def.default_state, def, enabled, elapsed: 0.0, leaving: None, ints, defaults: None }
     }
 
     /// Back to the default state from its start, with the parameters at their defaults.
     pub fn reset(&mut self) {
         self.state = self.def.default_state;
         self.elapsed = 0.0;
+        self.leaving = None;
         self.ints = self.def.params.iter().map(|p| p.default).collect();
     }
 
@@ -448,6 +481,7 @@ impl AnimatorState {
     }
 
     fn enter(&mut self, state: usize, t: f32) {
+        self.leaving = None;
         self.state = state;
         self.elapsed = self.def.states[state].clip.as_ref().map_or(0.0, |c| t * (c.stop - c.start));
     }
@@ -491,30 +525,55 @@ impl AnimatorState {
         let any = def.any_state.iter().filter(|t| t.can_transition_to_self || t.dest != self.state);
         let own = def.states[self.state].transitions.iter();
         if let Some(t) = any.chain(own).find(|t| self.holds(t)) {
-            if t.duration > 0.0 {
-                log::warn!("animator cross-fades are not supported yet; switching at once");
-            }
+            let length = def.states[self.state].clip.as_ref().map_or(1.0, |c| c.stop - c.start);
+            let lasts = if t.fixed { t.duration } else { t.duration * length };
+            let old = Leaving { state: self.state, elapsed: self.elapsed, faded: 0.0, lasts };
             self.enter(t.dest, t.offset);
+            self.leaving = (lasts > 0.0).then_some(old);
         }
     }
 
     /// One update: transitions, then the current state's time.
     pub fn advance(&mut self, dt: f32) {
         if self.enabled {
-            self.transition();
+            // A fade runs to its end before another state is taken.
+            if self.leaving.is_none() {
+                self.transition();
+            }
             self.elapsed += dt * self.def.states[self.state].speed;
+            if let Some(l) = &mut self.leaving {
+                l.elapsed += dt * self.def.states[l.state].speed;
+                l.faded += dt;
+                if l.faded >= l.lasts {
+                    self.leaving = None;
+                }
+            }
         }
     }
 
     /// The value to write to each of the controller's bindings (`None`: leave it as it is).
     pub fn sample(&self) -> Vec<Option<f32>> {
-        let st = &self.def.states[self.state];
+        let mut out = self.sample_state(self.state, self.elapsed);
+        if let Some(l) = &self.leaving {
+            let share = l.faded / l.lasts;
+            for (new, old) in out.iter_mut().zip(self.sample_state(l.state, l.elapsed)) {
+                *new = match (old, *new) {
+                    (Some(a), Some(b)) => Some(a + (b - a) * share),
+                    (a, b) => b.or(a),
+                };
+            }
+        }
+        out
+    }
+
+    fn sample_state(&self, state: usize, elapsed: f32) -> Vec<Option<f32>> {
+        let st = &self.def.states[state];
         let mut out: Vec<Option<f32>> = match (&self.defaults, st.write_defaults) {
             (Some(d), true) => d.iter().copied().map(Some).collect(),
             _ => vec![None; self.def.bindings.len()],
         };
         if let Some(c) = &st.clip {
-            for (&i, v) in st.binding_index.iter().zip(c.sample(c.time_at(self.elapsed))) {
+            for (&i, v) in st.binding_index.iter().zip(c.sample(c.time_at(elapsed))) {
                 out[i] = Some(v);
             }
         }
@@ -548,5 +607,48 @@ mod tests {
     fn crc_of_binding_names() {
         assert_eq!(crc32(b"m_Color.a"), 304_273_561);
         assert_eq!(crc32(b"title_press"), 3_174_419_146);
+    }
+
+    #[test]
+    fn states_fade_into_each_other() {
+        let state = |value: f32, transitions| StateDef {
+            name: 0,
+            speed: 1.0,
+            clip: Some(AnimClip {
+                start: 0.0,
+                stop: 1.0,
+                looping: true,
+                streamed: Vec::new(),
+                constants: vec![value],
+                bindings: Vec::new(),
+            }),
+            binding_index: vec![0],
+            write_defaults: false,
+            transitions,
+        };
+        let to = |dest, v: f32| Transition {
+            dest,
+            conditions: vec![Condition { param: 0, mode: CondMode::Equals, threshold: v }],
+            exit_time: None,
+            duration: 0.1,
+            fixed: true,
+            offset: 0.0,
+            can_transition_to_self: false,
+        };
+        let def = AnimatorDef {
+            params: vec![Param { name: 7, kind: ParamKind::Int, default: 0 }],
+            states: vec![state(0.0, vec![to(1, 1.0)]), state(10.0, vec![to(0, 0.0)])],
+            any_state: Vec::new(),
+            default_state: 0,
+            bindings: vec![Binding { path: 0, property: Property::AnchoredX }],
+            keep_state_on_disable: false,
+            enabled: true,
+        };
+        let mut a = AnimatorState::new(std::rc::Rc::new(def));
+        a.set_int(7, 1);
+        a.advance(0.05);
+        assert_eq!(a.sample(), vec![Some(5.0)]);
+        a.advance(0.05);
+        assert_eq!(a.sample(), vec![Some(10.0)]);
     }
 }

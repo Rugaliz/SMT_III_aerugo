@@ -363,6 +363,9 @@ impl KernelHost for Game {
 }
 
 impl FieldHost for Game {
+    fn battle_view(&mut self) -> &mut dyn aerugo_sim::battle_panel::BattleView {
+        &mut self.screens
+    }
     fn field_view(&mut self) -> &mut dyn FieldView {
         &mut self.screens
     }

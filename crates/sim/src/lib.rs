@@ -10,6 +10,7 @@ pub mod battle_camera;
 pub mod battle_events;
 pub mod battle_flow;
 pub mod battle_menu;
+pub mod battle_panel;
 mod battle_rule_tables;
 pub mod battle_rules;
 pub mod battle_script;

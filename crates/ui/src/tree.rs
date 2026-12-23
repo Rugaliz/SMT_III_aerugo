@@ -51,6 +51,27 @@ impl Default for RectTransform {
     }
 }
 
+/// The angles (degrees) of a rotation about z, then x, then y.
+fn angles([x, y, z, w]: [f32; 4]) -> [f32; 3] {
+    [
+        (2.0 * (w * x - y * z)).clamp(-1.0, 1.0).asin(),
+        (2.0 * (x * z + w * y)).atan2(1.0 - 2.0 * (x * x + y * y)),
+        (2.0 * (x * y + w * z)).atan2(1.0 - 2.0 * (x * x + z * z)),
+    ]
+    .map(f32::to_degrees)
+}
+
+/// The rotation by angles (degrees): about z, then x, then y.
+fn rotation(a: [f32; 3]) -> [f32; 4] {
+    let [(sx, cx), (sy, cy), (sz, cz)] = a.map(|v| (v.to_radians() * 0.5).sin_cos());
+    [
+        cy * sx * cz + sy * cx * sz,
+        sy * cx * cz - cy * sx * sz,
+        cy * cx * sz - sy * sx * cz,
+        cy * cx * cz + sy * sx * sz,
+    ]
+}
+
 /// An image region of a texture.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sprite {
@@ -131,6 +152,8 @@ pub struct Image {
     pub sprite: Option<usize>,
     /// 0 simple, 1 sliced, 2 tiled, 3 filled.
     pub kind: i32,
+    /// Filled: how much of it is drawn, from the left.
+    pub fill_amount: f32,
     pub preserve_aspect: bool,
     pub use_sprite_mesh: bool,
     /// Sliced: draw the middle cell.
@@ -337,6 +360,7 @@ impl UiTree {
             color: Color::new(1.0, 1.0, 1.0, 1.0),
             sprite: Some(0),
             kind: 0,
+            fill_amount: 1.0,
             preserve_aspect: false,
             use_sprite_mesh: false,
             fill_center: true,
@@ -533,8 +557,11 @@ impl UiTree {
             Property::ImageColor(ch) => channel(n.image.as_ref()?.color, ch),
             Property::TextColor(ch) => channel(n.text.as_ref()?.style.color, ch),
             Property::Scale(axis) => n.transform.local_scale[usize::from(axis)],
+            Property::Turn(axis) => angles(n.transform.local_rotation)[usize::from(axis)],
             Property::AnchoredX => n.transform.anchored_position[0],
             Property::AnchoredY => n.transform.anchored_position[1],
+            Property::Width => n.transform.size_delta[0],
+            Property::Height => n.transform.size_delta[1],
             Property::GroupAlpha => n.canvas_group.as_ref()?.alpha,
             Property::Active => f32::from(u8::from(n.active_self)),
         })
@@ -583,8 +610,15 @@ impl UiTree {
                 }
             }
             Property::Scale(axis) => node.transform.local_scale[usize::from(axis)] = v,
+            Property::Turn(axis) => {
+                let mut a = angles(node.transform.local_rotation);
+                a[usize::from(axis)] = v;
+                node.transform.local_rotation = rotation(a);
+            }
             Property::AnchoredX => node.transform.anchored_position[0] = v,
             Property::AnchoredY => node.transform.anchored_position[1] = v,
+            Property::Width => node.transform.size_delta[0] = v,
+            Property::Height => node.transform.size_delta[1] = v,
             Property::GroupAlpha => {
                 if let Some(g) = &mut node.canvas_group {
                     g.alpha = v;
@@ -832,5 +866,14 @@ mod tests {
         ui.destroy(root);
         assert_eq!(ui.find(ui.root(), "a"), None);
         assert!(!ui.is_alive(b));
+    }
+
+    #[test]
+    fn angles_come_back_from_rotations() {
+        for a in [[0.0, 0.0, 90.0], [0.0, 0.0, -135.0], [20.0, 40.0, 60.0]] {
+            for (x, y) in angles(rotation(a)).into_iter().zip(a) {
+                assert!((x - y).abs() < 1e-3, "{a:?}");
+            }
+        }
     }
 }
