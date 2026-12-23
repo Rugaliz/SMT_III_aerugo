@@ -368,7 +368,7 @@ impl Run {
 
 fn passes(script: u16) -> DevilAi {
     let (checks, rows) = ([([0, 0], 0); 3], [[(100, 0x8002, 0); 5]; 3]);
-    DevilAi { script, level: 0, checks, rows, dead_script: 0 }
+    DevilAi { script, level: 0, checks, rows, dead_script: 0, dead_event: 0 }
 }
 
 /// A stage that notes what scripts do; messages take a tick.

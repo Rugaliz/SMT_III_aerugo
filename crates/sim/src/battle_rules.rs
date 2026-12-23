@@ -167,6 +167,17 @@ const HP_OF_CURRENT: u8 = 8;
 const HP_OF_MOST: u8 = 10;
 const HP_LEAVE: u8 = 3;
 /// Damage kinds whose formula is not ported (most-life based, other percentages, random).
+/// Magic change kinds: attacks (whole, draining, split between the hits), an amount given, a share of the most given.
+const MP_NONE: u8 = 0;
+const MP_ATTACK: u8 = 1;
+const MP_GIVE: u8 = 5;
+const MP_GIVE_OF_MOST: u8 = 0xB;
+const MP_DRAIN: u8 = 0xC;
+const MP_ATTACK_SPLIT: u8 = 0xE;
+/// Life and magic kinds whose user gains what they take.
+const DRAINS: [u8; 2] = [0xC, 0xD];
+/// The least chance of 100 that a stone unit shatters.
+const SHATTER_LEAST: i32 = 20;
 const HP_NOT_PORTED: [u8; 3] = [7, 9, 0xF];
 const HP_HEAL: u8 = 2;
 const HP_HEAL_OF_MOST: u8 = 11;
@@ -853,18 +864,7 @@ pub fn hp_damage(
         let physical = r.kind == PHYSICAL;
         dmg = vary(dmg, rng.next_f32(), physical);
         dmg = (dmg.max(0) as f32 * rate) as i32;
-        let attacker_enemy = !player_side(s.place);
-        if b.difficulty == EASIEST {
-            dmg = if attacker_enemy {
-                (dmg as f32 * 0.3) as i32
-            } else if player_side(d.place) {
-                (dmg as f32 * 0.25) as i32
-            } else {
-                (dmg as f32 * 2.25) as i32
-            };
-        } else if b.difficulty == NORMAL && attacker_enemy {
-            dmg = (dmg as f32 * 0.7) as i32;
-        }
+        dmg = by_difficulty(b, s.place, d.place, dmg);
     }
     if dmg == 0 {
         dmg = 1;
@@ -876,6 +876,65 @@ pub fn hp_damage(
         dmg = dmg.min(i32::from(d.unit.max_hp));
     }
     Some(dmg)
+}
+
+/// The magic one hit of skill `skill` takes from `d` (`gives` false; at most what it has) or gives it (`gives`);
+/// -1: none. Kinds that attack draw once for their variance.
+#[allow(clippy::too_many_arguments)]
+fn mp_change(
+    b: &Battle,
+    skill: usize,
+    s: &Fighter,
+    d: &Fighter,
+    rate: f32,
+    count: u32,
+    gives: bool,
+    rng: &mut Rng,
+) -> i32 {
+    let Some(r) = rule(skill) else { return -1 };
+    let (power, plus) = (i32::from(r.mp_power), i32::from(r.mp_base));
+    let (mut loss, mut gain) = (-1, -1);
+    match r.mp_kind {
+        MP_NONE => {}
+        MP_GIVE => gain = power + plus,
+        MP_GIVE_OF_MOST => gain = i32::from(d.unit.max_mp) * power / 100 + plus,
+        MP_ATTACK | MP_DRAIN | MP_ATTACK_SPLIT if r.kind == MAGIC => {
+            loss = magic_base(b, r, s, d, power) + plus;
+            if r.mp_kind == MP_ATTACK_SPLIT && count > 1 {
+                loss /= count as i32;
+            }
+            if loss > 0 {
+                loss = vary(loss, rng.next_f32(), true).max(0);
+                loss = by_difficulty(b, s.place, d.place, (loss as f32 * rate) as i32);
+            }
+        }
+        k => log::warn!("skill {skill}: magic change of kind {k} is not ported"),
+    }
+    if gives { gain } else { loss.min(i32::from(d.unit.mp)) }
+}
+
+/// An attack's damage as the difficulty changes it.
+fn by_difficulty(b: &Battle, from: usize, to: usize, dmg: i32) -> i32 {
+    let share = match (b.difficulty, player_side(from), player_side(to)) {
+        (EASIEST, false, _) => 0.3,
+        (EASIEST, true, true) => 0.25,
+        (EASIEST, true, false) => 2.25,
+        (NORMAL, false, _) => 0.7,
+        _ => return dmg,
+    };
+    (dmg as f32 * share) as i32
+}
+
+/// Whether a blow of attribute `attr` shatters a stone unit it did not kill: physical and force blows may, less often
+/// against luck (one draw).
+fn shatters(u: &Unit, attr: i32, rng: &mut Rng) -> bool {
+    if status(u) != STONE || attr & !4 != 0 {
+        return false;
+    }
+    let luck = party::stat(u, 5) as f32 / ((f32::from(u.level) + 20.0) / 5.0);
+    let kept = luck * if u.flag & HERO != 0 { 40.0 } else { 20.0 };
+    let chance = ((100.0 - kept) as i32).max(SHATTER_LEAST);
+    (rng.below(100) as i32) < chance
 }
 
 /// Who takes an action's damage on one target.
@@ -898,6 +957,14 @@ pub struct TargetResult {
     pub healed: i32,
     /// Life a healing skill gives its target.
     pub mended: i32,
+    /// Magic its last hit takes from the taker (-1: none is touched).
+    pub mp_lost: i32,
+    /// Magic the skill gives its target, or a draining target gains.
+    pub mp_gained: i32,
+    /// Life and magic the user drains.
+    pub drained: (i32, i32),
+    /// A stone taker shattered: it fell whatever its life.
+    pub shatters: bool,
     /// Nulled, or repelled onto a user that blocks it: no damage.
     pub blocked: bool,
     /// The taker's life as the action counts it after the hits.
@@ -936,6 +1003,10 @@ pub fn strike_target(
         damage: Vec::new(),
         healed: 0,
         mended: 0,
+        mp_lost: -1,
+        mp_gained: 0,
+        drained: (0, 0),
+        shatters: false,
         blocked: false,
         hp: d.hp,
         falls: false,
@@ -987,9 +1058,6 @@ pub fn strike_target(
     if taker.place < PLACES && taker.bits & OUT != 0 {
         hits = 0;
     }
-    if r.mp_kind != 0 {
-        log::warn!("skill {skill}: magic damage of kind {} and its draws are not ported", r.mp_kind);
-    }
     let step = f32::from(r.kept) / 100.0;
     if hits > 0 {
         out.status = st;
@@ -998,6 +1066,20 @@ pub fn strike_target(
         let dmg = hp_damage(b, skill, s, taker, rate, count, false, rng);
         let mended = hp_damage(b, skill, s, taker, rate, count, true, rng);
         out.mended += mended.unwrap_or(0).max(0);
+        let mut mp_lost = mp_change(b, skill, s, taker, rate, count, false, rng);
+        let mut mp_gained = mp_change(b, skill, s, taker, rate, count, true, rng);
+        if hit == Hit::Drain && mp_lost >= 0 {
+            mp_gained = mp_gained.max(0) + mp_lost;
+            mp_lost = -1;
+        }
+        if out.blocked {
+            mp_lost = -1;
+        }
+        out.mp_lost = mp_lost;
+        out.mp_gained += mp_gained.max(0);
+        if hit == Hit::Hit && DRAINS.contains(&r.mp_kind) {
+            out.drained.1 += mp_lost.max(0);
+        }
         let Some(dmg) = dmg else { break };
         if hit == Hit::Drain {
             if dmg > 0 {
@@ -1008,6 +1090,18 @@ pub fn strike_target(
                 out.hp = (out.hp - dmg).max(0);
             }
             out.damage.push(dmg);
+            if hit == Hit::Hit && DRAINS.contains(&r.hp_kind) {
+                out.drained.0 += dmg;
+            }
+            if !can_fall(out.hp, taker.unit) && shatters(taker.unit, attr, rng) {
+                out.shatters = demon(taker.unit).0 & UNDYING == 0;
+            } else if can_fall(out.hp, taker.unit) {
+                out.shatters = status(taker.unit) == STONE;
+            }
+            if out.shatters {
+                (out.hp, out.falls) = (0, true);
+                break;
+            }
         }
         rate *= step;
         if can_fall(out.hp, taker.unit) {
@@ -1597,5 +1691,38 @@ mod tests {
         assert!((n as f64 / 20.0 - level).abs() < 5.0, "{n} of 2000 at level {level}");
         d.affinities = [100 | STATUS_PROOF; 16];
         assert_eq!(ailment_roll(&b, skill, &d, 1.0, &mut rng), 0);
+    }
+
+    #[test]
+    fn drains_take_life_and_magic_for_the_user() {
+        let b = Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1 };
+        let su = Unit { flag: 0x21, id: 61, hp: 50, max_hp: 50, level: 20, stats: [5; 6], ..Unit::default() };
+        let du = Unit { flag: 7, hp: 300, max_hp: 300, mp: 3, max_mp: 60, level: 20, ..Unit::default() };
+        let (s, d) = (Fighter::new(4, &su, None, 2), Fighter::new(0, &du, None, 2));
+        let hits: Vec<TargetResult> = (0..40)
+            .map(|n| strike_target(&b, 0xC0, &s, &d, 1, 1.0, &mut Rng::seeded(n)))
+            .filter(|r| r.hit == Hit::Hit)
+            .collect();
+        assert!(!hits.is_empty());
+        for r in hits {
+            // No more magic than it has.
+            assert_eq!(r.mp_lost, 3);
+            assert_eq!(r.drained, (r.damage[0], 3));
+        }
+        // Makatora gives ten.
+        let r = strike_target(&b, 0x2A, &s, &s, 1, 1.0, &mut Rng::seeded(1));
+        assert_eq!((r.mp_lost, r.mp_gained, r.drained), (-1, 10, (0, 0)));
+    }
+
+    #[test]
+    fn physical_blows_shatter_stone() {
+        let mut u = Unit { flag: 1, id: 61, hp: 10, max_hp: 10, level: 30, ..Unit::default() };
+        let count = |u: &Unit, attr| (0..400).filter(|&n| shatters(u, attr, &mut Rng::seeded(n))).count();
+        assert_eq!(count(&u, 0), 0);
+        u.bad_status = STONE;
+        assert!(count(&u, 0) > 360 && count(&u, FIRE) == 0);
+        // Luck 40 at level 30: 100 - 80, the least.
+        u.stats = [0, 0, 0, 0, 0, 40];
+        assert!((40..=120).contains(&count(&u, 0)));
     }
 }

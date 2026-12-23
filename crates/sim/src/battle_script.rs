@@ -264,6 +264,8 @@ pub struct Running {
     choice: Option<Choice>,
     found: u32,
     started: bool,
+    /// It has an action to choose (a script run at a fall has none).
+    acts: bool,
 }
 
 /// How a script is doing after a tick.
@@ -279,7 +281,12 @@ impl Running {
     /// Procedure `script` of `file` for the enemy `s.me`.
     pub fn new(file: &Rc<Script>, script: u16, s: Situation) -> Self {
         let work = ScriptWork::new(file.clone(), usize::from(script));
-        Self { s, work, choice: None, found: 0, started: false }
+        Self { s, work, choice: None, found: 0, started: false, acts: true }
+    }
+
+    /// A script run as `s.me` falls: it chooses nothing.
+    pub fn at_fall(file: &Rc<Script>, script: u16, s: Situation) -> Self {
+        Self { acts: false, ..Self::new(file, script, s) }
     }
 
     /// One tick.
@@ -300,7 +307,7 @@ impl Running {
         let ended = self.work.trace(&mut host) == Trace::Ended;
         let looked = host.looked;
         (self.choice, self.found) = (host.choice, host.found);
-        if ended && self.choice.is_none() {
+        if ended && self.acts && self.choice.is_none() {
             self.s.miss("a script that sets no action");
         }
         let stopped = self.s.stopped();

@@ -5,7 +5,7 @@
 //! Ported: the attack, pass and escape of the player's units, enemies choosing by their tables and calling others, attacks, enemies' skills,
 //! statuses (panicking and charmed units acting on their own), falling,
 //! the camera's shot changes as far as they move units, winning and escaping. The battle holds with a log line where
-//! it needs what is not ported yet (other skills and actions, some statuses, death scripts, game over).
+//! it needs what is not ported yet (other skills and actions, some statuses, events at a fall, game over).
 
 use std::rc::Rc;
 
@@ -68,8 +68,8 @@ const BIND: u16 = 0x10;
 const POISON: u16 = 0x40;
 const DEAD: u16 = 0x800;
 /// The statuses skills may put on a unit so far: shock, freeze, sleep, panic, bind, mute, poison, charm,
-/// paralysis and death.
-const ILL_PORTED: u16 = 0x9FF;
+/// paralysis, stone and death.
+const ILL_PORTED: u16 = 0xDFF;
 /// Those a unit waits in another motion under, and those it stands still under.
 const ILL_WAIT: u16 = 0x1EC;
 const ILL_STILL: [u16; 4] = [SHOCK, FREEZE, BIND, 0x400];
@@ -122,6 +122,9 @@ const ESCAPE: u8 = 13;
 const LEAVE: u8 = 14;
 const CHECK1: u8 = 18;
 const CHECK3: u8 = 20;
+/// The script of an enemy that fell, and the kind of action that runs it.
+const FALL_SCRIPT: u8 = 19;
+const KIND_FALL: u8 = 5;
 const ATO: u8 = 21;
 const END: u8 = 22;
 /// The last step before which the next action waits to get ready.
@@ -232,6 +235,8 @@ const K_MP: u8 = 0xF0;
 /// Another enemy joins at a place (its value: the demon).
 const K_CALL: u8 = 0xC;
 const K_SKILL_SE: u8 = 0xF1;
+/// The fall of an enemy whose script is still to run.
+const K_SCRIPTED_FALL: u8 = 0xF3;
 /// A status put on a unit (its value) or ended, the motions that go with them, and a hurt that shakes only.
 const K_ILL: u8 = 0x13;
 /// A support skill's effect (its bits, its steps).
@@ -294,6 +299,22 @@ const HURT_TICKS: u32 = 20;
 const FALL_DARK_AT: i32 = 7;
 const FALL_CLEAR_AT: i32 = 17;
 const FALL_FADE: i32 = 10;
+/// A stone unit shattering: its fades (one after the other), its effect and sound.
+const SHATTER_FADE: i32 = 2;
+const SHATTER_EFFECT: i32 = 6;
+const SE_SHATTER: i32 = 0x10004;
+/// A fall with a script: its shake, and after the script its fades and when it is gone.
+const SCRIPTED_SHAKE: f32 = 30.0;
+const SCRIPTED_FADE: i32 = 10;
+const SCRIPTED_GONE_AT: i32 = 25;
+/// When a skill that costs its user's life takes it, after the blow frame (Sacrifice and Kamikaze, others).
+const SACRIFICE: usize = 0x73;
+const KAMIKAZE: usize = 0x74;
+const LIFE_AT: [i32; 2] = [0x53, 0x3C];
+const ALL_LIFE: i32 = 0x7FFF;
+/// What a user drains comes to it this long after the last blow; its time list.
+const DRAIN_AT: i32 = 15;
+const DRAIN_TIME_AT: i32 = 5;
 /// Time list: the attacker's own entry, a hit target's least gap, a fall, a pass, the escape's, the move back.
 const ATTACKER_TICKS: i32 = 10;
 const HIT_LEAST: i32 = 5;
@@ -416,6 +437,8 @@ struct Action {
     select: u16,
     /// The demon an enemy calls.
     summon: u16,
+    /// The script a fallen enemy runs.
+    script: u16,
     /// Whether a panic or a curse was checked for.
     minded: bool,
     timer: u32,
@@ -501,6 +524,8 @@ pub struct Form {
     turn: Option<([f32; 3], f32)>,
     /// How its last skill motion ends (3: held until the camera's next shot).
     motion_end: i8,
+    /// It fell and waits for its script, in the motion of the ill.
+    fallen_wait: bool,
     rgb: Fade,
     a: Fade,
     mv: Option<Move>,
@@ -525,6 +550,11 @@ pub struct Setup {
     /// The extra icon some story battles give the player's side.
     pub extra_icon: bool,
     pub state: u32,
+}
+
+/// How a skill's user moves: Sacrifice always goes to its targets.
+fn move_kind(skill: usize, kind: i16) -> i16 {
+    if skill == SACRIFICE { 2 } else { kind }
 }
 
 /// The battle from its first turn on.
@@ -1124,6 +1154,7 @@ impl Fight {
                     id: self.last_id,
                     kind: w.kind,
                     actor: w.from,
+                    script: w.data as u16,
                     ..Action::default()
                 });
                 if self.actions.len() > 4 {
@@ -1295,7 +1326,7 @@ impl Fight {
     /// The motion a place's unit waits in.
     fn waiting(&self, d: usize) -> i32 {
         let v = self.forms[d].visual.unwrap_or(crate::unit_visuals::HERO);
-        let ill = self.places[d].unit.bad_status & STATUS & ILL_WAIT != 0;
+        let ill = self.forms[d].fallen_wait || self.places[d].unit.bad_status & STATUS & ILL_WAIT != 0;
         i32::from(if ill { v.ill_motion } else { v.wait_motion })
     }
 
@@ -1344,6 +1375,9 @@ impl Fight {
             NON => {
                 let p = &mut self.places[a.actor];
                 p.flag &= !battle_ai::CERTAIN_CRITICAL;
+                if a.kind == KIND_FALL {
+                    return self.go(k, FALL_SCRIPT);
+                }
                 for c in [ALL_ACTIONS, PRESS_ACTIONS] {
                     p.counters[c] = (p.counters[c] + 1).min(COUNT_MOST);
                 }
@@ -1474,6 +1508,16 @@ impl Fight {
                 }
                 _ => false,
             },
+            FALL_SCRIPT => {
+                if self.running.is_some() {
+                    return false;
+                }
+                self.add(0, 0, K_COLOUR, a.id, a.actor, SCRIPTED_FADE, 0);
+                self.add(SCRIPTED_FADE, 0, K_ALPHA, a.id, a.actor, SCRIPTED_FADE, 0);
+                self.add(SCRIPTED_GONE_AT, 0, K_RETURN, a.id, a.actor, 1, 0);
+                tl_set(&mut self.actions[k].times[a.actor], 0, FALL_TICKS, FALL_TICKS);
+                self.go(k, CHECK1)
+            }
             CHECK1 => {
                 if a.packettime > PACKET_WAIT {
                     self.actions[k].packettime -= 1;
@@ -1495,16 +1539,16 @@ impl Fight {
                 if !actor_dead && self.forms[a.actor].motion_end == 3 {
                     self.forms[a.actor].stat |= F_STAY;
                 }
-                if a.kind != 5 {
-                    let scripted = ENEMY.filter(|&i| self.places[i].flag & FALLING != 0).find_map(|i| {
-                        DEVIL_AI
-                            .get(usize::from(self.places[i].unit.id))
-                            .map(|ai| ai.dead_script)
-                            .filter(|&s| s != 0)
-                    });
-                    if let Some(script) = scripted {
-                        self.hold(&format!("death script {script}"));
-                        return false;
+                if a.kind != KIND_FALL {
+                    for i in ENEMY {
+                        let falls = self.forms[i].stat & F_USED != 0
+                            && a.times[i].hp == 0
+                            && battle_rules::can_fall(0, &self.places[i].unit);
+                        let script = self.fall_script(i);
+                        if falls && script != 0 {
+                            let data = i32::from(script);
+                            self.stack.push(Waiting { kind: KIND_FALL, from: i, to: 0, data });
+                        }
                     }
                 }
                 self.go(k, CHECK3)
@@ -1555,6 +1599,17 @@ impl Fight {
                 }
             }
             READY => self.ready(k, rng, ev),
+            FALL_SCRIPT => {
+                self.actions[k].times = self.fresh_times();
+                let n = self.actions[k].script;
+                match &self.scripts {
+                    Some(file) => {
+                        log::debug!("battle: place {actor} fell: its script {n}");
+                        self.running = Some(Running::at_fall(file, n, self.situation(actor)));
+                    }
+                    None => self.hold(&format!("fall script {n}, whose file is missing,")),
+                }
+            }
             OUT_OF_MIND => {
                 self.shot(if self.state & ENEMY_TURN != 0 { SHOT_ENEMY_BAD } else { SHOT_COMMAND_BAD });
                 self.shot.state = 0;
@@ -1627,12 +1682,9 @@ impl Fight {
 
     /// The enemy at `me` chooses by its table, or the flee script before it. A script of its own is started and
     /// chooses later (`script_tick`).
-    fn enemy_choice(&mut self, me: usize, rng: &mut Rng) -> Option<Choice> {
-        let Some(ai) = DEVIL_AI.get(usize::from(self.places[me].unit.id)) else {
-            self.hold(&format!("the AI of demon {}", self.places[me].unit.id));
-            return None;
-        };
-        let s = Situation {
+    /// What an enemy's choice or script goes by.
+    fn situation(&self, me: usize) -> Situation {
+        Situation {
             me,
             turn: self.turn,
             state: self.state,
@@ -1641,7 +1693,24 @@ impl Fight {
             hero_level: i32::from(self.places[0].unit.level),
             open: self.open_places(),
             ..Situation::default()
+        }
+    }
+
+    /// The script the enemy at place `i` runs as it falls (0: none).
+    fn fall_script(&self, i: usize) -> u16 {
+        let p = &self.places[i];
+        if p.flag & ENEMY_SIDE == 0 {
+            return 0;
+        }
+        DEVIL_AI.get(usize::from(p.unit.id)).map_or(0, |ai| ai.dead_script)
+    }
+
+    fn enemy_choice(&mut self, me: usize, rng: &mut Rng) -> Option<Choice> {
+        let Some(ai) = DEVIL_AI.get(usize::from(self.places[me].unit.id)) else {
+            self.hold(&format!("the AI of demon {}", self.places[me].unit.id));
+            return None;
         };
+        let s = self.situation(me);
         let choice = match (ai.script, &self.scripts) {
             (0, _) => battle_ai::run(ai, &mut self.places, &s, rng),
             (FLEE_SCRIPT, _) => {
@@ -1711,6 +1780,7 @@ impl Fight {
             None => self.running = Some(run),
             Some(choice) => {
                 let k = self.actions.iter().position(|a| a.actor == me && a.seq == AISCR);
+                // (A fall's script has no action to give.)
                 if let (Some(c), Some(k)) = (self.accept(&run.s, choice), k) {
                     self.take_choice(k, c);
                 }
@@ -1727,6 +1797,17 @@ impl Fight {
         }
     }
 
+    /// An empty time list with everyone's life.
+    fn fresh_times(&self) -> [Times; PLACES] {
+        let mut times = [Times::default(); PLACES];
+        for (i, t) in times.iter_mut().enumerate() {
+            if self.forms[i].stat & F_USED != 0 && self.forms[i].stat & F_SHOWN != 0 {
+                t.hp = i32::from(self.places[i].unit.hp);
+            }
+        }
+        times
+    }
+
     fn ready(&mut self, k: usize, rng: &mut Rng, ev: &mut Vec<Event>) {
         let _ = ev;
         if !std::mem::replace(&mut self.actions[k].minded, true) && self.out_of_mind(k, rng) {
@@ -1738,13 +1819,7 @@ impl Fight {
             let a = &self.actions[k];
             (a.actor, a.id, a.command, a.select)
         };
-        let mut times = [Times::default(); PLACES];
-        for (i, t) in times.iter_mut().enumerate() {
-            if self.forms[i].stat & F_USED != 0 && self.forms[i].stat & F_SHOWN != 0 {
-                t.hp = i32::from(self.places[i].unit.hp);
-            }
-        }
-        self.actions[k].times = times;
+        self.actions[k].times = self.fresh_times();
         self.actions[k].timer = 0;
         let skill = if command == C_SKILL { self.actions[k].index as usize } else { 0 };
         if !matches!(command, C_ATTACK | C_SKILL) {
@@ -1783,7 +1858,13 @@ impl Fight {
         );
         // An action that finds nobody fails: it costs nothing.
         if skill != 0 && select != 0 {
-            let (hp, mp) = battle_rules::skill_cost(&self.places[actor].unit, skill);
+            let (mut hp, mp) = battle_rules::skill_cost(&self.places[actor].unit, skill);
+            if battle_rules::rule(skill).is_some_and(|r| r.cost_kind == 1 && r.flag & GIVES_LIFE != 0) {
+                hp = 0;
+                let at = LIFE_AT[usize::from(!matches!(skill, SACRIFICE | KAMIKAZE))];
+                self.add(self.actions[k].timer as i32 + at, 0, K_HP, id, actor, -ALL_LIFE, 0);
+                self.actions[k].times[actor].hp = 0;
+            }
             if hp != 0 {
                 self.add(1, 0, K_HP, id, actor, -hp, 0);
                 let t = &mut self.actions[k].times[actor];
@@ -1796,7 +1877,7 @@ impl Fight {
         // The skill's shot: the last one ends, the attack's starts.
         self.shot(SHOT_SKILL_END);
         self.shot(if skill == 0 { SHOT_ATTACK } else { SHOT_SKILL_START });
-        match m.move_kind {
+        match move_kind(skill, m.move_kind) {
             1 => self.aim(id, actor, select),
             2 if skill != 0 && battle_rules::rule(skill).is_some_and(|r| r.target_kind != 0) => {
                 self.move_before_side(id, actor, select);
@@ -1948,6 +2029,8 @@ impl Fight {
             let nothing = r.damage.is_empty()
                 && r.status == 0
                 && r.mended == 0
+                && r.mp_lost < 0
+                && r.mp_gained <= 0
                 && about.support == 0
                 && !r.blocked
                 && matches!(r.hit, Hit::Hit | Hit::Repel);
@@ -1994,6 +2077,9 @@ impl Fight {
             let anime = if r.hit == Hit::Repel { 2 } else { 0 };
             if r.hit == Hit::Drain {
                 self.add(frame, 0, K_HP, id, taker, r.healed, 0);
+                if r.mp_gained > 0 {
+                    self.add(frame, 0, K_MP, id, taker, r.mp_gained, 0);
+                }
                 log::debug!("battle: place {d} drains {}", r.healed);
             }
             if r.blocked {
@@ -2003,16 +2089,21 @@ impl Fight {
                 self.add(frame, NUMBER_TICKS, K_WORD, id, taker, WORD_MISS, 0);
             }
             let mut f = frame;
-            // A status alone is a hit without damage.
-            let blows = if r.damage.is_empty() && r.status != 0 { vec![-1] } else { r.damage.clone() };
+            // A status or lost magic alone is a hit without damage.
+            let blows = if r.damage.is_empty() && (r.status != 0 || r.mp_lost >= 0) {
+                vec![-1]
+            } else {
+                r.damage.clone()
+            };
             for (n, &dmg) in blows.iter().enumerate() {
                 let kills = r.status == DEAD;
                 let tt = &mut self.actions[k].times[taker];
-                tt.hp = if kills { 0 } else { (tt.hp - dmg.max(0)).max(0) };
+                let shattered = r.shatters && n + 1 == blows.len();
+                tt.hp = if kills || shattered { 0 } else { (tt.hp - dmg.max(0)).max(0) };
                 let dead = battle_rules::can_fall(tt.hp, &self.places[taker].unit);
                 let status = if dead || kills || n + 1 < blows.len() { 0 } else { r.status };
                 if dead {
-                    self.fall_visual(f, id, taker);
+                    self.fall_visual(f, id, taker, r.shatters);
                 } else if status != 0 {
                     self.add(f, 0, K_ILL_HURT, id, taker, i32::from(status), 0);
                     self.add(f, 0, K_ILL, id, taker, i32::from(status), 0);
@@ -2025,6 +2116,13 @@ impl Fight {
                 if dmg >= 0 {
                     self.add(f + anime + 1, NUMBER_TICKS, K_NUMBER, id, taker, dmg, 0);
                     self.add(f, 0, K_HP, id, taker, -dmg, 0);
+                }
+                if r.mp_lost >= 0 && n + 1 == blows.len() {
+                    if dmg < 0 {
+                        self.add(f + anime + 1, NUMBER_TICKS, K_NUMBER, id, taker, r.mp_lost, 1);
+                    }
+                    self.add(f, 0, K_MP, id, taker, -r.mp_lost, 0);
+                    log::debug!("battle: place {taker} loses {} magic", r.mp_lost);
                 }
                 if r.strike.strike != Strike::Normal {
                     self.add(f + anime + 1, NUMBER_TICKS, K_WORD, id, taker, 0, 0);
@@ -2046,10 +2144,11 @@ impl Fight {
                     self.add_ill_end(f, id, taker);
                 }
             }
+            let after = f;
             if self.actions[k].times[taker].hp > 0 && self.places[taker].flag & 0x20 == 0 {
-                if r.mended > 0 {
-                    self.add(f + 1, NUMBER_TICKS, K_NUMBER, id, taker, -r.mended, 0);
-                    self.add(f, 0, K_HP, id, taker, r.mended, 0);
+                let mp_gained = if r.hit == Hit::Drain { 0 } else { r.mp_gained };
+                if r.mended > 0 || mp_gained > 0 {
+                    self.gains(f, id, taker, r.mended, mp_gained);
                     self.actions[k].times[taker].hp += r.mended;
                     tl_set(&mut self.actions[k].times[taker], f, HEAL_LOCK, HEAL_END);
                     log::debug!("battle: place {taker} regains {}", r.mended);
@@ -2067,6 +2166,13 @@ impl Fight {
                     );
                     tl_set(&mut self.actions[k].times[taker], f, SUPPORT_LOCK, SUPPORT_END);
                 }
+            }
+            let (hp, mp) = r.drained;
+            if hp > 0 || mp > 0 {
+                self.gains(after + DRAIN_AT, id, actor, hp, mp);
+                self.actions[k].times[actor].hp += hp;
+                tl_set(&mut self.actions[k].times[actor], after + DRAIN_TIME_AT, HEAL_LOCK, HEAL_END);
+                log::debug!("battle: place {actor} drains {hp} life and {mp} magic");
             }
         }
         if list.is_empty() || kind == 0 {
@@ -2087,6 +2193,15 @@ impl Fight {
             t.lock = lock;
         }
         self.add(e, 0, K_SKILL_COLOUR_OFF, id, actor, 0, 0);
+        // A user that gave its life falls.
+        if self.places[actor].flag & 0x20 == 0
+            && battle_rules::can_fall(self.actions[k].times[actor].hp, &self.places[actor].unit)
+        {
+            let at = if list.is_empty() { base } else { last };
+            self.fall_visual(at, id, actor, false);
+            tl_set(&mut self.actions[k].times[actor], at, FALL_TICKS, FALL_TICKS);
+            self.fall(k, actor);
+        }
         if cut.is_some() {
             if on_user {
                 self.add(0, e, K_SKILL_EFFECT, id, actor, skill as i32, 0);
@@ -2097,6 +2212,17 @@ impl Fight {
         }
         if self.forms[actor].motion_end == 1 {
             self.add(e * LET_GO_PERCENT / 100, 0, K_LET_GO, id, actor, 0, 0);
+        }
+    }
+
+    /// Life and magic a unit gains at tick `f` (0: none), and their number.
+    fn gains(&mut self, f: i32, id: u32, d: usize, hp: i32, mp: i32) {
+        self.add(f + 1, NUMBER_TICKS, K_NUMBER, id, d, -(if hp > 0 { hp } else { mp }), i32::from(hp <= 0));
+        if hp > 0 {
+            self.add(f, 0, K_HP, id, d, hp, 0);
+        }
+        if mp > 0 {
+            self.add(f, 0, K_MP, id, d, mp, 0);
         }
     }
 
@@ -2164,7 +2290,7 @@ impl Fight {
         ENEMY
             .filter(|&i| self.alive(i))
             .filter_map(|i| DEVIL_AI.get(usize::from(self.places[i].unit.id)))
-            .any(|ai| !matches!(ai.script, 0 | FLEE_SCRIPT))
+            .any(|ai| !matches!(ai.script, 0 | FLEE_SCRIPT) || ai.dead_script != 0)
     }
 
     pub fn set_cut(&mut self, skill: usize, times: CutTimes) {
@@ -2178,7 +2304,7 @@ impl Fight {
             return Err("unknown");
         };
         let ails = matches!(r.ailment_kind, 1 | 3);
-        let bare = r.hp_kind == 0 && (ails || r.support != 0) && r.hits_max <= 1;
+        let bare = r.hp_kind == 0 && (ails || r.support != 0 || r.mp_kind != 0) && r.hits_max <= 1;
         let healing = matches!(r.hp_kind, 2 | 11) && r.kind == 1;
         let calls = battle_ai::SUMMONS.contains(&c.index);
         // Another is called, or macca scattered: nobody is struck.
@@ -2200,14 +2326,14 @@ impl Fight {
         if ails && r.ailments & 0x7FFF & !ILL_PORTED != 0 {
             return Err("its status");
         }
-        if !ails && r.ailment_kind != 0 || r.mp_kind != 0 || !matches!(r.program, 0 | MORE_ICONS) {
+        if !ails && r.ailment_kind != 0 || !matches!(r.program, 0 | MORE_ICONS) {
             return Err("more than damage");
         }
         if matches!(s, 0x9E | 0x9F) || usize::from(look.order) >= ORDER_GAPS.len() {
             return Err("its own choice of targets");
         }
-        if r.cost_kind == 1 && r.flag & GIVES_LIFE != 0 {
-            return Err("its user's life as the cost");
+        if r.mp_kind != 0 && (!matches!(r.mp_kind, 5 | 0xB | 0xC) || r.kind != 1 || r.hits_max > 1) {
+            return Err("its kind of magic change");
         }
         if look.effect && !self.cuts.contains_key(&s) {
             return Err("no effect timing");
@@ -2224,7 +2350,7 @@ impl Fight {
         }
         let one = c.select.count_ones() == 1;
         let t = c.select.trailing_zeros() as usize;
-        match m.move_kind {
+        match move_kind(s, m.move_kind) {
             0 => Ok(()),
             1 if !one || t == actor => Ok(()),
             1 if self.aim_dir(actor, t).1 >= AIM_WIDE => Ok(()),
@@ -2268,14 +2394,32 @@ impl Fight {
         self.packets[p].v = flat_dir(middle, dest);
     }
 
-    /// A falling unit's look: hurt, then dark, then clear; its voice and sound.
-    fn fall_visual(&mut self, f: i32, id: u32, d: usize) {
+    /// A falling unit's look: hurt, then dark, then clear; its voice and sound. An enemy with a script to run stays;
+    /// one of stone that a blow brings down shatters.
+    fn fall_visual(&mut self, f: i32, id: u32, d: usize, shatters: bool) {
+        let voice = i32::from(self.places[d].unit.id);
+        if self.fall_script(d) != 0 {
+            self.add_ill_end(f, id, d);
+            self.add(f, 0, K_SCRIPTED_FALL, id, d, 0, 0);
+            self.add(f + FALL_DARK_AT, 0, K_VOICE, id, d, voice, 0);
+            return;
+        }
+        if shatters {
+            if !self.hero(d) {
+                self.add(f, 0, K_COLOUR, id, d, SHATTER_FADE, 0);
+                self.add(f + SHATTER_FADE, 0, K_ALPHA, id, d, SHATTER_FADE, 0);
+            }
+            self.add(f + 1, HIT_EFFECT_TICKS, K_HIT_EFFECT, id, d, SHATTER_EFFECT, 0);
+            self.add(f + FALL_DARK_AT, 0, K_VOICE, id, d, voice, 0);
+            self.add_se(f + FALL_DARK_AT, id, d, SE_SHATTER);
+            return;
+        }
         self.add(f, 0, K_FALL, id, d, 0, 0);
         if !self.hero(d) {
             self.add(f + FALL_DARK_AT, 0, K_COLOUR, id, d, FALL_FADE, 0);
             self.add(f + FALL_CLEAR_AT, 0, K_ALPHA, id, d, FALL_FADE, 0);
         }
-        self.add(f + FALL_DARK_AT, 0, K_VOICE, id, d, i32::from(self.places[d].unit.id), 0);
+        self.add(f + FALL_DARK_AT, 0, K_VOICE, id, d, voice, 0);
         self.add_se(f + FALL_DARK_AT, id, d, SE_FALL);
     }
 
@@ -2291,7 +2435,14 @@ impl Fight {
             return;
         }
         self.places[d].flag |= FALLING;
-        if !self.hero(d) {
+        if self.places[d].flag & ENEMY_SIDE != 0 {
+            let event = DEVIL_AI.get(usize::from(self.places[d].unit.id)).map_or(0, |ai| ai.dead_event);
+            if event != 0 {
+                return self.hold(&format!("the event at a fall ({event})"));
+            }
+        }
+        // An enemy with a script leaves once it has run.
+        if !self.hero(d) && self.fall_script(d) == 0 {
             let (end, id) = (self.actions[k].times[d].end, self.actions[k].id);
             self.add(end, 0, K_RETURN, id, d, 1, 0);
         }
@@ -2510,13 +2661,7 @@ impl Fight {
             return false;
         }
         log::debug!("battle: place {actor} loses its turn (status {st:#x})");
-        let mut times = [Times::default(); PLACES];
-        for (i, t) in times.iter_mut().enumerate() {
-            if self.forms[i].stat & F_USED != 0 && self.forms[i].stat & F_SHOWN != 0 {
-                t.hp = i32::from(self.places[i].unit.hp);
-            }
-        }
-        self.actions[k].times = times;
+        self.actions[k].times = self.fresh_times();
         self.add(0, 0, K_OLD_PRESS, id, actor, 0, 0);
         self.add_press(id, actor, Outcome::Normal);
         if matches!(st, SHOCK | FREEZE) {
@@ -2557,7 +2702,7 @@ impl Fight {
         t.hp = (t.hp - dmg).max(0);
         let dead = falls(self, actor);
         if dead {
-            self.fall_visual(at, id, actor);
+            self.fall_visual(at, id, actor, false);
         } else {
             self.add(at, 0, K_SHAKE, id, actor, 0, 0);
             self.add_se(at, id, actor, SE_HIT);
@@ -2586,7 +2731,7 @@ impl Fight {
                 && self.places[f].flag & 0x20 == 0
                 && battle_rules::can_fall(0, &self.places[f].unit)
             {
-                self.fall_visual(lock, id, f);
+                self.fall_visual(lock, id, f, false);
                 tl_set(&mut self.actions[k].times[f], lock, FALL_TICKS, FALL_TICKS);
                 self.fall(k, f);
                 tl_set(&mut self.actions[k].times[f], lock, FALL_AFTER, FALL_AFTER);
@@ -2715,6 +2860,13 @@ impl Fight {
             K_FALL => {
                 let hero = self.hero(d);
                 self.hurt(d, !hero, ev);
+            }
+            K_SCRIPTED_FALL => {
+                let v = self.forms[d].visual.unwrap_or(crate::unit_visuals::HERO);
+                self.forms[d].fallen_wait = true;
+                self.forms[d].shake =
+                    Some(Shake { falling: false, time: 0, until: HURT_TICKS, range: SCRIPTED_SHAKE });
+                ev.push(Event::Motion { place: d, motion: i32::from(v.ill_motion), mode: 0 });
             }
             K_COLOUR => {
                 let f = &mut self.forms[d];
@@ -3318,5 +3470,54 @@ mod tests {
         assert!(f.loading && f.enemies == 2 && f.forms[4].home[0] == 1.0);
         f.calls = 0;
         assert_eq!(f.open_places(), 0);
+    }
+
+    #[test]
+    fn a_skill_may_cost_its_users_life() {
+        // Kamikaze.
+        let mut f = against(61, KAMIKAZE);
+        let c = Choice { command: C_SKILL, index: KAMIKAZE as i32, select: 1, summon: 0 };
+        let mut a = Action { id: 1, actor: 4, seq: READY, minded: true, ..Action::default() };
+        (a.command, a.index, a.select) = (c.command, c.index, c.select);
+        f.actions = vec![a];
+        let (mut rng, mut ev) = (Rng::seeded(3), Vec::new());
+        f.ready(0, &mut rng, &mut ev);
+        let at = f.actions[0].timer as i32 + LIFE_AT[0];
+        assert!(f.packets.iter().any(|p| p.kind == K_HP && (p.place, p.a, p.start) == (4, -ALL_LIFE, at)));
+        f.attack(0, &mut rng);
+        assert_ne!(f.places[4].flag & FALLING, 0);
+        assert!(f.packets.iter().any(|p| p.kind == K_RETURN && p.place == 4));
+    }
+
+    #[test]
+    fn an_enemy_with_a_fall_script_waits_for_it() {
+        // Demon 266 runs script 34.
+        let mut f = against(266, 1);
+        f.actions = vec![Action { id: 1, actor: 0, seq: CHECK1, ..Action::default() }];
+        f.actions[0].times = f.fresh_times();
+        f.actions[0].times[4].hp = 0;
+        f.fall_visual(0, 1, 4, false);
+        f.fall(0, 4);
+        assert!(!f.alive(4) && !f.packets.iter().any(|p| p.kind == K_RETURN));
+        let (mut rng, mut ev) = (Rng::seeded(3), Vec::new());
+        assert!(f.check(0, &mut rng, &mut ev));
+        let w = f.stack[0];
+        assert_eq!((w.kind, w.from, w.to, w.data), (KIND_FALL, 4, 0, 34));
+        // It is still to run once the battle is won.
+        f.end_checks();
+        assert_eq!(f.end, WON);
+        assert!(f.stack_valid());
+        // Its file is missing here: the battle holds.
+        f.actions = vec![Action { id: 2, actor: 4, kind: KIND_FALL, script: 34, ..Action::default() }];
+        assert!(f.check(0, &mut rng, &mut ev));
+        assert_eq!(f.actions[0].next, FALL_SCRIPT);
+        f.actions[0].seq = FALL_SCRIPT;
+        f.set(0, &mut rng, &mut ev);
+        assert!(f.held);
+        // Once the script is over it fades and leaves.
+        f.held = false;
+        f.packets.clear();
+        assert!(f.check(0, &mut rng, &mut ev));
+        assert!(f.packets.iter().any(|p| p.kind == K_RETURN && p.start == SCRIPTED_GONE_AT));
     }
 }

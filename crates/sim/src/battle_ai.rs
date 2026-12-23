@@ -443,7 +443,7 @@ mod tests {
     }
 
     fn ai(rows: [[(u16, u16, u32); 5]; 3], checks: [([u32; 2], u8); 3]) -> DevilAi {
-        DevilAi { script: 0, level: 0, checks, rows, dead_script: 0 }
+        DevilAi { script: 0, level: 0, checks, rows, dead_script: 0, dead_event: 0 }
     }
 
     const NONE: (u16, u16, u32) = (0, 0, 0);
