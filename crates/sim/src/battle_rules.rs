@@ -168,7 +168,7 @@ const HP_OF_MOST: u8 = 10;
 const HP_LEAVE: u8 = 3;
 /// Damage kinds whose formula is not ported (most-life based, other percentages, random).
 /// Endure and its like, and the fighter bit of one who held out already.
-const ENDURE: [i32; 2] = [0x159, 0x168];
+pub const ENDURE: [i32; 2] = [0x159, 0x168];
 const HELD_OUT: u32 = HELD_OUT_NOW << 1;
 pub const HELD_OUT_NOW: u32 = 0x200;
 /// Magic change kinds: attacks (whole, draining, split between the hits), an amount given, a share of the most given.

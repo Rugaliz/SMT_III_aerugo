@@ -88,9 +88,166 @@ pub struct Icons {
     pub lost: bool,
 }
 
+/// Words that rise from a unit: over a weak point, a critical hit, a miss and a block.
+pub const WORD_WEAK: i32 = 1;
+pub const WORD_CRITICAL: i32 = 2;
+pub const WORD_MISS: i32 = 3;
+pub const WORD_BLOCK: i32 = 4;
+/// How far words stand over their point, by word.
+const WORD_LIFT: [f32; 5] = [38.0, 18.0, 19.0, 18.0, 17.0];
+/// What a number counts: life and magic lost, life and magic gained, and both at once.
+pub const LIFE_LOST: i32 = 0;
+pub const MAGIC_LOST: i32 = 1;
+pub const LIFE_GAINED: i32 = 2;
+pub const MAGIC_GAINED: i32 = 3;
+pub const BOTH_LOST: i32 = 4;
+pub const BOTH_GAINED: i32 = 5;
+/// Their colours.
+const WHITE: [f32; 3] = [1.0; 3];
+const PURPLE: [f32; 3] = [1.0, 0.375, 1.0];
+const GREEN: [f32; 3] = [0.375, 1.0, 0.375];
+const CYAN: [f32; 3] = [0.25, 1.0, 1.0];
+/// How many ticks early the upper of two numbers rises.
+const UPPER_AHEAD: u32 = 12;
+
+/// A number or a word rising from a unit, as the battle counts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rising {
+    pub place: usize,
+    /// Which of the unit's copies shows it (several actions' numbers at once).
+    pub copy: usize,
+    /// The word, or the number's kind.
+    pub word: bool,
+    pub kind: i32,
+    pub values: [i32; 2],
+    /// Ticks it has risen and has left.
+    pub time: u32,
+    pub left: i32,
+}
+
+impl Rising {
+    /// How opaque it is: it fades at the end.
+    pub fn alpha(&self) -> f32 {
+        if self.time > 15 && self.left < 7 { (self.left * 0x15) as f32 / 128.0 } else { 1.0 }
+    }
+}
+
+/// One of a unit's copies as shown: where, its number (with its colour) and its words, each with its opacity.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HitMark {
+    pub place: usize,
+    pub copy: usize,
+    pub at: [f32; 2],
+    pub number: Option<(i32, [f32; 3], f32)>,
+    pub words: Vec<(i32, f32)>,
+}
+
+/// Put what rises from the points `at` (canvas) together, in the order it was set off: the last one places the copy.
+pub fn hit_marks(rising: &[(Rising, [f32; 2])]) -> Vec<HitMark> {
+    let mut out: Vec<HitMark> = Vec::new();
+    let mut put = |place, copy, at: [f32; 2], set: &mut dyn FnMut(&mut HitMark)| {
+        let i = out.iter().position(|m: &HitMark| (m.place, m.copy) == (place, copy)).unwrap_or_else(|| {
+            out.push(HitMark { place, copy, ..HitMark::default() });
+            out.len() - 1
+        });
+        out[i].at = at;
+        set(&mut out[i]);
+    };
+    for (r, [x, y]) in rising {
+        let (x, y) = (x.trunc(), y.trunc() + 2.0 * r.time as f32);
+        let alpha = r.alpha();
+        if r.word {
+            let talk = r.kind == 0;
+            let y = if talk { y - 2.0 * r.time as f32 } else { y } + WORD_LIFT[r.kind.clamp(0, 4) as usize];
+            put(r.place, r.copy, [x, y], &mut |m| m.words.push((r.kind, alpha)));
+            continue;
+        }
+        let (first, second) = match r.kind {
+            MAGIC_LOST => (PURPLE, None),
+            LIFE_GAINED => (GREEN, None),
+            MAGIC_GAINED => (CYAN, None),
+            BOTH_LOST => (WHITE, Some(PURPLE)),
+            BOTH_GAINED => (GREEN, Some(CYAN)),
+            _ => (WHITE, None),
+        };
+        let [a, b] = r.values;
+        match second {
+            None => put(r.place, r.copy, [x, y], &mut |m| m.number = Some((a, first, alpha))),
+            Some(second) => {
+                let over = y + 2.0 * UPPER_AHEAD as f32;
+                put(r.place, 0, [x, over], &mut |m| m.number = Some((a, first, alpha)));
+                put(r.place, 1, [x, y], &mut |m| m.number = Some((b, second, alpha)));
+            }
+        }
+    }
+    out
+}
+
+/// Whether a canvas point is where numbers may start: well inside the screen.
+pub fn inside([x, y]: [f32; 2]) -> bool {
+    let column = ((x + HALF[0]) * (8192.0 / (2.0 * HALF[0]))) as i32 >> 4;
+    let row = ((y + HALF[1]) * (3584.0 / (2.0 * HALF[1]))) as i32 >> 3;
+    (13..=499).contains(&column) && (75..=323).contains(&row)
+}
+
+/// What the banner says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Label {
+    Skill(u16),
+    /// A command, by the number of its name.
+    Command(u8),
+    /// An enemy or ally aimed at.
+    Demon(u16),
+}
+
+/// Ticks the banner stays, for actions and for targets (renewed each tick), and how long the next one waits.
+const BANNER_TICKS: u32 = 30;
+const TARGET_TICKS: u32 = 2;
+const BANNER_WAIT: u8 = 2;
+
+/// The banner naming what is done or aimed at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Banner {
+    pub shown: Option<Label>,
+    most: u32,
+    frame: u32,
+    wait: u8,
+    next: Option<Label>,
+}
+
+impl Banner {
+    pub fn show(&mut self, label: Label) {
+        (self.most, self.frame) =
+            (if matches!(label, Label::Demon(_)) { TARGET_TICKS } else { BANNER_TICKS }, 0);
+        // A skill's name waits for the one before it to go.
+        if matches!(label, Label::Skill(_)) && self.shown.is_some_and(|s| s != label) && self.wait == 0 {
+            (self.wait, self.next) = (BANNER_WAIT, Some(label));
+        } else {
+            self.shown = Some(label);
+        }
+    }
+
+    pub fn tick(&mut self) {
+        if self.wait > 0 {
+            self.wait -= 1;
+            if self.wait == 0 {
+                self.shown = self.next.take();
+            }
+        } else if self.shown.is_some() {
+            self.frame += 1;
+            if self.frame > self.most {
+                self.shown = None;
+            }
+        }
+    }
+}
+
 /// All of it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BattleScreen {
+    /// What the banner says.
+    pub banner: Option<String>,
+    pub hits: Vec<HitMark>,
     pub menu: Option<MenuScreen>,
     pub party: Vec<Member>,
     pub icons: Icons,
@@ -175,5 +332,40 @@ mod tests {
         let [x, y] = see([50.0, -150.0, 0.0]);
         assert!(x > 0.0 && y > 0.0 && (x - y).abs() < 0.01);
         assert_eq!(on_canvas([0.0; 3], [0.0, 0.0, 10.0], [0.0, 0.0, 1.0], 1.0), None);
+    }
+
+    #[test]
+    fn numbers_rise_fade_and_pair_up() {
+        let r =
+            Rising { place: 4, copy: 0, word: false, kind: LIFE_LOST, values: [57, 0], time: 10, left: 35 };
+        let word = Rising { word: true, kind: WORD_CRITICAL, ..r };
+        let m = hit_marks(&[(r, [5.5, 100.0]), (word, [5.5, 100.0])]);
+        assert_eq!((m.len(), m[0].at, m[0].number), (1, [5.0, 139.0], Some((57, WHITE, 1.0))));
+        assert_eq!(m[0].words, vec![(WORD_CRITICAL, 1.0)]);
+        let both = Rising { kind: BOTH_GAINED, values: [30, 12], time: 40, left: 3, ..r };
+        let m = hit_marks(&[(both, [0.0, 0.0])]);
+        assert_eq!((m[0].at[1], m[1].at[1]), (104.0, 80.0));
+        assert_eq!(m[1].number, Some((12, CYAN, 63.0 / 128.0)));
+    }
+
+    #[test]
+    fn numbers_start_inside_the_screen() {
+        assert!(inside([0.0, 0.0]));
+        assert!(!inside([-950.0, 0.0]) && !inside([0.0, -400.0]) && !inside([0.0, 300.0]));
+    }
+
+    #[test]
+    fn a_skills_name_waits_for_the_one_before() {
+        let mut b = Banner::default();
+        b.show(Label::Demon(42));
+        b.show(Label::Skill(1));
+        assert_eq!(b.shown, Some(Label::Demon(42)));
+        b.tick();
+        b.tick();
+        assert_eq!(b.shown, Some(Label::Skill(1)));
+        for _ in 0..31 {
+            b.tick();
+        }
+        assert_eq!(b.shown, None);
     }
 }

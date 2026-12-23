@@ -173,6 +173,8 @@ struct Battle {
     music: Option<String>,
     /// Ticks it has run.
     time: u32,
+    /// Where numbers and words rise from: place, copy, whether a word, and the way from the unit's place.
+    tops: Vec<(usize, usize, bool, [f32; 3])>,
     /// The places and who stands there, and the gap between enemies.
     forms: Vec<Form>,
     enemy_gap: f32,
@@ -282,6 +284,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
         camera(ctx, &mut b);
         fade_units(ctx, &mut b);
     }
+    place_numbers(ctx, &mut b);
     show_panels(ctx, &b);
     if let Some(d) = s.data_mut(id).and_then(|d| d.downcast_mut::<Battle>()) {
         *d = b;
@@ -306,6 +309,7 @@ fn show_panels<C: EventHost>(ctx: &mut C, b: &Battle) {
     let Some(p) = b.fight.as_ref().filter(|_| b.phase >= 3).and_then(Fight::panel) else {
         return ctx.battle_view().show_battle(None);
     };
+    let mut rising = Vec::new();
     let mut screen = battle_panel::BattleScreen { icons: p.icons, ..Default::default() };
     for (unit, window, order) in p.members {
         let Some(u) = unit else {
@@ -327,16 +331,92 @@ fn show_panels<C: EventHost>(ctx: &mut C, b: &Battle) {
     let (eye, direction, fovy) = (b.camera.eye(), b.camera.direction, b.camera.fovy);
     for place in p.aimed {
         let Some(form) = b.forms.get(place) else { continue };
-        let mark = crate::mark_points::CURSOR_MARKS.iter().find(|m| m.0 == form.demon);
-        let at = mark.zip(form.unit).and_then(|((_, bone, at), id)| {
-            let (scene, view) = ctx.scene_view();
-            let unit = scene.units.iter().find(|u| u.id == id)?;
-            view.bone_point(unit, bone, *at)
-        });
+        let at = point(ctx, form, POINT_MIDDLE);
         let at = at.and_then(|p| battle_panel::on_canvas(p, eye, direction, fovy));
         screen.cursors.extend(at.map(|at| (place, at)));
     }
+    for r in b.fight.as_ref().map_or(Vec::new(), Fight::rising) {
+        let top = b.tops.iter().find(|t| (t.0, t.1, t.2) == (r.place, r.copy, r.word));
+        let Some((top, form)) = top.zip(b.forms.get(r.place)) else { continue };
+        let p = std::array::from_fn(|i| form.pos[i] + top.3[i]);
+        rising.extend(battle_panel::on_canvas(p, eye, direction, fovy).map(|at| (r, at)));
+    }
+    screen.hits = battle_panel::hit_marks(&rising);
+    screen.banner = b.fight.as_ref().and_then(|f| f.banner.shown).map(|l| label(ctx, l));
     ctx.battle_view().show_battle(Some(&screen));
+}
+
+/// Points on demons' bodies: the middle, the top, and one more for numbers.
+const POINT_MIDDLE: u8 = 0;
+const POINT_TOP: u8 = 2;
+const POINT_NUMBERS: u8 = 10;
+
+/// Point `kind` of a unit's body, if its model has it.
+fn point<C: EventHost>(ctx: &mut C, form: &Form, kind: u8) -> Option<[f32; 3]> {
+    let &(.., bone, at) = crate::mark_points::POINTS.iter().find(|m| (m.0, m.1) == (form.demon, kind))?;
+    let id = form.unit.filter(|_| form.stock != Some(0))?;
+    let (scene, view) = ctx.scene_view();
+    let unit = scene.units.iter().find(|u| u.id == id)?;
+    view.bone_point(unit, bone, at)
+}
+
+/// Where new numbers and words rise from: the unit's top, or, when that is off the screen, whichever of its other points
+/// is nearest and is not; else its middle. (A few boss skills' own places are not ported.)
+fn place_numbers<C: EventHost>(ctx: &mut C, b: &mut Battle) {
+    let (eye, direction, fovy) = (b.camera.eye(), b.camera.direction, b.camera.fovy);
+    let see = |p| battle_panel::on_canvas(p, eye, direction, fovy);
+    for r in b.fight.as_ref().map_or(Vec::new(), Fight::rising) {
+        if r.time != 0 {
+            continue;
+        }
+        let Some(form) = b.forms.get(r.place).cloned() else { continue };
+        let Some(v) = form.visual else { continue };
+        let center = std::array::from_fn(|i| form.pos[i] + v.center[i] * v.scale);
+        let over = [center[0], center[1] - v.size * v.scale, center[2]];
+        let top = point(ctx, &form, POINT_TOP).filter(|_| !(r.word && r.kind == 0)).unwrap_or(over);
+        let at = see(top);
+        let ok = |p: Option<[f32; 2]>| p.is_some_and(battle_panel::inside);
+        let start = if ok(at) {
+            top
+        } else {
+            let others = [POINT_NUMBERS, POINT_MIDDLE].map(|k| point(ctx, &form, k).unwrap_or(center));
+            let far = others.map(|p| match (see(p), at) {
+                (Some(p), Some(a)) => (p[0] - a[0]).hypot(p[1] - a[1]),
+                _ => f32::MAX,
+            });
+            if far[0] < far[1] && ok(see(others[0])) {
+                others[0]
+            } else if ok(see(others[1])) {
+                others[1]
+            } else {
+                center
+            }
+        };
+        let way = std::array::from_fn(|i| start[i] - form.pos[i]);
+        b.tops.retain(|t| (t.0, t.1, t.2) != (r.place, r.copy, r.word));
+        b.tops.push((r.place, r.copy, r.word, way));
+    }
+}
+
+/// What the banner says of `l`.
+fn label<C: EventHost>(ctx: &mut C, l: battle_panel::Label) -> String {
+    use battle_panel::Label;
+    match l {
+        Label::Skill(n) => {
+            let plain = ctx.global().flag(crate::name_tags::EDITION_FLAG);
+            ctx.localized(&crate::name_tags::skill_tag(n.into(), plain))
+        }
+        Label::Command(n) => ctx.localized(&format!("<MISCACTION_L{n:04}>")),
+        Label::Demon(n) => {
+            let race = crate::devil_ai_tables::ENEMY_FORMATS.get(usize::from(n)).map_or(0, |f| f.race);
+            let [race, name] = [
+                (crate::field::VARIABLE_RACE, i32::from(race)),
+                (crate::field::VARIABLE_DEMON, i32::from(n)),
+            ]
+            .map(|(kind, n)| crate::field::variable_text(ctx, kind, n).unwrap_or_default());
+            format!("{race}\u{3000}{name}")
+        }
+    }
 }
 
 fn unit_name<C: EventHost>(ctx: &mut C, u: &crate::global::Unit) -> String {

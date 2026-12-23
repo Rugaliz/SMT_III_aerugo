@@ -53,7 +53,7 @@ pub struct PrefabNode {
 pub type Links = HashMap<(&'static str, String), Vec<Option<usize>>>;
 
 /// Scripts whose references are kept.
-const LINKED: [&str; 5] = ["configUI", "configMenuUI", "Slider", "ScrollRect", "Scrollbar"];
+const LINKED: [&str; 6] = ["configUI", "configMenuUI", "Slider", "ScrollRect", "Scrollbar", "CounterCtr"];
 
 impl PrefabNode {
     pub fn new(name: &str, parent: Option<usize>, children: Vec<usize>, transform: RectTransform) -> Self {

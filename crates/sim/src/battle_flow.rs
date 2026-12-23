@@ -12,7 +12,9 @@ use std::rc::Rc;
 use crate::battle_ai::{self, Choice, Place, Situation};
 use crate::battle_events::{self, FallScene};
 use crate::battle_menu::{self, Menu, Pad, Targets};
-use crate::battle_panel::Icons;
+use crate::battle_panel::{
+    self, Banner, Icons, Label, Rising, WORD_BLOCK, WORD_CRITICAL, WORD_MISS, WORD_WEAK,
+};
 use crate::battle_rule_tables::{DEMON_RULES, SPECIAL_VALUES};
 use crate::battle_rules::{self, Fighter, Hit, Strike, Taker};
 use crate::battle_script::{self, Running};
@@ -245,6 +247,8 @@ const K_SCRIPTED_FALL: u8 = 0xF3;
 const K_FADE_OUT: u8 = 0x2F;
 const K_FADE_IN: u8 = 0x30;
 const K_SCENE: u8 = 0x2E;
+/// A skill's name on the banner.
+const K_NAME: u8 = 0x31;
 const K_APART: u8 = 0x1B;
 /// The motion of falling apart.
 const APART_MOTION: i32 = 0x17;
@@ -270,8 +274,6 @@ const K_ILL_HURT: u8 = 0xF2;
 const K_SHAKE: u8 = 0x35;
 const POISON_SHAKE: f32 = 10.0;
 /// The words over a unit: missed, blocked.
-const WORD_MISS: i32 = 3;
-const WORD_BLOCK: i32 = 4;
 /// Ticks an evading or missed target is locked and done after, and the sound of evading.
 const MISS_LOCK: i32 = 10;
 const MISS_END: i32 = 20;
@@ -302,6 +304,11 @@ const NUMBER_TICKS: i32 = 45;
 const SE_HIT: i32 = 0x10002;
 const SE_CRITICAL: i32 = 0x10003;
 const SE_FALL: i32 = 0x10000;
+/// A block's sound.
+const SE_BLOCK: i32 = 0x1000A;
+/// The names of commands on the banner: attack, pass and retreat; a skill that names nothing.
+const NAMES: [(i32, u8); 3] = [(C_ATTACK, 0), (C_PASS, 2), (C_ESCAPE, 14)];
+const NAMELESS: i32 = 0xF7;
 /// No sound of the same number within this many start ticks of another.
 const SE_WINDOW: i32 = 5;
 
@@ -322,6 +329,8 @@ const SCRIPTED_FADE: i32 = 10;
 const SCRIPTED_GONE_AT: i32 = 25;
 /// When a skill that costs its user's life takes it, after the blow frame (Sacrifice and Kamikaze, others).
 const SACRIFICE: usize = 0x73;
+/// The skill that makes an attack hit everyone.
+const ATTACK_ALL: i32 = 0x130;
 /// Ticks a closed menu is still shown.
 const MENU_STAYS: u8 = 3;
 /// The skill that leaves the battle.
@@ -488,6 +497,9 @@ struct Packet {
     f: f32,
     v: [f32; 3],
     time: u32,
+    /// A number's second value, and which copy shows it.
+    c: i32,
+    copy: usize,
 }
 
 /// A colour or alpha fade: from, to (bytes, 128 = the model's own), its tick and length.
@@ -640,6 +652,7 @@ pub struct Fight {
     /// Whether the panels are shown, whether the last icons went by a miss or a block, and the ticks a closed menu
     /// stays.
     panels: bool,
+    pub banner: Banner,
     icons_lost: bool,
     menu_stays: u8,
     /// The scene a fall leads to once the screen is white, and the one playing with its tick.
@@ -961,6 +974,7 @@ impl Fight {
                 self.camera.run = false;
             }
         }
+        self.banner_tick();
         self.colours_tick();
         self.turns_tick();
         self.packets_tick(ev);
@@ -1100,6 +1114,33 @@ impl Fight {
         if invoker & F_ENEMY_SIDE != 0 && side(invoker) != side(self.forms[t].stat) {
             self.shot.move_frame = ATTACK_MOVE_FRAMES;
             self.shot.target_side = side(self.forms[t].stat);
+        }
+    }
+
+    /// The banner: the unit aimed at while one target is chosen.
+    fn banner_tick(&mut self) {
+        let aimed = self.targets.as_ref().filter(|t| t.one()).map_or(0, Targets::chosen);
+        if aimed != 0 {
+            let u = &self.places[aimed.trailing_zeros() as usize].unit;
+            if u.flag & HERO == 0 {
+                self.banner.show(Label::Demon(u.id));
+            }
+        }
+        self.banner.tick();
+    }
+
+    /// What an action under way is called.
+    fn name_action(&mut self, k: usize) {
+        let a = &self.actions[k];
+        let named = NAMES.iter().find(|n| n.0 == a.command);
+        let all = self.places[a.actor].skills_owned.contains(&ATTACK_ALL);
+        let charmed = self.places[a.actor].unit.bad_status & STATUS == CHARM;
+        if a.command == C_ATTACK && all && !charmed {
+            self.banner.show(Label::Skill(ATTACK_ALL as u16));
+        } else if let Some(&(_, n)) = named {
+            self.banner.show(Label::Command(n));
+        } else if a.command == C_SKILL && a.index != NAMELESS {
+            self.banner.show(Label::Skill(a.index as u16));
         }
     }
 
@@ -2032,6 +2073,7 @@ impl Fight {
         };
         self.actions[k].times = self.fresh_times();
         self.actions[k].timer = 0;
+        self.name_action(k);
         let skill = if command == C_SKILL { self.actions[k].index as usize } else { 0 };
         if !matches!(command, C_ATTACK | C_SKILL) {
             let what = match command {
@@ -2281,14 +2323,15 @@ impl Fight {
                     self.add(frame, 0, K_EVADE, id, d, 0, 0);
                     self.add_se(frame, id, d, SE_EVADE);
                 } else {
-                    self.add(frame, NUMBER_TICKS, K_WORD, id, d, WORD_MISS, 0);
+                    self.add_word(frame, id, d, WORD_MISS);
                 }
                 tl_set(&mut self.actions[k].times[d], frame, MISS_LOCK, MISS_END);
                 continue;
             }
             let taker = if r.taker == Taker::User { actor } else { d };
             if r.endured {
-                log::debug!("battle: place {taker} holds out (its skill's name is not drawn yet)");
+                log::debug!("battle: place {taker} holds out");
+                self.add(frame, 0, K_NAME, id, taker, battle_rules::ENDURE[0], 0);
                 self.places[taker].flag |= battle_rules::HELD_OUT_NOW * 3;
             }
             let critical = r.strike.strike == Strike::Critical;
@@ -2301,10 +2344,10 @@ impl Fight {
                 log::debug!("battle: place {d} drains {}", r.healed);
             }
             if r.blocked {
-                self.add(frame, NUMBER_TICKS, K_WORD, id, taker, WORD_BLOCK, 0);
+                self.add_word(frame, id, taker, WORD_BLOCK);
             }
             if nothing && self.places[taker].flag & 0x20 == 0 {
-                self.add(frame, NUMBER_TICKS, K_WORD, id, taker, WORD_MISS, 0);
+                self.add_word(frame, id, taker, WORD_MISS);
             }
             let mut f = frame;
             // A status or lost magic alone is a hit without damage.
@@ -2331,19 +2374,26 @@ impl Fight {
                 if !look.effect {
                     self.add(f, HIT_EFFECT_TICKS, K_HIT_EFFECT, id, taker, i32::from(critical), 0);
                 }
+                let magic = if n + 1 == blows.len() { r.mp_lost } else { -1 };
+                let (kind, values) = match (dmg >= 0, magic >= 0) {
+                    (true, true) => (battle_panel::BOTH_LOST, [dmg, magic]),
+                    (false, _) => (battle_panel::MAGIC_LOST, [magic, 0]),
+                    _ => (battle_panel::LIFE_LOST, [dmg, 0]),
+                };
+                if dmg >= 0 || magic >= 0 {
+                    self.add_number(f + anime + 1, id, taker, kind, values);
+                }
                 if dmg >= 0 {
-                    self.add(f + anime + 1, NUMBER_TICKS, K_NUMBER, id, taker, dmg, 0);
                     self.add(f, 0, K_HP, id, taker, -dmg, 0);
                 }
-                if r.mp_lost >= 0 && n + 1 == blows.len() {
-                    if dmg < 0 {
-                        self.add(f + anime + 1, NUMBER_TICKS, K_NUMBER, id, taker, r.mp_lost, 1);
-                    }
+                if magic >= 0 {
                     self.add(f, 0, K_MP, id, taker, -r.mp_lost, 0);
                     log::debug!("battle: place {taker} loses {} magic", r.mp_lost);
                 }
-                if r.strike.strike != Strike::Normal {
-                    self.add(f + anime + 1, NUMBER_TICKS, K_WORD, id, taker, 0, 0);
+                match r.strike.strike {
+                    Strike::Normal => {}
+                    Strike::Critical => self.add_word(f + anime + 1, id, taker, WORD_CRITICAL),
+                    Strike::Weak => self.add_word(f + anime + 1, id, taker, WORD_WEAK),
                 }
                 let se = if critical && r.hit == Hit::Hit { SE_CRITICAL } else { SE_HIT };
                 if r.hit == Hit::Repel || (!look.effect && r.hit != Hit::Drain) {
@@ -2442,7 +2492,12 @@ impl Fight {
 
     /// Life and magic a unit gains at tick `f` (0: none), and their number.
     fn gains(&mut self, f: i32, id: u32, d: usize, hp: i32, mp: i32) {
-        self.add(f + 1, NUMBER_TICKS, K_NUMBER, id, d, -(if hp > 0 { hp } else { mp }), i32::from(hp <= 0));
+        let (kind, values) = match (hp > 0, mp > 0) {
+            (true, true) => (battle_panel::BOTH_GAINED, [hp, mp]),
+            (false, _) => (battle_panel::MAGIC_GAINED, [mp, 0]),
+            _ => (battle_panel::LIFE_GAINED, [hp, 0]),
+        };
+        self.add_number(f + 1, id, d, kind, values);
         if hp > 0 {
             self.add(f, 0, K_HP, id, d, hp, 0);
         }
@@ -2949,7 +3004,7 @@ impl Fight {
             self.add(at, 0, K_SHAKE, id, actor, 0, 0);
             self.add_se(at, id, actor, SE_HIT);
         }
-        self.add(at + 1, NUMBER_TICKS, K_NUMBER, id, actor, dmg, 0);
+        self.add_number(at + 1, id, actor, battle_panel::LIFE_LOST, [dmg, 0]);
         self.add(at, 0, K_HP, id, actor, -dmg, 0);
         if dead {
             tl_set(&mut self.actions[k].times[actor], at, FALL_TICKS, FALL_TICKS);
@@ -2997,6 +3052,56 @@ impl Fight {
     fn add(&mut self, start: i32, len: i32, kind: u8, id: u32, place: usize, a: i32, b: i32) -> usize {
         self.packets.push(Packet { start, len, kind, id, place, a, b, ..Packet::default() });
         self.packets.len() - 1
+    }
+
+    /// A number over place `d`: the same action's one before it goes, and other actions' keep their copies.
+    fn add_number(&mut self, start: i32, id: u32, d: usize, kind: i32, values: [i32; 2]) {
+        let mut used = Vec::new();
+        for q in self.packets.iter_mut().filter(|q| q.kind == K_NUMBER && q.place == d) {
+            if q.id != id {
+                used.push(q.copy);
+            } else if start < q.start + q.len {
+                q.len = (start - q.start).max(0);
+            }
+        }
+        let p = self.add(start, NUMBER_TICKS, K_NUMBER, id, d, kind, values[0]);
+        self.packets[p].c = values[1];
+        self.packets[p].copy = (0..).find(|n| !used.contains(n)).unwrap_or(0);
+    }
+
+    /// A word over place `d`, with the action's number.
+    fn add_word(&mut self, start: i32, id: u32, d: usize, word: i32) {
+        let mut copy = 0;
+        for q in self.packets.iter_mut().filter(|q| q.id == id) {
+            if q.kind == K_NUMBER {
+                copy = q.copy;
+            } else if q.kind == K_WORD && q.place == d && start < q.start + q.len {
+                q.len = (start - q.start).max(0);
+            }
+        }
+        if word == WORD_BLOCK {
+            self.add_se(start, id, d, SE_BLOCK);
+        }
+        let p = self.add(start, NUMBER_TICKS, K_WORD, id, d, word, 0);
+        self.packets[p].copy = copy;
+    }
+
+    /// The numbers and words rising now, in the order they were set off.
+    pub fn rising(&self) -> Vec<Rising> {
+        let there = |p: &&Packet| matches!(p.kind, K_NUMBER | K_WORD) && p.start <= 0 && p.time > 0;
+        self.packets
+            .iter()
+            .filter(there)
+            .map(|p| Rising {
+                place: p.place,
+                copy: p.copy,
+                word: p.kind == K_WORD,
+                kind: p.a,
+                values: [p.b, p.c],
+                time: p.time - 1,
+                left: p.len + 1,
+            })
+            .collect()
     }
 
     fn add_se(&mut self, start: i32, id: u32, place: usize, se: i32) {
@@ -3060,6 +3165,7 @@ impl Fight {
                 let look = SKILL_LOOKS[p.a as usize];
                 ev.extend((if p.b != 0 { look.target_sound } else { look.sound }).map(Event::SeNamed));
             }
+            K_NAME => self.banner.show(Label::Skill(p.a as u16)),
             K_LET_GO => ev.push(Event::Release(d)),
             K_SKILL_EFFECT if p.time == 0 => {
                 self.shot(SHOT_USER_CUT);
@@ -3067,10 +3173,7 @@ impl Fight {
             }
             K_TARGET_EFFECT if p.time == 0 => self.shot(SHOT_TARGET_CUT),
             K_WORD if p.time == 0 && matches!(p.a, WORD_MISS | WORD_BLOCK) => {
-                log::debug!(
-                    "battle: place {d} {} (words are not drawn yet)",
-                    if p.a == WORD_MISS { "is missed" } else { "blocks" }
-                );
+                log::debug!("battle: place {d} {}", if p.a == WORD_MISS { "is missed" } else { "blocks" });
             }
             K_EVADE => log::debug!("battle: place {d} evades (its step aside is not ported)"),
             K_HURT => self.hurt(d, false, ev),
@@ -3164,8 +3267,12 @@ impl Fight {
                 ev.push(Event::Motion { place: d, motion: p.a, mode });
             }
             K_NUMBER if p.time == 0 => {
-                let what = if p.a < 0 { "life" } else { "damage" };
-                log::debug!("battle: {} {what} to place {d} (numbers are not drawn yet)", p.a.abs())
+                let what = match p.a {
+                    battle_panel::LIFE_LOST | battle_panel::BOTH_LOST => "damage",
+                    battle_panel::MAGIC_LOST => "magic damage",
+                    _ => "recovery",
+                };
+                log::debug!("battle: {} {what} to place {d}", p.b)
             }
             K_HIT_EFFECT if p.time == 0 => {
                 log::debug!("battle: hit effect {} on place {d} (not ported)", p.a)

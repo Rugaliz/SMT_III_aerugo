@@ -2,7 +2,7 @@
 //! the game's own screens.
 
 use aerugo_sim::battle_panel::{
-    BattleScreen, BattleView, Cost, Gauge, Icons, Look, Member, MenuScreen, ROWS,
+    BattleScreen, BattleView, Cost, Gauge, HitMark, Icons, Look, Member, MenuScreen, ROWS,
 };
 use aerugo_ui::localize::LANGUAGE_TAGS;
 use aerugo_ui::tex_switch::language_texture;
@@ -16,6 +16,11 @@ const MENU: &str = "bmenuset";
 const PARTY: &str = "bparty";
 const TURNS: &str = "bturnset";
 const CURSOR: &str = "bcursur_chara";
+const BANNER: &str = "bannounce";
+const HIT: &str = "bhit_ef";
+/// The texture of the damage digits, and the digits' nodes from the units on.
+const HIT_DIGITS: &str = "Assets/AssetBundle/AssetData/dds3data/UI/tex/bui01_ja.png";
+const WORDS: [&str; 5] = ["talk", "weakpoint", "critical", "miss", "block"];
 const DIGITS: &str = "Assets/AssetBundle/AssetData/dds3data/UI/tex/commonUI_num01_ja.png";
 /// The digits' colours: white, yellow, red.
 const DIGIT_COLORS: [char; 3] = ['c', 'y', 'r'];
@@ -51,6 +56,10 @@ pub struct BattleNodes {
     party: Option<NodeId>,
     turns: Option<NodeId>,
     cursors: Vec<(usize, NodeId)>,
+    banner: Option<NodeId>,
+    /// The numbers' and words' nodes, by place and copy.
+    hits: Vec<((usize, usize), NodeId)>,
+    hit_digits: Vec<Sprite>,
     digits: Vec<Sprite>,
     gauge: IconGauge,
 }
@@ -106,15 +115,13 @@ impl TitleScreens {
     }
 
     fn load_battle(&mut self) -> BattleNodes {
-        let mut digits = Vec::new();
-        if let Some((bundle, path)) = language_texture(DIGITS, self.language()) {
+        let [digits, hit_digits] = [DIGITS, HIT_DIGITS].map(|texture| {
+            let Some((bundle, path)) = language_texture(texture, self.language()) else { return Vec::new() };
             let mut a = self.assets.borrow_mut();
-            match a.bundle(&bundle).and_then(|ar| load_sprites(ar, &bundle, &path)) {
-                Ok(s) => digits = s,
-                Err(e) => log::error!("digits: {e:#}"),
-            }
-        }
-        let [turns, party, menu] = [TURNS, PARTY, MENU].map(|name| {
+            let sprites = a.bundle(&bundle).and_then(|ar| load_sprites(ar, &bundle, &path));
+            sprites.inspect_err(|e| log::error!("digits: {e:#}")).unwrap_or_default()
+        });
+        let [banner, turns, party, menu] = [BANNER, TURNS, PARTY, MENU].map(|name| {
             let n = self.instantiate(BUNDLE, DIR, name);
             if let Some(n) = n {
                 // Behind the messages.
@@ -127,7 +134,17 @@ impl TitleScreens {
             self.turn_on(self.below(turns, path), false);
         }
         log::debug!("battle interface made ({})", LANGUAGE_TAGS[self.language()]);
-        BattleNodes { menu, party, turns, cursors: Vec::new(), digits, gauge: IconGauge::default() }
+        BattleNodes {
+            menu,
+            party,
+            turns,
+            cursors: Vec::new(),
+            banner,
+            hits: Vec::new(),
+            hit_digits,
+            digits,
+            gauge: IconGauge::default(),
+        }
     }
 
     /// A number over the nodes `names` of `root` (the last digit first), without leading zeros.
@@ -351,6 +368,57 @@ impl TitleScreens {
         }
     }
 
+    fn draw_banner(&mut self, banner: Option<NodeId>, text: Option<&str>) {
+        self.turn_on(banner, text.is_some());
+        if let Some(t) = text {
+            self.write(self.below(banner, "stretch/TextTM"), t);
+        }
+    }
+
+    fn draw_hits(&mut self, nodes: &mut BattleNodes, hits: &[HitMark]) {
+        for h in hits {
+            let key = (h.place, h.copy);
+            if !nodes.hits.iter().any(|n| n.0 == key)
+                && let Some(n) = self.instantiate(BUNDLE, DIR, HIT)
+            {
+                self.ui.move_first(n);
+                self.ui.set_active(n, false);
+                nodes.hits.push((key, n));
+            }
+        }
+        for &(key, n) in &nodes.hits {
+            let hit = hits.iter().find(|h| (h.place, h.copy) == key);
+            self.turn_on(Some(n), hit.is_some());
+            let Some(h) = hit else { continue };
+            self.ui.set_local_position(n, [h.at[0], h.at[1], 0.0]);
+            for (i, word) in WORDS.into_iter().enumerate() {
+                let node = self.ui.child(n, word);
+                let shown = h.words.iter().find(|w| w.0 == i as i32);
+                self.turn_on(node, shown.is_some());
+                if let (Some(node), Some(&(_, alpha))) = (node, shown) {
+                    self.ui.set_image_color(node, Color::new(1.0, 1.0, 1.0, alpha));
+                }
+            }
+            let number = self.ui.child(n, "num_damage");
+            self.turn_on(number, h.number.is_some());
+            if let (Some(node), Some((value, [r, g, b], alpha))) = (number, h.number) {
+                let slots = self.ui.links(node, "CounterCtr", "image").to_vec();
+                let mut rest = value;
+                for (i, slot) in slots.into_iter().enumerate() {
+                    let shown = i == 0 || rest > 0;
+                    self.turn_on(slot, shown);
+                    let Some(slot) = slot.filter(|_| shown) else { continue };
+                    let name = format!("num_damage{}", rest % 10);
+                    if let Some(s) = nodes.hit_digits.iter().find(|s| s.name == name) {
+                        self.ui.set_sprite(slot, s.clone());
+                    }
+                    self.ui.set_image_color(slot, Color::new(r, g, b, alpha));
+                    rest /= 10;
+                }
+            }
+        }
+    }
+
     fn draw_cursors(&mut self, nodes: &mut BattleNodes, at: &[(usize, [f32; 2])]) {
         for &(place, _) in at {
             if !nodes.cursors.iter().any(|c| c.0 == place)
@@ -394,13 +462,16 @@ impl BattleView for TitleScreens {
             self.draw_icons(nodes.turns, &mut gauge, s.icons);
             nodes.gauge = gauge;
         }
+        self.draw_banner(nodes.banner, screen.and_then(|s| s.banner.as_deref()));
+        self.draw_hits(&mut nodes, screen.map_or(&[], |s| s.hits.as_slice()));
         self.draw_cursors(&mut nodes, screen.map_or(&[], |s| s.cursors.as_slice()));
         self.battle = Some(nodes);
     }
 
     fn end_battle(&mut self) {
         let Some(n) = self.battle.take() else { return };
-        for id in [n.menu, n.party, n.turns].into_iter().flatten().chain(n.cursors.into_iter().map(|c| c.1)) {
+        let more = n.cursors.into_iter().map(|c| c.1).chain(n.hits.into_iter().map(|h| h.1));
+        for id in [n.menu, n.party, n.turns, n.banner].into_iter().flatten().chain(more) {
             self.ui.destroy(id);
         }
     }

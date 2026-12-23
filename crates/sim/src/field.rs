@@ -660,7 +660,7 @@ const VARIABLE_ITEM: i32 = 3;
 const VARIABLE_SKILL: i32 = 5;
 const VARIABLE_TERMINAL: i32 = 6;
 const VARIABLE_SMALL_TERMINAL: i32 = 7;
-const VARIABLE_RACE: i32 = 8;
+pub const VARIABLE_RACE: i32 = 8;
 const VARIABLE_MAGATAMA: i32 = 9;
 const VARIABLE_NICKNAME: i32 = 10;
 /// Items of downloadable content 10, named as another item without it.

@@ -276,6 +276,11 @@ impl Targets {
         Self { kind, sides, side, no: 0, stat: TARGET_CHOOSING }
     }
 
+    /// Whether one place is chosen (not a side or everyone).
+    pub fn one(&self) -> bool {
+        self.kind == 0
+    }
+
     /// The places under the cursor, a bit each.
     pub fn chosen(&self) -> u16 {
         let bits = |v: &[usize]| v.iter().fold(0, |m, &i| m | 1 << i);
