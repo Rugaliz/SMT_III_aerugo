@@ -60,14 +60,12 @@ pub struct Menu {
 }
 
 impl Menu {
-    /// The menu of the hero (`hero`) or a demon: Attack and Pass first, Talk for the hero, Dismiss for demons, and
-    /// Retreat (refused when the battle can't be left). Skills, items and summons are not listed yet.
-    pub fn new(hero: bool, has_skills: bool, can_escape: bool) -> Self {
-        if has_skills {
-            log::warn!("battle menu: skills are not listed (not ported)");
-        }
+    /// The menu of the hero (`hero`) or a demon: Attack, its skills (with the reason each is refused) and Pass, Talk
+    /// for the hero, Dismiss for demons, and Retreat (refused when the battle can't be left). Skills for talking,
+    /// items and summons are not listed yet.
+    pub fn new(hero: bool, skills: Vec<(u16, u8)>, can_escape: bool) -> Self {
         let mut lists: [Vec<(u16, u8)>; TABS] = Default::default();
-        lists[0] = vec![(ATTACK, 0), (PASS, 0)];
+        lists[0] = std::iter::once((ATTACK, 0)).chain(skills).chain([(PASS, 0)]).collect();
         let escape = (ESCAPE, if can_escape { 0 } else { 1 });
         if hero {
             lists[1] = vec![(TALK, 0)];
@@ -255,28 +253,41 @@ pub const TARGET_CHOSEN: u8 = 0;
 pub const TARGET_CHOOSING: u8 = 1;
 pub const TARGET_BACK: u8 = 2;
 
-/// The cursor over the targets of one side (places, left to right).
+/// The cursor over the targets: the own side's places and the other's (left to right). One is chosen, the whole side,
+/// or everyone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Targets {
-    pub list: Vec<usize>,
-    pub no: usize,
+    /// 0: one, 1: a side, 2: all.
+    kind: u8,
+    sides: [Vec<usize>; 2],
+    side: usize,
+    no: usize,
     pub stat: u8,
 }
 
 impl Targets {
-    /// Places to choose from, ordered by how far left they stand; the cursor starts on the first.
-    pub fn new(mut places: Vec<(usize, f32)>) -> Self {
+    /// Places to choose from; the others' are ordered by how far left they stand. The cursor starts on the first of
+    /// the own side, if there is one.
+    pub fn new(kind: u8, own: Vec<usize>, mut others: Vec<(usize, f32)>) -> Self {
         // A stable sort: places standing level keep their order.
-        places.sort_by(|a, b| a.1.total_cmp(&b.1));
-        Self { list: places.into_iter().map(|p| p.0).collect(), no: 0, stat: TARGET_CHOOSING }
+        others.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let side = usize::from(own.is_empty());
+        let sides = [own, others.into_iter().map(|p| p.0).collect()];
+        Self { kind, sides, side, no: 0, stat: TARGET_CHOOSING }
     }
 
-    pub fn chosen(&self) -> Option<usize> {
-        self.list.get(self.no).copied()
+    /// The places under the cursor, a bit each.
+    pub fn chosen(&self) -> u16 {
+        let bits = |v: &[usize]| v.iter().fold(0, |m, &i| m | 1 << i);
+        match self.kind {
+            0 => self.sides[self.side].get(self.no).map_or(0, |&i| 1 << i),
+            1 => bits(&self.sides[self.side]),
+            _ => bits(&self.sides[0]) | bits(&self.sides[1]),
+        }
     }
 
-    /// One tick: confirm, go back, or move (pressing wraps round the ends, holding stops at them). With one side to
-    /// choose from, down and up move too.
+    /// One tick: confirm, go back, or move (pressing wraps round the ends, holding stops at them). With both sides to
+    /// choose from, down and up change sides; with one, they move too.
     pub fn tick(&mut self, pad: Pad, se: &mut Vec<i32>) {
         if self.stat != TARGET_CHOOSING {
             return;
@@ -292,23 +303,29 @@ impl Targets {
             se.push(SE_BACK);
             return;
         }
-        let n = self.list.len();
-        if n <= 1 {
+        if self.kind == 2 {
             return;
         }
-        let old = self.no;
-        if trig(PAD_RIGHT) || trig(PAD_DOWN) {
-            self.no = (self.no + 1) % n;
-        } else if (rep(PAD_RIGHT) || rep(PAD_DOWN)) && self.no + 1 < n {
-            self.no += 1;
-        } else if trig(PAD_LEFT) || trig(PAD_UP) {
-            self.no = (self.no + n - 1) % n;
-        } else if (rep(PAD_LEFT) || rep(PAD_UP)) && self.no > 0 {
-            self.no -= 1;
+        let both = self.sides.iter().all(|s| !s.is_empty());
+        let n = self.sides[self.side].len();
+        let old = (self.side, self.no);
+        if n > 1 {
+            if trig(PAD_RIGHT) || !both && trig(PAD_DOWN) {
+                self.no = (self.no + 1) % n;
+            } else if rep(PAD_RIGHT) || !both && rep(PAD_DOWN) {
+                self.no = (self.no + 1).min(n - 1);
+            } else if trig(PAD_LEFT) || !both && trig(PAD_UP) {
+                self.no = (self.no + n - 1) % n;
+            } else if rep(PAD_LEFT) || !both && rep(PAD_UP) {
+                self.no = self.no.saturating_sub(1);
+            }
         }
-        if self.no != old {
+        if both && (trig(PAD_UP) || trig(PAD_DOWN)) {
+            (self.side, self.no) = (1 - self.side, 0);
+        }
+        if (self.side, self.no) != old {
             se.push(SE_TARGET);
-            log::debug!("battle target: place {}", self.list[self.no]);
+            log::debug!("battle target: places {:#x}", self.chosen());
         }
     }
 }
@@ -323,7 +340,7 @@ mod tests {
 
     #[test]
     fn menu_moves_wraps_and_chooses() {
-        let mut m = Menu::new(true, false, true);
+        let mut m = Menu::new(true, Vec::new(), true);
         let mut se = Vec::new();
         m.tick(&press(&[]), &mut se);
         assert_eq!(m.stat, CHOOSING);
@@ -341,7 +358,7 @@ mod tests {
 
     #[test]
     fn menu_cancel_and_refused_retreat() {
-        let mut m = Menu::new(true, false, false);
+        let mut m = Menu::new(true, Vec::new(), false);
         let mut se = Vec::new();
         m.tick(&press(&[]), &mut se);
         m.tick(&press(&[PAD_RIGHT]), &mut se);
@@ -358,7 +375,7 @@ mod tests {
 
     #[test]
     fn pass_shortcut_plays_twice() {
-        let mut m = Menu::new(false, false, true);
+        let mut m = Menu::new(false, Vec::new(), true);
         let mut se = Vec::new();
         m.tick(&press(&[]), &mut se);
         m.tick(&|b, c, _| b == PAD_PASS && c == MENU_CONTEXT, &mut se);
@@ -369,12 +386,34 @@ mod tests {
 
     #[test]
     fn targets_left_to_right_and_wrap() {
-        let mut t = Targets::new(vec![(4, 100.0), (5, -100.0)]);
-        assert_eq!(t.list, vec![5, 4]);
+        let mut t = Targets::new(0, Vec::new(), vec![(4, 100.0), (5, -100.0)]);
+        assert_eq!(t.chosen(), 1 << 5);
         let mut se = Vec::new();
         t.tick(&press(&[PAD_LEFT]), &mut se);
-        assert_eq!((t.chosen(), se.as_slice()), (Some(4), &[SE_TARGET][..]));
+        assert_eq!((t.chosen(), se.as_slice()), (1 << 4, &[SE_TARGET][..]));
         t.tick(&press(&[PAD_CONFIRM]), &mut se);
         assert_eq!(t.stat, TARGET_CHOSEN);
+    }
+
+    #[test]
+    fn targets_on_both_sides() {
+        let mut se = Vec::new();
+        let mut t = Targets::new(0, vec![0, 1], vec![(4, 0.0), (5, 50.0)]);
+        assert_eq!(t.chosen(), 1);
+        t.tick(&press(&[PAD_RIGHT]), &mut se);
+        assert_eq!(t.chosen(), 2);
+        t.tick(&press(&[PAD_UP]), &mut se);
+        assert_eq!(t.chosen(), 1 << 4);
+        // A whole side, and everyone (who cannot be moved off).
+        assert_eq!(Targets::new(1, Vec::new(), vec![(4, 0.0), (5, 50.0)]).chosen(), 0x30);
+        let mut t = Targets::new(2, vec![0], vec![(4, 0.0)]);
+        t.tick(&press(&[PAD_UP]), &mut se);
+        assert_eq!((t.chosen(), se.len()), (0x11, 2));
+    }
+
+    #[test]
+    fn skills_stand_between_attack_and_pass() {
+        let m = Menu::new(true, vec![(1, 0), (0x24, 3)], true);
+        assert_eq!(m.lists[0], vec![(ATTACK, 0), (1, 0), (0x24, 3), (PASS, 0)]);
     }
 }

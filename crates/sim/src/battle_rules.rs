@@ -167,6 +167,10 @@ const HP_OF_CURRENT: u8 = 8;
 const HP_OF_MOST: u8 = 10;
 const HP_LEAVE: u8 = 3;
 /// Damage kinds whose formula is not ported (most-life based, other percentages, random).
+/// Endure and its like, and the fighter bit of one who held out already.
+const ENDURE: [i32; 2] = [0x159, 0x168];
+const HELD_OUT: u32 = HELD_OUT_NOW << 1;
+pub const HELD_OUT_NOW: u32 = 0x200;
 /// Magic change kinds: attacks (whole, draining, split between the hits), an amount given, a share of the most given.
 const MP_NONE: u8 = 0;
 const MP_ATTACK: u8 = 1;
@@ -963,6 +967,10 @@ pub struct TargetResult {
     pub mp_gained: i32,
     /// Life and magic the user drains.
     pub drained: (i32, i32),
+    /// The statuses a cure takes off the target (0: none).
+    pub cured: u16,
+    /// The taker held out with one point of life left.
+    pub endured: bool,
     /// A stone taker shattered: it fell whatever its life.
     pub shatters: bool,
     /// Nulled, or repelled onto a user that blocks it: no damage.
@@ -1006,6 +1014,8 @@ pub fn strike_target(
         mp_lost: -1,
         mp_gained: 0,
         drained: (0, 0),
+        cured: 0,
+        endured: false,
         shatters: false,
         blocked: false,
         hp: d.hp,
@@ -1059,6 +1069,15 @@ pub fn strike_target(
         hits = 0;
     }
     let step = f32::from(r.kept) / 100.0;
+    if r.ailment_kind == 2 && hit == Hit::Hit && d.unit.bad_status & r.ailments & STATUS_KIND != 0 {
+        out.cured = r.ailments & STATUS_KIND;
+    }
+    // Endure holds out once a battle against what would bring its owner down.
+    let holds = taker.bits & HELD_OUT == 0 && ENDURE.iter().any(|&s| party::has_skill(taker.unit, s));
+    let saved = st == DEAD && holds && hits > 0;
+    if saved {
+        (st, out.endured) = (0, true);
+    }
     if hits > 0 {
         out.status = st;
     }
@@ -1080,12 +1099,17 @@ pub fn strike_target(
         if hit == Hit::Hit && DRAINS.contains(&r.mp_kind) {
             out.drained.1 += mp_lost.max(0);
         }
-        let Some(dmg) = dmg else { break };
+        let Some(mut dmg) = dmg else { break };
+        let lands = !out.blocked && hit != Hit::Drain;
+        if saved || holds && lands && dmg > 0 && dmg >= out.hp {
+            dmg = (out.hp - 1).max(0);
+            out.endured = true;
+        }
         if hit == Hit::Drain {
             if dmg > 0 {
                 out.healed += dmg;
             }
-        } else if !out.blocked && dmg > 0 {
+        } else if !out.blocked && (dmg > 0 || out.endured && dmg == 0) {
             if b.state & NO_HP_LOSS == 0 {
                 out.hp = (out.hp - dmg).max(0);
             }
@@ -1276,6 +1300,32 @@ pub fn can_use(u: &Unit, skill: usize) -> Usable {
         return Usable::NotEnoughMp;
     }
     Usable::Yes
+}
+
+/// Why a skill does nothing for its targets, so that it is not used: nobody lacks life or magic, or has the status it
+/// cures (1), or its guards are all up (4).
+pub fn pointless(skill: usize, targets: &[(&Unit, &[i16; COUNTERS])]) -> u8 {
+    let Some(r) = rule(skill).filter(|_| !targets.is_empty()) else { return 0 };
+    let life = targets.iter().all(|t| t.0.hp >= t.0.max_hp);
+    let magic = targets.iter().all(|t| t.0.mp >= t.0.max_mp);
+    let well = targets.iter().all(|t| t.0.bad_status & r.ailments & STATUS_KIND == 0);
+    let useless = match skill {
+        0x24..=0x29 | 0x51 | 0x5E => life,
+        0x2A | 0x52..=0x54 | 0x5D => magic,
+        0x2B..=0x30 | 0x58 => well,
+        0x33 | 0x55 | 0x56 | 0x5C | 0xED..=0xF0 | 0xF6 | 0xF8 => life && magic,
+        0xDA => life && well,
+        0x44..=0x46 | 0xE0 => {
+            let up = targets.iter().all(|t| {
+                let mut c = *t.1;
+                add_support(&mut c, r.support, r.support_steps);
+                c == *t.1
+            });
+            return if up { 4 } else { 0 };
+        }
+        _ => false,
+    };
+    u8::from(useless)
 }
 
 /// Add `n` to a unit's life (negative: damage), kept between 0 and its most life.
@@ -1724,5 +1774,43 @@ mod tests {
         // Luck 40 at level 30: 100 - 80, the least.
         u.stats = [0, 0, 0, 0, 0, 40];
         assert!((40..=120).contains(&count(&u, 0)));
+    }
+
+    #[test]
+    fn cures_and_useless_skills() {
+        let b = Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1 };
+        let mut u = Unit { flag: 1, id: 61, hp: 10, max_hp: 10, level: 20, stats: [5; 6], ..Unit::default() };
+        let none = [0; COUNTERS];
+        let healthy = |u: &Unit| pointless(0x2E, &[(u, &none)]);
+        // Posumudi: poison only.
+        assert_eq!(healthy(&u), 1);
+        u.bad_status = POISON;
+        assert_eq!(healthy(&u), 0);
+        let s = Fighter::new(0, &u, None, 2);
+        assert_eq!(strike_target(&b, 0x2E, &s, &s, 1, 1.0, &mut Rng::seeded(1)).cured, POISON);
+        assert_eq!(strike_target(&b, 0x2F, &s, &s, 1, 1.0, &mut Rng::seeded(1)).cured, 0);
+        // Dia at full life; Makarakarn once it is up.
+        assert_eq!(pointless(0x24, &[(&u, &none)]), 1);
+        let mut up = none;
+        add_support(&mut up, 0x1_0000, 99);
+        assert_eq!((pointless(0x45, &[(&u, &none)]), pointless(0x45, &[(&u, &up)])), (0, 4));
+    }
+
+    #[test]
+    fn endure_holds_out_once() {
+        let b = Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1 };
+        let su =
+            Unit { flag: 0x21, id: 61, hp: 90, max_hp: 90, level: 90, stats: [40; 6], ..Unit::default() };
+        let mut du = Unit { flag: 7, hp: 9, max_hp: 300, level: 2, ..Unit::default() };
+        du.skills = vec![0x159];
+        let s = Fighter::new(4, &su, None, 2);
+        let hit = |bits| {
+            let d = Fighter { bits, ..Fighter::new(0, &du, None, 2) };
+            let r = (0..40).map(|n| strike_target(&b, 0xC0, &s, &d, 1, 1.0, &mut Rng::seeded(n)));
+            r.into_iter().find(|r| r.hit == Hit::Hit).expect("a hit")
+        };
+        let r = hit(0);
+        assert_eq!((r.endured, r.falls, r.damage[0]), (true, false, 8));
+        assert!(hit(HELD_OUT_NOW * 3).falls);
     }
 }

@@ -202,8 +202,6 @@ const LEAVING: u32 = 0x20;
 const LEFT_BEHIND: [u16; 6] = [1, 2, 4, 8, 0x10, 0x80];
 /// The hit effect of a unit that leaves.
 const LEAVE_EFFECT: i32 = 5;
-/// The attack's motion kind (in a unit's motion table) and the skill that makes it hit everyone.
-const ATTACK_ALL: i32 = 0x130;
 /// The flee script, the skill that makes escapes likelier (its special value row), and the one that makes back
 /// attacks rarer.
 const FLEE_SCRIPT: u16 = 70;
@@ -323,6 +321,8 @@ const SCRIPTED_FADE: i32 = 10;
 const SCRIPTED_GONE_AT: i32 = 25;
 /// When a skill that costs its user's life takes it, after the blow frame (Sacrifice and Kamikaze, others).
 const SACRIFICE: usize = 0x73;
+/// The skill that leaves the battle.
+const TRAFURI: usize = 0x48;
 const KAMIKAZE: usize = 0x74;
 const LIFE_AT: [i32; 2] = [0x53, 0x3C];
 const ALL_LIFE: i32 = 0x7FFF;
@@ -1465,7 +1465,15 @@ impl Fight {
                     (a.command, a.index) = (command, index);
                 }
                 match command {
-                    C_ATTACK => {
+                    C_SKILL if let Err(why) = self.choosable(a.actor, index) => {
+                        log::warn!("skill {index:#x} ({why}) is not ported: it is refused");
+                        ev.push(Event::Se(battle_menu::SE_REFUSED));
+                        if let Some(m) = &mut self.menu {
+                            m.stat = battle_menu::CHOOSING;
+                        }
+                        false
+                    }
+                    C_ATTACK | C_SKILL => {
                         ev.push(Event::Se(battle_menu::SE_CHOSEN));
                         self.go(k, TARSEL)
                     }
@@ -1505,9 +1513,16 @@ impl Fight {
                         false
                     }
                     battle_menu::TARGET_CHOSEN => {
-                        let chosen = t.chosen();
+                        let select = t.chosen();
+                        if a.command == C_SKILL && !self.worth(&a, select) {
+                            ev.push(Event::Se(battle_menu::SE_REFUSED));
+                            if let Some(t) = &mut self.targets {
+                                t.stat = battle_menu::TARGET_CHOOSING;
+                            }
+                            return false;
+                        }
                         self.targets = None;
-                        self.actions[k].select = chosen.map_or(0, |i| 1 << i);
+                        self.actions[k].select = select;
                         ev.push(Event::Se(battle_menu::SE_CHOSEN));
                         if let Some(m) = &mut self.menu {
                             m.close();
@@ -1636,17 +1651,17 @@ impl Fight {
                         .and_then(|i| ENCOUNTERS.get(i))
                         .is_none_or(|e| e.escape != 1);
                 self.menu_new = true;
-                self.menu = Some(Menu::new(p.unit.flag & HERO != 0, !p.unit.skills.is_empty(), can));
+                self.menu = Some(Menu::new(p.unit.flag & HERO != 0, self.listed_skills(actor, can), can));
             }
             TARSEL => {
                 self.actions[k].select = 0;
-                if self.places[actor].skills_owned.contains(&ATTACK_ALL) {
-                    log::warn!("an attack on every enemy is not ported: one is chosen");
-                }
-                let valid = battle_ai::valid_targets(&self.places, actor, 0, 2, 0);
+                let (command, index) = (self.actions[k].command, self.actions[k].index);
+                let (kind, area, rule) = battle_ai::target_kind(&self.places, actor, command, index, false);
+                let valid = battle_ai::valid_targets(&self.places, actor, kind, area, rule);
+                let (own, others): (Vec<_>, Vec<_>) = valid.into_iter().partition(|&i| i < 4);
+                let others = others.into_iter().map(|i| (i, self.forms[i].home[0])).collect();
                 self.targets_new = true;
-                self.targets =
-                    Some(Targets::new(valid.into_iter().map(|i| (i, self.forms[i].home[0])).collect()));
+                self.targets = Some(Targets::new(kind, own, others));
             }
             AI | AISCR => {
                 if let Some(c) = self.enemy_choice(actor, rng) {
@@ -1745,6 +1760,56 @@ impl Fight {
 
     /// The enemy at `me` chooses by its table, or the flee script before it. A script of its own is started and
     /// chooses later (`script_tick`).
+    /// The skills in place `i`'s command menu, each with the reason it is refused (0: none).
+    fn listed_skills(&self, i: usize, can_leave: bool) -> Vec<(u16, u8)> {
+        let u = &self.places[i].unit;
+        let code = |s: usize, r: &battle_rules::SkillRule| match battle_rules::can_use(u, s) {
+            _ if s == TRAFURI && !can_leave => 1,
+            battle_rules::Usable::Sealed => 5,
+            battle_rules::Usable::Yes if r.flag & 2 != 0 && self.state & 4 != 0 => 2,
+            battle_rules::Usable::Yes => u8::from(r.flag & 1 != 0 && self.state & NO_LEAVE != 0),
+            _ => 3,
+        };
+        let own = u.skills.iter().filter_map(|&s| usize::try_from(s).ok()).filter(|&s| s != 0);
+        own.filter_map(|s| {
+            let r = battle_rules::rule(s).filter(|r| r.listed != 0)?;
+            Some((s as u16, code(s, r)))
+        })
+        .collect()
+    }
+
+    /// Whether skill `skill` may be chosen by the player: its targets and what it does are ported.
+    fn choosable(&self, actor: usize, skill: i32) -> Result<(), &'static str> {
+        let (kind, area, rule) = battle_ai::target_kind(&self.places, actor, C_SKILL, skill, false);
+        let stock = battle_rules::rule(skill as usize).is_some_and(|r| r.target_area & 0xF == 1);
+        if stock || rule & 0xC != 0 {
+            return Err("its targets out of the battle");
+        }
+        let valid = battle_ai::valid_targets(&self.places, actor, kind, area, rule);
+        let all = valid.iter().fold(0, |m, &i| m | 1 << i);
+        // The way to a single target is looked at once it is chosen.
+        let any =
+            |select| self.skill_ported(actor, &Choice { command: C_SKILL, index: skill, select, summon: 0 });
+        if kind != 0 {
+            return any(all);
+        }
+        valid.iter().map(|&i| any(1 << i)).find(Result::is_ok).unwrap_or_else(|| any(all))
+    }
+
+    /// Whether the chosen skill does something for its chosen targets (and is ported for them).
+    fn worth(&self, a: &Action, select: u16) -> bool {
+        let c = Choice { command: C_SKILL, index: a.index, select, summon: 0 };
+        if let Err(why) = self.skill_ported(a.actor, &c) {
+            log::warn!("skill {:#x} on places {select:#x} ({why}) is not ported: it is refused", a.index);
+            return false;
+        }
+        let on: Vec<_> = (0..PLACES)
+            .filter(|i| select & 1 << i != 0)
+            .map(|i| (&self.places[i].unit, &self.places[i].counters))
+            .collect();
+        battle_rules::pointless(a.index as usize, &on) == 0
+    }
+
     /// What an enemy's choice or script goes by.
     fn situation(&self, me: usize) -> Situation {
         Situation {
@@ -1997,7 +2062,9 @@ impl Fight {
         self.shot(if skill == 0 { SHOT_ATTACK } else { SHOT_SKILL_START });
         match move_kind(skill, m.move_kind) {
             1 => self.aim(id, actor, select),
-            2 if skill != 0 && battle_rules::rule(skill).is_some_and(|r| r.target_kind != 0) => {
+            2 if select.count_ones() > 1
+                || skill != 0 && battle_rules::rule(skill).is_some_and(|r| r.target_kind != 0) =>
+            {
                 self.move_before_side(id, actor, select);
             }
             n => self.move_to(id, actor, select, n, m.reach),
@@ -2149,6 +2216,7 @@ impl Fight {
                 && r.mended == 0
                 && r.mp_lost < 0
                 && r.mp_gained <= 0
+                && r.cured == 0
                 && about.support == 0
                 && !r.blocked
                 && matches!(r.hit, Hit::Hit | Hit::Repel);
@@ -2191,6 +2259,10 @@ impl Fight {
                 continue;
             }
             let taker = if r.taker == Taker::User { actor } else { d };
+            if r.endured {
+                log::debug!("battle: place {taker} holds out (its skill's name is not drawn yet)");
+                self.places[taker].flag |= battle_rules::HELD_OUT_NOW * 3;
+            }
             let critical = r.strike.strike == Strike::Critical;
             let anime = if r.hit == Hit::Repel { 2 } else { 0 };
             if r.hit == Hit::Drain {
@@ -2265,8 +2337,15 @@ impl Fight {
             let after = f;
             if self.actions[k].times[taker].hp > 0 && self.places[taker].flag & 0x20 == 0 {
                 let mp_gained = if r.hit == Hit::Drain { 0 } else { r.mp_gained };
-                if r.mended > 0 || mp_gained > 0 {
-                    self.gains(f, id, taker, r.mended, mp_gained);
+                if r.mended > 0 || mp_gained > 0 || r.cured != 0 {
+                    if r.mended > 0 || mp_gained > 0 {
+                        self.gains(f, id, taker, r.mended, mp_gained);
+                    }
+                    if r.cured != 0 {
+                        self.add_ill_end(f + 1, id, taker);
+                        self.places[taker].unit.bad_status &= !r.cured;
+                        log::debug!("battle: place {taker} is cured of {:#x}", r.cured);
+                    }
                     self.actions[k].times[taker].hp += r.mended;
                     tl_set(&mut self.actions[k].times[taker], f, HEAL_LOCK, HEAL_END);
                     log::debug!("battle: place {taker} regains {}", r.mended);
@@ -2385,7 +2464,9 @@ impl Fight {
             .chain([SCATTER])
             .chain(PLAYER.filter(|&i| self.alive(i)).flat_map(|i| {
                 let own = self.places[i].skills_owned.iter();
-                own.filter(|&s| HEALS.contains(s) || RAISES.contains(s)).map(|&s| s as usize)
+                let listed = |s: &i32| battle_rules::rule(*s as usize).is_some_and(|r| r.listed != 0);
+                own.filter(move |s| **s > 0 && (HEALS.contains(s) || RAISES.contains(s) || listed(s)))
+                    .map(|&s| s as usize)
             }))
             .filter(|&s| SKILL_LOOKS.get(s).is_some_and(|l| l.effect) && !self.cuts.contains_key(&s))
             .collect();
@@ -2422,7 +2503,8 @@ impl Fight {
             return Err("unknown");
         };
         let ails = matches!(r.ailment_kind, 1 | 3);
-        let bare = r.hp_kind == 0 && (ails || r.support != 0 || r.mp_kind != 0) && r.hits_max <= 1;
+        let cures = r.ailment_kind == 2 && r.ailment_level == 0xFF;
+        let bare = r.hp_kind == 0 && (ails || cures || r.support != 0 || r.mp_kind != 0) && r.hits_max <= 1;
         let healing = matches!(r.hp_kind, 2 | 11) && r.kind == 1;
         let calls = battle_ai::SUMMONS.contains(&c.index);
         // Another is called, or macca scattered: nobody is struck.
@@ -2444,7 +2526,7 @@ impl Fight {
         if ails && r.ailments & 0x7FFF & !ILL_PORTED != 0 {
             return Err("its status");
         }
-        if !ails && r.ailment_kind != 0 || !matches!(r.program, 0 | MORE_ICONS) {
+        if !ails && !cures && r.ailment_kind != 0 || !matches!(r.program, 0 | MORE_ICONS) {
             return Err("more than damage");
         }
         if matches!(s, 0x9E | 0x9F) || usize::from(look.order) >= ORDER_GAPS.len() {
@@ -3519,8 +3601,9 @@ mod tests {
     #[test]
     fn skills_with_unported_effects_are_not_ported() {
         // Petradi turns to stone.
-        let f = against(61, 0x30);
-        assert!(f.skill_ported(4, &Choice { command: C_SKILL, index: 0x30, select: 1, summon: 0 }).is_err());
+        // Eternal Rest.
+        let f = against(61, 0xD4);
+        assert!(f.skill_ported(4, &Choice { command: C_SKILL, index: 0xD4, select: 1, summon: 0 }).is_err());
         // Agi without magic to pay for it.
         let mut f = against(61, 1);
         f.places[4].unit.mp = 0;
