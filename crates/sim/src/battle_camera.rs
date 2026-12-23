@@ -148,6 +148,13 @@ fn lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 }
 
 impl BattleCamera {
+    /// Look at `target` along `direction`, from close by.
+    pub fn look(&mut self, target: [f32; 3], direction: [f32; 3]) {
+        (self.target, self.direction) = (target, direction);
+        (self.distance, self.fovy) = (1.0, FOVY);
+        self.close = None;
+    }
+
     /// Stand at `pos`, turned by `rot`.
     pub fn look_from(&mut self, pos: [f32; 3], rot: [f32; 4]) {
         let [x, y, z, w] = rot;

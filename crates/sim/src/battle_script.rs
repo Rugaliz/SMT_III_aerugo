@@ -43,6 +43,7 @@ const SKILL: u16 = 51;
 const RUN_TABLE: u16 = 61;
 const CALL: u16 = 226;
 const TURN: u16 = 224;
+const GIVE_UP: u16 = 230;
 const CERTAIN_CRITICAL: u16 = 246;
 const PRESS_ACTIONS: u16 = 332;
 const ALL_ACTIONS: u16 = 333;
@@ -144,6 +145,8 @@ struct Host<'a, 'b> {
     /// The action set so far, and the units the last condition found.
     choice: Option<Choice>,
     found: u32,
+    /// Its side's turn is to end instead of an action.
+    gives_up: bool,
 }
 
 impl Host<'_, '_> {
@@ -238,6 +241,7 @@ impl ScriptHost for Host<'_, '_> {
                     c.summon = demon as u16;
                 }
             }
+            GIVE_UP => self.gives_up = true,
             TURN => work.set_return(self.s.turn),
             CERTAIN_CRITICAL => self.places[me].flag |= battle_ai::CERTAIN_CRITICAL,
             PRESS_ACTIONS => work.set_return(i32::from(self.places[me].counters[PRESS_COUNTER])),
@@ -266,6 +270,7 @@ pub struct Running {
     started: bool,
     /// It has an action to choose (a script run at a fall has none).
     acts: bool,
+    gives_up: bool,
 }
 
 /// How a script is doing after a tick.
@@ -275,13 +280,15 @@ pub struct Progress {
     pub ended: Option<Option<Choice>>,
     /// It placed the camera this tick.
     pub looked: Option<View>,
+    /// It ended its side's turn instead of acting.
+    pub gave_up: bool,
 }
 
 impl Running {
     /// Procedure `script` of `file` for the enemy `s.me`.
     pub fn new(file: &Rc<Script>, script: u16, s: Situation) -> Self {
         let work = ScriptWork::new(file.clone(), usize::from(script));
-        Self { s, work, choice: None, found: 0, started: false, acts: true }
+        Self { s, work, choice: None, found: 0, started: false, acts: true, gives_up: false }
     }
 
     /// A script run as `s.me` falls: it chooses nothing.
@@ -303,21 +310,23 @@ impl Running {
             self.work.message_handle = stage.start_messages(self.work.script.messages.clone(), demon);
         }
         let (choice, found) = (self.choice, self.found);
-        let mut host = Host { stage, looked: None, ai, places, s: &self.s, around, rng, choice, found };
+        let mut host =
+            Host { stage, looked: None, ai, places, s: &self.s, around, rng, choice, found, gives_up: false };
         let ended = self.work.trace(&mut host) == Trace::Ended;
         let looked = host.looked;
         (self.choice, self.found) = (host.choice, host.found);
-        if ended && self.acts && self.choice.is_none() {
+        self.gives_up |= host.gives_up;
+        if ended && self.acts && !self.gives_up && self.choice.is_none() {
             self.s.miss("a script that sets no action");
         }
         let stopped = self.s.stopped();
         if !ended && !stopped {
-            return Progress { ended: None, looked };
+            return Progress { looked, ..Progress::default() };
         }
         if self.work.message_handle >= 0 {
             stage.end_messages(self.work.message_handle);
         }
-        Progress { ended: Some(self.choice.filter(|_| !stopped)), looked }
+        Progress { ended: Some(self.choice.filter(|_| !stopped)), looked, gave_up: self.gives_up }
     }
 }
 

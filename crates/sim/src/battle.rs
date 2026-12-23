@@ -498,6 +498,18 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 }
             }
             Event::WhiteOut(ticks) => ctx.fade().fade_out(0xFF, 0xFF, 0xFF, ticks),
+            Event::FadeIn(ticks) => ctx.fade().fade_in_from_current(ticks),
+            Event::Look { target, direction } => {
+                b.old_view = None;
+                b.camera.look(target, direction);
+            }
+            Event::ShowOnly(place) => {
+                for (i, form) in b.forms.iter().enumerate() {
+                    if let Some(id) = form.unit.filter(|_| form.used && !form.gone) {
+                        ctx.scene().show_unit(id, i == place);
+                    }
+                }
+            }
             Event::MusicFade => {
                 if let Some(name) = &b.music {
                     let (sounds, backend) = ctx.sounds();

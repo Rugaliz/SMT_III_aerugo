@@ -10,6 +10,7 @@
 use std::rc::Rc;
 
 use crate::battle_ai::{self, Choice, Place, Situation};
+use crate::battle_events::{self, FallScene};
 use crate::battle_menu::{self, Menu, Pad, Targets};
 use crate::battle_rule_tables::{DEMON_RULES, SPECIAL_VALUES};
 use crate::battle_rules::{self, Fighter, Hit, Strike, Taker};
@@ -124,6 +125,10 @@ const CHECK1: u8 = 18;
 const CHECK3: u8 = 20;
 /// The script of an enemy that fell, and the kind of action that runs it.
 const FALL_SCRIPT: u8 = 19;
+/// The step of an enemy that ends its side's turn instead of acting.
+const GIVE_UP: u8 = 10;
+/// How the battle stands while a fall leads to its scene.
+const SCENE_NEXT: u8 = 7;
 const KIND_FALL: u8 = 5;
 const ATO: u8 = 21;
 const END: u8 = 22;
@@ -237,6 +242,15 @@ const K_CALL: u8 = 0xC;
 const K_SKILL_SE: u8 = 0xF1;
 /// The fall of an enemy whose script is still to run.
 const K_SCRIPTED_FALL: u8 = 0xF3;
+/// The screen fades out to white or back in, and the start of the scene a fall leads to.
+const K_FADE_OUT: u8 = 0x2F;
+const K_FADE_IN: u8 = 0x30;
+const K_SCENE: u8 = 0x2E;
+const K_APART: u8 = 0x1B;
+/// The motion of falling apart.
+const APART_MOTION: i32 = 0x17;
+/// Ticks a scene takes to get going, and the one that ends every enemy's status.
+const SCENE_START: i32 = 2;
 /// A status put on a unit (its value) or ended, the motions that go with them, and a hurt that shakes only.
 const K_ILL: u8 = 0x13;
 /// A support skill's effect (its bits, its steps).
@@ -400,6 +414,12 @@ pub enum Event {
     Hide(usize),
     /// The screen fades out to white over these ticks.
     WhiteOut(u16),
+    /// The screen fades back in over these ticks.
+    FadeIn(u16),
+    /// The camera looks at a point along a direction.
+    Look { target: [f32; 3], direction: [f32; 3] },
+    /// Only this place's unit is shown.
+    ShowOnly(usize),
     /// The battle's music fades out.
     MusicFade,
     /// The camera leaves the view a script gave it, and the units a script showed or hid are as before.
@@ -439,6 +459,8 @@ struct Action {
     summon: u16,
     /// The script a fallen enemy runs.
     script: u16,
+    /// Its script ended the side's turn.
+    gives_up: bool,
     /// Whether a panic or a curse was checked for.
     minded: bool,
     timer: u32,
@@ -602,6 +624,9 @@ pub struct Fight {
     script_step: i32,
     /// The script an enemy is choosing by.
     running: Option<Running>,
+    /// The scene a fall leads to once the screen is white, and the one playing with its tick.
+    coming: Option<FallScene>,
+    scene: Option<(FallScene, i32)>,
 }
 
 /// The camera's shot state as far as units are concerned: the shot, the one asked for, the ticks until the attacked
@@ -909,6 +934,7 @@ impl Fight {
             ev.extend(se.into_iter().map(Event::Se));
         }
         self.units_tick(rng, ev);
+        self.scene_tick(ev);
         self.main_tick(rng, ev);
         self.shots_tick(ev);
         if self.camera.run {
@@ -1078,10 +1104,20 @@ impl Fight {
     fn main_tick(&mut self, rng: &mut Rng, ev: &mut Vec<Event>) {
         let mut next = None;
         match self.phase {
+            3 if self.scene.is_some() => {}
             3 => next = Some(if matches!(self.end, WON | 8) { 11 } else { 5 }),
             5 if self.camera.frame >= PRESS_CAMERA_ON => next = Some(4),
             4 if !self.camera.run => next = Some(6),
             6 => next = (!self.loading).then_some(7),
+            7 if self.end == SCENE_NEXT => {
+                if !self.packets.iter().any(|p| p.kind == K_SCENE) {
+                    if self.places[0].unit.hp == 0 {
+                        self.end = 0;
+                    } else {
+                        next = Some(3);
+                    }
+                }
+            }
             7 => {
                 if self.actions.last().is_some_and(|a| a.seq >= CHECK3) {
                     next = Some(8);
@@ -1130,6 +1166,20 @@ impl Fight {
         self.phase = p;
         log::debug!("battle: phase {p}");
         match p {
+            3 => {
+                if let Some(s) = self.coming.take() {
+                    log::debug!("battle: scene {}", s.number);
+                    self.end = 0;
+                    self.scene = Some((s, 0));
+                    // Units leaving leave now; of the rest only sounds and the screen's fades go on.
+                    let kept = |p: &Packet| matches!(p.kind, K_SE | K_VOICE | K_FADE_OUT | K_FADE_IN);
+                    let (keep, gone): (Vec<_>, Vec<_>) = self.packets.drain(..).partition(kept);
+                    self.packets = keep;
+                    for p in gone.iter().filter(|p| p.kind == K_RETURN) {
+                        self.unit_returns(p.place, p.a != 0, ev);
+                    }
+                }
+            }
             5 => {
                 self.press_turns();
                 self.camera = if self.camera.through {
@@ -1437,6 +1487,11 @@ impl Fight {
                     }
                 }
             }
+            AISCR if a.gives_up => {
+                self.actions[k].times = self.fresh_times();
+                self.go(k, GIVE_UP)
+            }
+            GIVE_UP => self.go(k, CHECK1),
             AI | AISCR => self.running.is_none() && self.go(k, READY),
             TARSEL => {
                 let Some(t) = &self.targets else { return false };
@@ -1599,6 +1654,14 @@ impl Fight {
                 }
             }
             READY => self.ready(k, rng, ev),
+            GIVE_UP => {
+                let id = self.actions[k].id;
+                log::debug!("battle: place {actor} ends its side's turn");
+                self.add(0, 0, K_OLD_PRESS, id, actor, 0, 0);
+                // Every icon goes, as when an action is sent back.
+                self.add_press(id, actor, Outcome::Repel);
+                ev.push(Event::Motion { place: actor, motion: self.waiting(actor), mode: 1 });
+            }
             FALL_SCRIPT => {
                 self.actions[k].times = self.fresh_times();
                 let n = self.actions[k].script;
@@ -1705,6 +1768,58 @@ impl Fight {
         DEVIL_AI.get(usize::from(p.unit.id)).map_or(0, |ai| ai.dead_script)
     }
 
+    /// The ported scene the fall of the enemy at place `i` leads to.
+    fn fall_scene(&self, i: usize) -> Option<&'static FallScene> {
+        let p = &self.places[i];
+        if p.flag & ENEMY_SIDE == 0 {
+            return None;
+        }
+        battle_events::scene(DEVIL_AI.get(usize::from(p.unit.id))?.dead_event)
+    }
+
+    /// One tick of the scene a fall led to.
+    fn scene_tick(&mut self, ev: &mut Vec<Event>) {
+        let Some((s, at)) = self.scene else { return };
+        self.scene = Some((s, at + 1));
+        let t = at - SCENE_START;
+        if t == -1 {
+            for i in ENEMY {
+                if self.forms[i].stat & F_USED != 0 && self.places[i].unit.bad_status & STATUS != 0 {
+                    self.add_ill_end(0, 0, i);
+                }
+            }
+            ev.push(Event::SeNamed(s.sound));
+        }
+        if t < 0 {
+            return;
+        }
+        let Some(place) = ENEMY.clone().find(|&i| self.forms[i].stat & F_USED != 0) else {
+            (self.scene, self.end) = (None, s.end);
+            return;
+        };
+        if t >= s.length {
+            log::debug!("battle: scene {} is over", s.number);
+            (self.scene, self.end) = (None, s.end);
+            return;
+        }
+        if t == 0 && s.alone {
+            log::debug!("battle: the effects of scene {} are not drawn yet", s.number);
+            self.pop_positions(None);
+            self.turn_home();
+            ev.push(Event::ShowOnly(place));
+            ev.push(Event::Motion { place, motion: APART_MOTION, mode: 2 });
+            if let Some(white) = s.white_at {
+                self.add(white, 0, K_FADE_OUT, 0, place, battle_events::WHITE_TICKS, 0);
+            }
+        }
+        if s.gone_at == Some(t) {
+            ev.push(Event::ShowOnly(PLACES));
+        }
+        if let Some((target, direction)) = battle_events::view(s.number, t) {
+            ev.push(Event::Look { target, direction });
+        }
+    }
+
     fn enemy_choice(&mut self, me: usize, rng: &mut Rng) -> Option<Choice> {
         let Some(ai) = DEVIL_AI.get(usize::from(self.places[me].unit.id)) else {
             self.hold(&format!("the AI of demon {}", self.places[me].unit.id));
@@ -1781,7 +1896,10 @@ impl Fight {
             Some(choice) => {
                 let k = self.actions.iter().position(|a| a.actor == me && a.seq == AISCR);
                 // (A fall's script has no action to give.)
-                if let (Some(c), Some(k)) = (self.accept(&run.s, choice), k) {
+                let choice = self.accept(&run.s, choice);
+                if let (true, false, Some(k)) = (now.gave_up, self.held, k) {
+                    self.actions[k].gives_up = true;
+                } else if let (Some(c), Some(k)) = (choice, k) {
                     self.take_choice(k, c);
                 }
             }
@@ -2404,6 +2522,20 @@ impl Fight {
             self.add(f + FALL_DARK_AT, 0, K_VOICE, id, d, voice, 0);
             return;
         }
+        if let Some(s) = self.fall_scene(d) {
+            self.add_ill_end(f, id, d);
+            self.add(f, 0, K_APART, id, d, 0, 0);
+            let [wait, out, stay, back] = s.fades;
+            self.add(f + wait, 0, K_FADE_OUT, id, d, out, 0);
+            if back > 0 {
+                self.add(f + 2 + out + stay + wait, 0, K_FADE_IN, id, d, back, 0);
+            }
+            self.add(f - 3 + out + stay + wait, 0, K_SCENE, id, d, 0, 0);
+            self.add(f + FALL_DARK_AT, 0, K_VOICE, id, d, voice, 0);
+            self.stack.clear();
+            (self.coming, self.end) = (Some(*s), SCENE_NEXT);
+            return;
+        }
         if shatters {
             if !self.hero(d) {
                 self.add(f, 0, K_COLOUR, id, d, SHATTER_FADE, 0);
@@ -2437,12 +2569,12 @@ impl Fight {
         self.places[d].flag |= FALLING;
         if self.places[d].flag & ENEMY_SIDE != 0 {
             let event = DEVIL_AI.get(usize::from(self.places[d].unit.id)).map_or(0, |ai| ai.dead_event);
-            if event != 0 {
+            if event != 0 && self.fall_scene(d).is_none() {
                 return self.hold(&format!("the event at a fall ({event})"));
             }
         }
-        // An enemy with a script leaves once it has run.
-        if !self.hero(d) && self.fall_script(d) == 0 {
+        // An enemy with a script leaves once it has run; one with a scene falls apart in it.
+        if !self.hero(d) && self.fall_script(d) == 0 && self.fall_scene(d).is_none() {
             let (end, id) = (self.actions[k].times[d].end, self.actions[k].id);
             self.add(end, 0, K_RETURN, id, d, 1, 0);
         }
@@ -2861,6 +2993,9 @@ impl Fight {
                 let hero = self.hero(d);
                 self.hurt(d, !hero, ev);
             }
+            K_APART => ev.push(Event::Motion { place: d, motion: APART_MOTION, mode: 2 }),
+            K_FADE_OUT => ev.push(Event::WhiteOut(p.a as u16)),
+            K_FADE_IN => ev.push(Event::FadeIn(p.a as u16)),
             K_SCRIPTED_FALL => {
                 let v = self.forms[d].visual.unwrap_or(crate::unit_visuals::HERO);
                 self.forms[d].fallen_wait = true;
@@ -3519,5 +3654,50 @@ mod tests {
         f.packets.clear();
         assert!(f.check(0, &mut rng, &mut ev));
         assert!(f.packets.iter().any(|p| p.kind == K_RETURN && p.start == SCRIPTED_GONE_AT));
+    }
+
+    #[test]
+    fn a_fall_leads_to_its_scene_and_the_battle_ends_with_it() {
+        // Forneus.
+        let mut f = against(256, 1);
+        f.actions = vec![Action { id: 1, actor: 0, seq: CHECK3, ..Action::default() }];
+        f.fall_visual(0, 1, 4, false);
+        f.fall(0, 4);
+        assert!(f.end == SCENE_NEXT && !f.held && !f.packets.iter().any(|p| p.kind == K_RETURN));
+        f.phase = 7;
+        let (mut rng, mut ev) = (Rng::seeded(3), Vec::new());
+        let pad = |_: u32, _: i32, _| false;
+        let mut whites = Vec::new();
+        for t in 0i32..400 {
+            f.tick(&pad, &mut rng, &mut ev);
+            for e in ev.drain(..) {
+                if e == Event::WhiteOut(40) {
+                    whites.push(t);
+                }
+            }
+            if f.phase == 11 {
+                assert_eq!((f.end, whites.len()), (WON, 1));
+                assert!((t - whites[0] - (211 - 145)).abs() <= 1, "{t} {whites:?}");
+                return;
+            }
+        }
+        panic!("the scene never ended");
+    }
+
+    #[test]
+    fn an_enemy_may_end_its_sides_turn() {
+        let mut f = against(61, 1);
+        f.state |= ENEMY_TURN;
+        f.press = Press { full: 4, total: 4 };
+        f.actions = vec![Action { id: 1, actor: 4, seq: AISCR, gives_up: true, ..Action::default() }];
+        let (mut rng, mut ev) = (Rng::seeded(3), Vec::new());
+        assert!(f.check(0, &mut rng, &mut ev));
+        assert_eq!(f.actions[0].next, GIVE_UP);
+        f.actions[0].seq = GIVE_UP;
+        f.set(0, &mut rng, &mut ev);
+        f.packets_tick(&mut ev);
+        assert_eq!((f.press.full, f.press.total), (0, 0));
+        assert!(f.check(0, &mut rng, &mut ev));
+        assert_eq!(f.actions[0].next, CHECK1);
     }
 }
