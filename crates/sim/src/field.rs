@@ -656,7 +656,7 @@ pub fn leave_by<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, n: i32)
 /// Message variable kinds: names of a demon, an item, a skill, a terminal (and a small one), a race, a magatama, and
 /// the player's nickname.
 pub const VARIABLE_DEMON: i32 = 1;
-const VARIABLE_ITEM: i32 = 3;
+pub const VARIABLE_ITEM: i32 = 3;
 const VARIABLE_SKILL: i32 = 5;
 const VARIABLE_TERMINAL: i32 = 6;
 const VARIABLE_SMALL_TERMINAL: i32 = 7;

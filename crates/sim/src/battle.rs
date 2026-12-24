@@ -4,6 +4,7 @@
 
 use crate::battle_camera::{BattleCamera, Seen};
 use crate::battle_flow::{self, Event, Fight};
+use crate::battle_menu;
 use crate::battle_panel::{self, Gauge};
 use crate::battle_script;
 use crate::battle_tint::Tint;
@@ -296,8 +297,12 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
 }
 
 /// The text tables the battle's interface reads: names of commands and what commands and skills do.
-const PANEL_TEXTS: [(&str, &str); 3] =
-    [("battle", "MISCACTION"), ("battle", "DATACTIONMISCHELP"), ("common", "DATSKILLHELP")];
+const PANEL_TEXTS: [(&str, &str); 4] = [
+    ("battle", "MISCACTION"),
+    ("battle", "DATACTIONMISCHELP"),
+    ("common", "DATSKILLHELP"),
+    ("common", "DATITEMHELP"),
+];
 /// Where a skill's help text ends.
 const HELP_END: &str = "<AF_DEL>";
 /// Ticks the arrows of a longer list blink over, and those they are shown for.
@@ -325,8 +330,9 @@ fn show_panels<C: EventHost>(ctx: &mut C, b: &Battle) {
             order,
         });
     }
+    let items = b.fight.as_ref().map_or(&[][..], |f| f.items.as_slice());
     if let Some((m, unit)) = p.menu {
-        screen.menu = Some(menu_screen(ctx, m, unit, b.time));
+        screen.menu = Some(menu_screen(ctx, m, unit, b.time, items));
     }
     let (eye, direction, fovy) = (b.camera.eye(), b.camera.direction, b.camera.fovy);
     for place in p.aimed {
@@ -348,6 +354,7 @@ fn show_panels<C: EventHost>(ctx: &mut C, b: &Battle) {
 
 /// Points on demons' bodies: the middle, the top, and one more for numbers.
 const POINT_MIDDLE: u8 = 0;
+const POINT_CLOSE_UP: u8 = 1;
 const POINT_TOP: u8 = 2;
 const POINT_NUMBERS: u8 = 10;
 
@@ -398,6 +405,10 @@ fn place_numbers<C: EventHost>(ctx: &mut C, b: &mut Battle) {
     }
 }
 
+fn item_name<C: EventHost>(ctx: &mut C, item: u16) -> String {
+    crate::field::variable_text(ctx, crate::field::VARIABLE_ITEM, item.into()).unwrap_or_default()
+}
+
 /// What the banner says of `l`.
 fn label<C: EventHost>(ctx: &mut C, l: battle_panel::Label) -> String {
     use battle_panel::Label;
@@ -406,6 +417,7 @@ fn label<C: EventHost>(ctx: &mut C, l: battle_panel::Label) -> String {
             let plain = ctx.global().flag(crate::name_tags::EDITION_FLAG);
             ctx.localized(&crate::name_tags::skill_tag(n.into(), plain))
         }
+        Label::Item(n) => item_name(ctx, n),
         Label::Command(n) => ctx.localized(&format!("<MISCACTION_L{n:04}>")),
         Label::Demon(n) => {
             let race = crate::devil_ai_tables::ENEMY_FORMATS.get(usize::from(n)).map_or(0, |f| f.race);
@@ -436,13 +448,17 @@ fn menu_screen<C: EventHost>(
     m: &crate::battle_menu::Menu,
     unit: &crate::global::Unit,
     ticks: u32,
+    items: &[u8],
 ) -> battle_panel::MenuScreen {
     let plain = ctx.global().flag(crate::name_tags::EDITION_FLAG);
     let (tab, list) = (m.tab, &m.lists[m.tab]);
     let (top, cursor, shown) = (m.top[tab], m.cursor[tab], m.rows(tab));
     let mut rows = Vec::new();
     for (i, &(entry, refused)) in list.iter().enumerate().skip(top).take(shown.min(battle_panel::ROWS)) {
+        let item = tab == battle_menu::ITEM_TAB;
+        let count = item.then(|| items.get(usize::from(entry)).map_or(0, |&n| n.into()));
         let (text, cost) = match battle_panel::entry_texts(entry) {
+            None if item => (item_name(ctx, entry), None),
             Some((name, _)) => (ctx.localized(name), None),
             None => {
                 let cost = match crate::battle_rules::skill_cost(unit, entry.into()) {
@@ -460,12 +476,13 @@ fn menu_screen<C: EventHost>(
         } else {
             battle_panel::Look::Plain
         };
-        rows.push(battle_panel::Row { text, look, cost });
+        rows.push(battle_panel::Row { text, look, cost, count });
     }
     let help = list.get(cursor).map_or(String::new(), |&(entry, _)| match battle_panel::entry_texts(entry) {
         Some((_, help)) => ctx.localized(help),
         None => {
-            let text = ctx.localized(&format!("<DATSKILLHELP_L{entry:04}>"));
+            let table = if tab == battle_menu::ITEM_TAB { "DATITEMHELP" } else { "DATSKILLHELP" };
+            let text = ctx.localized(&format!("<{table}_L{entry:04}>"));
             text.split(HELP_END).next().unwrap_or_default().to_string()
         }
     });
@@ -646,11 +663,14 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
             g.clear_flag(n);
         }
         let mut fight = Fight::new(setup, units, forms);
+        fight.items = ctx.global().items.to_vec();
         prepare_enemies(ctx, &mut fight);
         b.fight = Some(fight);
     }
     let Some(f) = &mut b.fight else { return false };
     f.macca = ctx.global().macca;
+    f.items = ctx.global().items.to_vec();
+    f.marks = b.forms.iter().take(battle_flow::PLACES).map(|form| point(ctx, form, POINT_CLOSE_UP)).collect();
     f.loading = b.forms.iter().any(|f| f.used && !f.gone && f.load != Load::In);
     let mut rng = ctx.scene().random;
     let mut ev = Vec::new();
@@ -662,6 +682,9 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
         let mut stage =
             ScriptStage { ctx: &mut *ctx, forms: &b.forms, camera: &mut b.camera, old: &mut b.old_view };
         f.script_tick(&mut stage, &mut rng);
+    }
+    if let Some((target, direction, distance)) = f.view.take() {
+        b.camera.look(target, direction, distance);
     }
     ctx.scene().random = rng;
     for e in ev {
@@ -701,7 +724,7 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
             Event::FadeIn(ticks) => ctx.fade().fade_in_from_current(ticks),
             Event::Look { target, direction } => {
                 b.old_view = None;
-                b.camera.look(target, direction);
+                b.camera.look(target, direction, 1.0);
             }
             Event::ShowOnly(place) => {
                 for (i, form) in b.forms.iter().enumerate() {
@@ -717,18 +740,15 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                     sounds.fade_out_music_number(backend, n);
                 }
             }
-            Event::ViewBack => {
-                if let Some(old) = b.old_view.take() {
-                    b.camera = old;
-                }
-                // The party is kept out of sight again (what the other shots show is not ported).
-                for form in &b.forms {
-                    if let Some(id) = form.unit.filter(|_| form.used && !form.gone) {
-                        ctx.scene().show_unit(id, form.enemy && !form.hidden);
-                    }
+            // The next shot sets the camera and the units shown.
+            Event::ViewBack => b.old_view = None,
+            Event::Show { place, shown } => {
+                if let Some(id) = b.forms.get(place).filter(|f| f.used && !f.gone).and_then(|f| f.unit) {
+                    ctx.scene().show_unit(id, shown);
                 }
             }
             Event::EncounterReset => crate::encounter::reset(ctx.global()),
+            Event::ItemUsed(n) => ctx.global().add_item(n, -1),
             Event::Macca(n) => {
                 let g = ctx.global();
                 g.macca = (g.macca + n).clamp(0, MOST_MACCA);

@@ -11,6 +11,7 @@ pub const DISMISS: u16 = 0x8003;
 pub const TALK: u16 = 0x8004;
 /// Tabs: commands, talk, items, summon, dismiss, retreat.
 pub const TABS: usize = 6;
+pub const ITEM_TAB: usize = 2;
 const SUMMON_TAB: usize = 3;
 /// Rows shown at once per tab (the summon tab shows two, or three once grown).
 const ROWS: [usize; TABS] = [4, 4, 4, 3, 4, 4];
@@ -61,15 +62,16 @@ pub struct Menu {
 
 impl Menu {
     /// The menu of the hero (`hero`) or a demon: Attack, its skills (with the reason each is refused) and Pass, Talk
-    /// for the hero, Dismiss for demons, and Retreat (refused when the battle can't be left). Skills for talking,
-    /// items and summons are not listed yet.
-    pub fn new(hero: bool, skills: Vec<(u16, u8)>, can_escape: bool) -> Self {
+    /// and items for the hero, Dismiss for demons, and Retreat (refused when the battle can't be left). Skills for talking,
+    /// summons are not listed yet.
+    pub fn new(hero: bool, skills: Vec<(u16, u8)>, items: Vec<(u16, u8)>, can_escape: bool) -> Self {
         let mut lists: [Vec<(u16, u8)>; TABS] = Default::default();
         lists[0] = std::iter::once((ATTACK, 0)).chain(skills).chain([(PASS, 0)]).collect();
         let escape = (ESCAPE, if can_escape { 0 } else { 1 });
         if hero {
             lists[1] = vec![(TALK, 0)];
-            log::debug!("battle menu: items and summons are not listed (not ported)");
+            lists[ITEM_TAB] = items;
+            log::debug!("battle menu: summons are not listed (not ported)");
         } else {
             lists[4] = vec![(DISMISS, 0)];
         }
@@ -90,7 +92,7 @@ impl Menu {
     }
 
     /// The chosen command and its value: attack (0, 0), retreat (2, 0), pass (3, 0), dismiss (7, 0), talk (4, 0x180),
-    /// a skill (1, skill).
+    /// a skill (1, skill), an item (5, item).
     pub fn command(&self) -> (i32, i32) {
         let Some(&(e, _)) = self.lists[self.tab].get(self.cursor[self.tab]) else { return (0, 0) };
         match e {
@@ -99,6 +101,7 @@ impl Menu {
             PASS => (3, 0),
             DISMISS => (7, 0),
             TALK => (4, TALK_SKILL),
+            item if self.tab == ITEM_TAB => (5, i32::from(item)),
             skill => (if self.tab == 1 { 4 } else { 1 }, i32::from(skill)),
         }
     }
@@ -141,6 +144,7 @@ impl Menu {
                 PASS => "Pass".to_string(),
                 DISMISS => "Dismiss".to_string(),
                 TALK => "Talk".to_string(),
+                s if self.tab == ITEM_TAB => format!("item {s}"),
                 s => format!("skill {s:#x}"),
             };
             if off != 0 { format!("({name})") } else { name }
@@ -276,6 +280,11 @@ impl Targets {
         Self { kind, sides, side, no: 0, stat: TARGET_CHOOSING }
     }
 
+    /// Every place that may be chosen, a bit each.
+    pub fn all(&self) -> u16 {
+        self.sides.iter().flatten().fold(0, |m, &i| m | 1 << i)
+    }
+
     /// Whether one place is chosen (not a side or everyone).
     pub fn one(&self) -> bool {
         self.kind == 0
@@ -345,7 +354,7 @@ mod tests {
 
     #[test]
     fn menu_moves_wraps_and_chooses() {
-        let mut m = Menu::new(true, Vec::new(), true);
+        let mut m = Menu::new(true, Vec::new(), Vec::new(), true);
         let mut se = Vec::new();
         m.tick(&press(&[]), &mut se);
         assert_eq!(m.stat, CHOOSING);
@@ -363,7 +372,7 @@ mod tests {
 
     #[test]
     fn menu_cancel_and_refused_retreat() {
-        let mut m = Menu::new(true, Vec::new(), false);
+        let mut m = Menu::new(true, Vec::new(), Vec::new(), false);
         let mut se = Vec::new();
         m.tick(&press(&[]), &mut se);
         m.tick(&press(&[PAD_RIGHT]), &mut se);
@@ -380,7 +389,7 @@ mod tests {
 
     #[test]
     fn pass_shortcut_plays_twice() {
-        let mut m = Menu::new(false, Vec::new(), true);
+        let mut m = Menu::new(false, Vec::new(), Vec::new(), true);
         let mut se = Vec::new();
         m.tick(&press(&[]), &mut se);
         m.tick(&|b, c, _| b == PAD_PASS && c == MENU_CONTEXT, &mut se);
@@ -418,7 +427,8 @@ mod tests {
 
     #[test]
     fn skills_stand_between_attack_and_pass() {
-        let m = Menu::new(true, vec![(1, 0), (0x24, 3)], true);
+        let m = Menu::new(true, vec![(1, 0), (0x24, 3)], vec![(2, 0)], true);
         assert_eq!(m.lists[0], vec![(ATTACK, 0), (1, 0), (0x24, 3), (PASS, 0)]);
+        assert_eq!(Menu { tab: 2, ..m }.command(), (5, 2));
     }
 }

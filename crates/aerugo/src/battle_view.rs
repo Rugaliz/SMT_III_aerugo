@@ -198,8 +198,18 @@ impl TitleScreens {
             let shown = m.rows.get(r);
             self.turn_on(row, shown.is_some());
             let Some(c) = shown else { continue };
-            for name in ["num_item_count01", "num_item_count02", "bmenu_multiply"] {
-                self.turn_on(self.below(row, name), false);
+            self.turn_on(self.below(row, "bmenu_multiply"), c.count.is_some());
+            let counts = ["num_item_count01", "num_item_count02"].map(|name| self.below(row, name));
+            for (i, node) in counts.into_iter().enumerate() {
+                // Tens, then units.
+                let digit = c.count.map(|n| if i == 0 { n / 10 } else { n % 10 });
+                let digit = digit.filter(|&d| i == 1 || d > 0);
+                self.turn_on(node, digit.is_some());
+                if let Some((n, d)) = node.zip(digit)
+                    && let Some(s) = nodes.digits.iter().find(|s| s.name == format!("num_c{}", d % 10))
+                {
+                    self.ui.set_sprite(n, s.clone());
+                }
             }
             let color = match c.look {
                 Look::Plain => 0,

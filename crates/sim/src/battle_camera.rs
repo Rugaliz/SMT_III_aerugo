@@ -35,8 +35,8 @@ const SIDE_WAIT: u32 = 8;
 const SIDE_SHARE: f32 = 0.835;
 
 /// The view of the whole stage the battle starts with.
-const ALL_TARGET: [f32; 3] = [-195.3, -321.2, -884.7];
-const ALL_DIRECTION: [f32; 3] = [0.2207, 0.2273, 0.9485];
+pub(crate) const ALL_TARGET: [f32; 3] = [-195.3, -321.2, -884.7];
+pub(crate) const ALL_DIRECTION: [f32; 3] = [0.2207, 0.2273, 0.9485];
 const ALL_DISTANCE: f32 = 1.0;
 pub const FOVY: f32 = 0.698_131_7;
 
@@ -130,7 +130,7 @@ const STOPPED: f32 = 0.001;
 const THIRD: f32 = 0.333_333_34;
 
 /// The original's arctangent series.
-fn atan(x: f32) -> f32 {
+pub(crate) fn atan(x: f32) -> f32 {
     x * 0.999_999_76 - 0.333_257_38 * x * x * x + 0.193_886_43 * x * x * x * x * x
 }
 
@@ -148,10 +148,10 @@ fn lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 }
 
 impl BattleCamera {
-    /// Look at `target` along `direction`, from close by.
-    pub fn look(&mut self, target: [f32; 3], direction: [f32; 3]) {
+    /// Look at `target` along `direction` from `distance` away.
+    pub fn look(&mut self, target: [f32; 3], direction: [f32; 3], distance: f32) {
         (self.target, self.direction) = (target, direction);
-        (self.distance, self.fovy) = (1.0, FOVY);
+        (self.distance, self.fovy) = (distance, FOVY);
         self.close = None;
     }
 

@@ -182,7 +182,10 @@ const MP_ATTACK_SPLIT: u8 = 0xE;
 const DRAINS: [u8; 2] = [0xC, 0xD];
 /// The least chance of 100 that a stone unit shatters.
 const SHATTER_LEAST: i32 = 20;
-const HP_NOT_PORTED: [u8; 3] = [7, 9, 0xF];
+const HP_NOT_PORTED: [u8; 2] = [7, 9];
+/// Life given: an amount, and up to an amount (one draw).
+const HP_GIVE: u8 = 5;
+const HP_GIVE_UP_TO: u8 = 0xF;
 const HP_HEAL: u8 = 2;
 const HP_HEAL_OF_MOST: u8 = 11;
 const HP_BY_LIFE: u8 = 6;
@@ -822,6 +825,8 @@ pub fn hp_damage(
             log::warn!("skill {skill}: physical healing is not ported");
             return None;
         }
+        HP_GIVE => heal = power + plus,
+        HP_GIVE_UP_TO => heal = rng.below(power.max(1) as u32) as i32 + plus,
         HP_HEAL_OF_MOST => heal = (i32::from(d.unit.max_hp) * power / 100 + plus).max(1),
         HP_BY_LIFE => {
             let x = life_base(b, s, d, power);

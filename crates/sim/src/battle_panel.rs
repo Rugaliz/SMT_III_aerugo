@@ -30,6 +30,8 @@ pub struct Row {
     pub text: String,
     pub look: Look,
     pub cost: Option<Cost>,
+    /// How many of an item there are.
+    pub count: Option<i32>,
 }
 
 /// The command menu.
@@ -194,6 +196,7 @@ pub fn inside([x, y]: [f32; 2]) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Label {
     Skill(u16),
+    Item(u16),
     /// A command, by the number of its name.
     Command(u8),
     /// An enemy or ally aimed at.
@@ -219,8 +222,11 @@ impl Banner {
     pub fn show(&mut self, label: Label) {
         (self.most, self.frame) =
             (if matches!(label, Label::Demon(_)) { TARGET_TICKS } else { BANNER_TICKS }, 0);
-        // A skill's name waits for the one before it to go.
-        if matches!(label, Label::Skill(_)) && self.shown.is_some_and(|s| s != label) && self.wait == 0 {
+        // A skill's or item's name waits for the one before it to go.
+        if matches!(label, Label::Skill(_) | Label::Item(_))
+            && self.shown.is_some_and(|s| s != label)
+            && self.wait == 0
+        {
             (self.wait, self.next) = (BANNER_WAIT, Some(label));
         } else {
             self.shown = Some(label);
