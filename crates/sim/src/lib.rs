@@ -7,6 +7,7 @@ pub mod automap;
 pub mod battle;
 pub mod battle_ai;
 pub mod battle_camera;
+pub mod battle_effects;
 pub mod battle_events;
 pub mod battle_flow;
 pub mod battle_menu;

@@ -371,6 +371,8 @@ pub struct SpriteFrame {
 #[derive(Clone, Debug, PartialEq)]
 struct Animation {
     frames: Vec<SpriteFrame>,
+    /// Each frame's colour over the sprite's own (none: as it is).
+    colors: Vec<u32>,
 }
 
 impl Animation {
@@ -452,10 +454,9 @@ fn parse_animations(d: &[u8], at: usize, mode: u16) -> Result<(Vec<Animation>, u
     let mut out = Vec::new();
     for i in drawn {
         let a = anims.get(i).context("frame-animated sprites missing an animation")?;
-        ensure!(a.colors.is_none(), "frame-animated sprites with colour tables are not ported");
         // (Stopping ends the whole sprite set at once, not each sprite.)
         ensure!(a.flags & MODE_STOP == 0, "frame-animated sprites that stop are not ported");
-        out.push(Animation { frames: a.frames.clone() });
+        out.push(Animation { frames: a.frames.clone(), colors: a.colors.clone().unwrap_or_default() });
     }
     ensure!(out.len() == 1, "frame-animated sprites drawing two animations are not ported");
     // The particles' mode replaces the animation's blend: 2 add, 3 subtract, else alpha.
@@ -474,6 +475,9 @@ pub struct FrameBillboard {
     wait: i32,
     running: bool,
     pictures: Vec<Picture>,
+    /// How large it is, and what its colour is multiplied by.
+    pub scale: f32,
+    pub color: u32,
 }
 
 impl FrameBillboard {
@@ -489,6 +493,8 @@ impl FrameBillboard {
             wait: 0,
             running: true,
             pictures: Vec::new(),
+            scale: 1.0,
+            color: SPRITE_COLOR,
         };
         b.set_number(0)?;
         Ok(b)
@@ -507,6 +513,12 @@ impl FrameBillboard {
 
     pub fn number(&self) -> usize {
         self.number
+    }
+
+    /// How many pictures of the place's list it reaches to.
+    pub fn picture_count(&self) -> u32 {
+        let last = self.anims.iter().flat_map(|a| &a.textures).max().copied().unwrap_or(0);
+        self.first_picture + last + 1
     }
 
     /// The place's picture list, resolved to files (a frame's picture is its number after the file's first; past the
@@ -552,9 +564,9 @@ impl FrameBillboard {
             mode,
             sprites: vec![Sprite {
                 pos,
-                size: 1.0,
+                size: self.scale,
                 rot: 0.0,
-                color: color_multiply(SPRITE_COLOR, color),
+                color: color_multiply(self.color, color),
                 frame: 0,
             }],
             frames: vec![a.frames[self.key]],
@@ -707,7 +719,7 @@ pub struct ParticleEffect {
     frame: i32,
     picture: Picture,
     mode: u16,
-    animation: Option<Animation>,
+    animation: Option<Box<Animation>>,
     color: ColorAnim,
     scl: f32,
     rot_s: f32,
@@ -886,7 +898,7 @@ impl ParticleEffect {
         let mode = u16::from_le_bytes([byte_at(d, b + 44)?, byte_at(d, b + 45)?]);
         let (animation, mode) = if !plain && u32_at(d, HEADER)? == FRAME_SPRITES {
             let (mut a, mode) = parse_animations(d, HEADER + SPRITE_HEADER, mode)?;
-            (a.pop(), mode)
+            (a.pop().map(Box::new), mode)
         } else {
             (None, mode)
         };
@@ -958,6 +970,27 @@ impl ParticleEffect {
 
     pub fn set_picture(&mut self, picture: Picture) {
         self.picture = picture;
+    }
+
+    /// Make the effect `s` times as large: its sprites, how they grow, and the lengths of its kind.
+    pub fn scale_by(&mut self, s: f32) {
+        self.scale = self.scale.map(|v| v * s);
+        self.scl *= s;
+        let by = |list: &mut [&mut f32]| list.iter_mut().for_each(|v| **v *= s);
+        match &mut self.kind {
+            Kind::Smoke { radius, up, amplitude, .. } => by(&mut [radius, up, amplitude]),
+            Kind::Spark { radius, gravity, speed, .. } => by(&mut [radius, gravity, speed]),
+            Kind::SparkOffset { gravity, speed, .. } => by(&mut [gravity, speed]),
+            Kind::Spiral { radius, up, radius_e, .. } => by(&mut [radius, up, radius_e]),
+            Kind::SphereSpiral { radius, radius_e, .. } => by(&mut [radius, radius_e]),
+            Kind::SphereAtom { radius, radius_e, speed, .. } => by(&mut [radius, radius_e, speed]),
+            Kind::Nop => {}
+        }
+    }
+
+    /// The colour (and alpha) everything is multiplied by.
+    pub fn set_color(&mut self, abgr: u32) {
+        self.abgr = abgr;
     }
 
     /// Where the effect stands: position and rotation (a quaternion, as the original stores it).
@@ -1267,6 +1300,10 @@ impl ParticleEffect {
             SpriteBatch { picture: self.picture.clone(), mode: self.mode, sprites: Vec::new(), frames };
         let anim = self.animation.clone();
         let frame_of = |age: i32| anim.as_ref().map_or(0, |a| a.frame(age));
+        let tinted = |color: u32, frame: usize| match anim.as_ref().and_then(|a| a.colors.get(frame)) {
+            Some(&c) => crate::effects::color_multiply(color, c),
+            None => color,
+        };
         if self.plain {
             // Plain particles: the effect's size, unturned.
             for p in self.particles.iter().filter(|p| (0..self.frame).contains(&p.frame)) {
@@ -1275,7 +1312,7 @@ impl ParticleEffect {
                     pos: p.pos,
                     size: self.scale[0],
                     rot: 0.0,
-                    color: p.color,
+                    color: tinted(p.color, frame),
                     frame,
                 });
             }
@@ -1291,7 +1328,13 @@ impl ParticleEffect {
         for p in &mut self.particles {
             if (0..self.frame).contains(&p.frame) {
                 let frame = frame_of(p.frame);
-                batch.sprites.push(Sprite { pos: p.pos, size: p.scale, rot: p.rot, color: p.color, frame });
+                batch.sprites.push(Sprite {
+                    pos: p.pos,
+                    size: p.scale,
+                    rot: p.rot,
+                    color: tinted(p.color, frame),
+                    frame,
+                });
                 p.scale = (p.scale + growth).max(0.0);
                 p.rot += sign * spin;
             }
@@ -1389,9 +1432,9 @@ mod tests {
 
     #[test]
     fn animation_frames_follow_the_age_one_step_on() {
-        let a = Animation { frames: vec![SpriteFrame::default(); 4] };
+        let a = Animation { frames: vec![SpriteFrame::default(); 4], colors: Vec::new() };
         assert_eq!([0, 1, 2, 3, 4, 7].map(|age| a.frame(age)), [1, 2, 3, 0, 1, 0]);
-        let one = Animation { frames: vec![SpriteFrame::default()] };
+        let one = Animation { frames: vec![SpriteFrame::default()], colors: Vec::new() };
         assert_eq!(one.frame(9), 0);
     }
 

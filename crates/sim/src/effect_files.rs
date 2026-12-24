@@ -79,6 +79,9 @@ impl CutTimes {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EffectFile {
     pub cuts: [Vec<EffectPart>; CUT_COUNT],
+    /// The ticks each cut's parts are drawn for (they fade at the end), and whether their sizes follow the unit's.
+    pub draws: [i32; CUT_COUNT],
+    pub scaled: [bool; CUT_COUNT],
 }
 
 impl EffectFile {
@@ -86,8 +89,10 @@ impl EffectFile {
         ensure!(d.get(..3) == Some(b"BED".as_slice()), "not an effect file");
         let mut out = Self::default();
         let mut o = CUTS;
-        for cut in &mut out.cuts {
+        for (i, cut) in out.cuts.iter_mut().enumerate() {
             o += CUT_HEADER;
+            out.draws[i] = u32_at(d, o + 4)? as i32;
+            out.scaled[i] = *d.get(o + 8).context("effect data too short")? != 0;
             let number = usize::from(u16_at(d, o)?).min(PART_ENTRIES);
             o += PARTS_HEADER;
             let mut entries = Vec::with_capacity(PART_ENTRIES);
@@ -123,6 +128,13 @@ impl EffectFile {
         }
         Ok(out)
     }
+}
+
+/// An effect file without parts.
+pub fn empty_file() -> Vec<u8> {
+    let mut d = vec![0; CUTS + CUT_COUNT * (CUT_HEADER + PARTS_HEADER + PART_ENTRIES * PART)];
+    d[..6].copy_from_slice(b"BED300");
+    d
 }
 
 /// A procedural part's header: its kind, the entry of the kind's built-in settings it uses when it has no records, and

@@ -883,6 +883,8 @@ pub struct SceneState {
     pub lips: Lips,
     /// Effects at points of the stage, their random numbers and the meshes they draw this tick.
     effects_placed: Vec<(u32, Effect)>,
+    /// An effect's colour is over the screen.
+    tinted: bool,
     effect_count: u32,
     /// Particle effects by number, the random numbers that time their particles, and their sprites this tick.
     particles: Vec<(i32, ParticleEffect)>,
@@ -2073,6 +2075,25 @@ impl SceneState {
         self.effect_count
     }
 
+    /// Placed effect `id`, while it lasts.
+    pub fn effect_mut(&mut self, id: u32) -> Option<&mut Effect> {
+        self.effects_placed.iter_mut().find(|e| e.0 == id).map(|e| &mut e.1)
+    }
+
+    /// Where the camera stands, and the way from it to what it looks at.
+    pub fn view_from(&self) -> ([f32; 3], [f32; 3]) {
+        let way = |c: &CameraView| {
+            let f = turned([-c.rot[0], c.rot[1], -c.rot[2], c.rot[3]], [0.0, 0.0, 1.0]);
+            [f[0], -f[1], f[2]]
+        };
+        self.camera().map_or(([0.0; 3], [0.0, 0.0, 1.0]), |c| (c.pos, way(&c)))
+    }
+
+    /// The random numbers effects are made with.
+    pub fn effect_random(&mut self) -> &mut Rng {
+        &mut self.effect_rng
+    }
+
     pub fn remove_effect(&mut self, id: u32) {
         self.effects_placed.retain(|e| e.0 != id);
     }
@@ -2132,18 +2153,43 @@ impl SceneState {
             }
         }
         if self.effects_placed.is_empty() && self.script_effects.is_empty() {
-            return;
+            return self.tint_screen(&[]);
         }
+        let mut screen = Vec::new();
         let rngs = (&mut self.effect_rng, &mut self.particle_rng);
         for (_, e) in &mut self.effects_placed {
-            e.draw((&mut *rngs.0, &mut *rngs.1), way, &mut self.effect_meshes, &mut self.sprite_batches);
+            e.draw(
+                (&mut *rngs.0, &mut *rngs.1),
+                way,
+                &mut self.effect_meshes,
+                &mut self.sprite_batches,
+                &mut screen,
+            );
         }
         // A script effect follows its place each tick.
         for (_, s) in &mut self.script_effects {
             if let Some(e) = &mut s.effect {
                 e.place_at(s.centre, s.rot);
-                e.draw((&mut *rngs.0, &mut *rngs.1), way, &mut self.effect_meshes, &mut self.sprite_batches);
+                e.draw(
+                    (&mut *rngs.0, &mut *rngs.1),
+                    way,
+                    &mut self.effect_meshes,
+                    &mut self.sprite_batches,
+                    &mut screen,
+                );
             }
+        }
+        self.tint_screen(&screen);
+    }
+
+    /// The colour effects put over the screen (the last one asked for), taken off once none does.
+    fn tint_screen(&mut self, asked: &[crate::effects::ScreenTint]) {
+        if let Some(&(blend, color)) = asked.last() {
+            let blend = crate::screen_effects::Blend::from_filter_code(blend);
+            self.effects.show_filter(blend, color.to_le_bytes(), true);
+            self.tinted = true;
+        } else if std::mem::take(&mut self.tinted) {
+            self.effects.show_filter(crate::screen_effects::Blend::Add, [0; 4], false);
         }
     }
 }

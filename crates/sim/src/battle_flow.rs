@@ -37,6 +37,8 @@ use crate::unit_visuals::Visual;
 
 /// Places: the player's side (0 to 3) and the enemies' (4 to 13) of 16.
 pub const PLACES: usize = 16;
+/// The first of the enemies' places.
+pub const FIRST_ENEMY: usize = 4;
 const PLAYER: std::ops::Range<usize> = 0..4;
 const ENEMY: std::ops::Range<usize> = 4..14;
 /// The order list's length.
@@ -247,6 +249,10 @@ const LEAVING: u32 = 0x20;
 const LEFT_BEHIND: [u16; 6] = [1, 2, 4, 8, 0x10, 0x80];
 /// The hit effect of a unit that leaves.
 const LEAVE_EFFECT: i32 = 5;
+const LEAVE_EFFECT_TICKS: i32 = 30;
+/// The effects of a critical hit, of a talk's healing and draining, and of a curse, with how long the last three run.
+const CRITICAL_EFFECT: i32 = 7;
+const TALK_EFFECTS: [(i32, i32); 3] = [(8, 40), (9, 50), (10, 40)];
 /// The flee script, the skill that makes escapes likelier (its special value row), and the one that makes back
 /// attacks rarer.
 const FLEE_SCRIPT: u16 = 70;
@@ -381,6 +387,7 @@ const FALL_FADE: i32 = 10;
 /// A stone unit shattering: its fades (one after the other), its effect and sound.
 const SHATTER_FADE: i32 = 2;
 const SHATTER_EFFECT: i32 = 6;
+const SHATTER_EFFECT_TICKS: i32 = 50;
 const SE_SHATTER: i32 = 0x10004;
 /// A fall with a script: its shake, and after the script its fades and when it is gone.
 const SCRIPTED_SHAKE: f32 = 30.0;
@@ -509,6 +516,9 @@ pub enum Event {
     Stored { stock: usize, unit: Unit },
     /// The battle is won: the results screen comes.
     Results,
+    /// An effect plays on a place's unit for these ticks (none: as long as its file says): a cut of a skill's file or one
+    /// of the battle's own; `user` acts, and the targets stand on the enemies' side or the party's.
+    Effect { what: Effect, place: usize, ticks: i32, user: usize, on_enemies: bool },
     /// The demon `0` talked to joins the party's stock.
     Joins(u16),
     /// The music plays quietly under a talk, or as loud as before.
@@ -517,6 +527,13 @@ pub enum Event {
     Macca(i32),
     /// One of this item is used up.
     ItemUsed(i32),
+}
+
+/// What plays on a unit: a skill's first or second cut, or one of the battle's own effects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Skill { skill: usize, on_target: bool },
+    Own(i32),
 }
 
 /// An entry of an action's time list: when its place is free again, when it is done, and its life as the action
@@ -2526,6 +2543,7 @@ impl Fight {
                 self.talk_rows = true;
                 let most = self.places[i].unit.max_hp.into();
                 self.gains(0, 0, i, most, 0);
+                self.talk_effect(0, i);
                 self.actions[k].times[i].hp = most;
             }
             Ask::Party(on) => self.talk_rows = on,
@@ -2548,9 +2566,15 @@ impl Fight {
                 } else {
                     self.add(0, 0, K_ILL_HURT, 0, demon, 0x400, 0);
                     self.add(0, 0, K_ILL, 0, demon, 0x400, 0);
+                    self.talk_effect(2, demon);
                 }
             }
         }
+    }
+
+    fn talk_effect(&mut self, n: usize, place: usize) {
+        let (kind, ticks) = TALK_EFFECTS[n];
+        self.add(0, ticks, K_HIT_EFFECT, 0, place, kind, 0);
     }
 
     /// Life `n` goes from the talker to the demon. One who holds out keeps 1; another may fall.
@@ -2559,6 +2583,7 @@ impl Fight {
         let gained = n.min(i32::from(u.max_hp) - i32::from(u.hp));
         self.actions[k].times[demon].hp += gained;
         self.gains(0, 0, demon, n, 0);
+        self.talk_effect(1, demon);
         let hp = i32::from(self.places[talker].unit.hp);
         let mut taken = n;
         let holds = self.places[talker].flag & battle_rules::HELD_OUT_NOW << 1 == 0
@@ -2698,7 +2723,7 @@ impl Fight {
                 self.listen(id, actor, select);
             }
             if command == C_LEAVE {
-                self.add(0, 0, K_HIT_EFFECT, id, actor, LEAVE_EFFECT, 0);
+                self.add(0, LEAVE_EFFECT_TICKS, K_HIT_EFFECT, id, actor, LEAVE_EFFECT, 0);
                 self.add_se(0, id, actor, SE_FALL);
             }
             return;
@@ -2757,7 +2782,7 @@ impl Fight {
                 self.add(0, 0, K_COLOUR, id, i, LEAVE_FADE, 0);
                 self.add(LEAVE_CLEAR_AT, 0, K_ALPHA, id, i, LEAVE_FADE, 0);
                 self.add(LEAVE_GONE_AT, 0, K_RETURN, id, i, 0, 0);
-                self.add(0, 0, K_HIT_EFFECT, id, i, LEAVE_EFFECT, 0);
+                self.add(0, LEAVE_EFFECT_TICKS, K_HIT_EFFECT, id, i, LEAVE_EFFECT, 0);
                 self.add_se(0, id, i, SE_FALL);
             }
         }
@@ -3010,7 +3035,15 @@ impl Fight {
                     self.add(f, 0, K_HURT, id, taker, 0, 0);
                 }
                 if !look.effect {
-                    self.add(f, HIT_EFFECT_TICKS, K_HIT_EFFECT, id, taker, i32::from(critical), 0);
+                    self.add(
+                        f,
+                        HIT_EFFECT_TICKS,
+                        K_HIT_EFFECT,
+                        id,
+                        taker,
+                        if critical { CRITICAL_EFFECT } else { 0 },
+                        0,
+                    );
                 }
                 let magic = if n + 1 == blows.len() { r.mp_lost } else { -1 };
                 let (kind, values) = match (dmg >= 0, magic >= 0) {
@@ -3375,7 +3408,7 @@ impl Fight {
                 self.add(f, 0, K_COLOUR, id, d, SHATTER_FADE, 0);
                 self.add(f + SHATTER_FADE, 0, K_ALPHA, id, d, SHATTER_FADE, 0);
             }
-            self.add(f + 1, HIT_EFFECT_TICKS, K_HIT_EFFECT, id, d, SHATTER_EFFECT, 0);
+            self.add(f + 1, SHATTER_EFFECT_TICKS, K_HIT_EFFECT, id, d, SHATTER_EFFECT, 0);
             self.add(f + FALL_DARK_AT, 0, K_VOICE, id, d, voice, 0);
             self.add_se(f + FALL_DARK_AT, id, d, SE_SHATTER);
             return;
@@ -3860,9 +3893,12 @@ impl Fight {
             K_LET_GO => ev.push(Event::Release(d)),
             K_SKILL_EFFECT if p.time == 0 => {
                 self.shot(SHOT_USER_CUT);
-                log::debug!("battle: the effect of skill {:#x} is not drawn yet", p.a);
+                ev.push(self.effect(p, Effect::Skill { skill: p.a as usize, on_target: false }));
             }
-            K_TARGET_EFFECT if p.time == 0 => self.shot(SHOT_TARGET_CUT),
+            K_TARGET_EFFECT if p.time == 0 => {
+                self.shot(SHOT_TARGET_CUT);
+                ev.push(self.effect(p, Effect::Skill { skill: p.a as usize, on_target: true }));
+            }
             K_WORD if p.time == 0 && matches!(p.a, WORD_MISS | WORD_BLOCK) => {
                 log::debug!("battle: place {d} {}", if p.a == WORD_MISS { "is missed" } else { "blocks" });
             }
@@ -3966,12 +4002,18 @@ impl Fight {
                 };
                 log::debug!("battle: {} {what} to place {d}", p.b)
             }
-            K_HIT_EFFECT if p.time == 0 => {
-                log::debug!("battle: hit effect {} on place {d} (not ported)", p.a)
-            }
+            K_HIT_EFFECT if p.time == 0 => ev.push(self.effect(p, Effect::Own(p.a))),
             K_VOICE if p.time == 0 => log::debug!("battle: the fall voice of demon {} is not ported", p.a),
             _ => {}
         }
+    }
+
+    fn effect(&self, p: &Packet, what: Effect) -> Event {
+        let a = self.actions.iter().find(|a| a.id == p.id && a.over < 2);
+        let user = a.map_or(p.place, |a| a.actor);
+        let select = a.map_or(0, |a| a.select);
+        let on_enemies = if select == 0 { p.place >= PLAYER.end } else { select & 0xF == 0 };
+        Event::Effect { what, place: p.place, ticks: p.len, user, on_enemies }
     }
 
     fn hurt(&mut self, d: usize, falling: bool, ev: &mut Vec<Event>) {
@@ -4360,7 +4402,7 @@ mod tests {
                 seen = seen.or(f
                     .packets
                     .iter()
-                    .find(|p| p.kind == K_HIT_EFFECT && p.a == 1 && p.place == 4)
+                    .find(|p| p.kind == K_HIT_EFFECT && p.a == CRITICAL_EFFECT && p.place == 4)
                     .map(|p| p.len));
             }
             if let Some(len) = seen {

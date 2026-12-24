@@ -5,17 +5,22 @@ use std::collections::HashSet;
 
 use crate::bolt_table::BOLTS;
 use crate::effect_files::{
-    ArcParams, EffectFile, EffectPart, PARTICLE_PART, PartPlace, Procedure, SphereParams,
+    ArcParams, EffectFile, EffectPart, PARTICLE_PART, PartPlace, Procedure, SphereParams, empty_file,
 };
-use crate::flash::{self, FlashShape};
-use crate::particles::{ParticleEffect, SpriteBatch};
+use crate::flash::{self, Fades, FlashShape, fade_rate};
+use crate::particles::{FrameBillboard, ParticleEffect, Picture, SpriteBatch};
 use crate::rng::Rng;
 
 /// Kinds of parts that hold a procedure, and the procedure of lightning spheres.
 const PROCEDURE_PARTS: [u16; 2] = [4, 6];
 const SPHERE: u32 = 57;
+/// Parts that are a frame-animated picture.
+const PICTURE_PART: u16 = 1;
 /// Lightning bolts, whose settings come from a built-in table.
 const BOLT: u32 = 1;
+/// A colour over the screen, and a ring of three bands.
+const SCREEN_COLOR: u32 = 30;
+const BANDED_RING: u32 = 70;
 /// The effect's reach, height and colour (scale 1 changes nothing).
 const REACH: f32 = 100.0;
 const HEIGHT: f32 = 100.0;
@@ -580,6 +585,7 @@ fn dot(a: V3, b: V3) -> f32 {
 /// A lightning sphere: arcs that fade in, grow from one radius to another and fade out.
 #[derive(Clone, Debug, PartialEq)]
 struct Sphere {
+    scale: f32,
     p: SphereParams,
     pos: V3,
     color: u32,
@@ -596,6 +602,7 @@ impl Sphere {
             color: SPHERE_COLOR,
             frame: 0,
             arcs: Arcs::new(arcs, alpha),
+            scale: SPHERE_SCALE,
             p,
         }
     }
@@ -616,11 +623,308 @@ impl Sphere {
         self.arcs.p.pos[..3].copy_from_slice(&self.pos);
         let start = p.radius_start as f32;
         let grown = (self.frame as f32 / p.life as f32) * (p.radius_end as f32 - start) + start;
-        self.arcs.set_scale(grown / start * SPHERE_SCALE);
+        self.arcs.set_scale(grown / start * self.scale);
         let mesh = self.arcs.draw(rng, view);
         self.frame += 1;
         mesh
     }
+}
+
+/// A colour over the whole screen for a while: it fades in, stays and fades out.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ScreenColor {
+    life: i32,
+    fades: Fades,
+    color: u32,
+    blend: i32,
+    frame: i32,
+}
+
+/// The colour over the screen an effect asks for this tick (its blend as effect files number them).
+pub type ScreenTint = (i32, u32);
+
+impl ScreenColor {
+    fn parse(d: &[u8], at: usize) -> Option<Self> {
+        let f = |k: usize| Some(u32::from_le_bytes(d.get(at + 4 * k..at + 4 * k + 4)?.try_into().ok()?));
+        let fades = Fades { fade_in: f(1)? as i32, fade_out: f(2)? as i32 };
+        Some(Self { life: f(0)? as i32, fades, color: f(3)?, blend: f(4)? as i32, frame: 0 })
+    }
+
+    fn draw(&mut self, color: u32) -> Option<ScreenTint> {
+        if self.life < self.frame {
+            return None;
+        }
+        let rate = fade_rate(self.frame, self.life, self.fades);
+        self.frame += 1;
+        let c = color_multiply(color_blend(self.color & 0xFF_FFFF, self.color, rate), color);
+        Some((self.blend, c))
+    }
+}
+
+/// A ring of three bands (edge, middle, edge) growing by itself, across the view or lying at an angle and turning.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Band3 {
+    flat: bool,
+    incline: f32,
+    turn: f32,
+    turn_speed: f32,
+    turn_gain: f32,
+    life: i32,
+    fades: Fades,
+    radius: f32,
+    growth: f32,
+    growth_gain: f32,
+    steps: u32,
+    blend: u32,
+    widths: [f32; 3],
+    colors: [u32; 3],
+    pos: V3,
+    scale: f32,
+    color: u32,
+    frame: i32,
+}
+
+impl Band3 {
+    fn parse(d: &[u8], at: usize) -> Option<Self> {
+        let u = |o: usize| Some(u32::from_le_bytes(d.get(at + o..at + o + 4)?.try_into().ok()?));
+        let f = |o: usize| u(o).map(f32::from_bits);
+        const DEGREE: f32 = 0.017_453_292;
+        Some(Self {
+            incline: f(0x10)? * DEGREE,
+            turn: f(0x14)? * DEGREE,
+            turn_speed: f(0x18)? * DEGREE,
+            turn_gain: f(0x1C)?,
+            flat: *d.get(at + 0x20)? != 0,
+            life: u(0x24)? as i32,
+            fades: Fades { fade_in: u(0x28)? as i32, fade_out: u(0x2C)? as i32 },
+            radius: f(0x30)?,
+            growth: f(0x34)?,
+            growth_gain: f(0x38)?,
+            steps: u(0x3C)?.max(3),
+            blend: u(0x40)?,
+            widths: [f(0x44)?, f(0x4C)?, f(0x54)?],
+            colors: [u(0x48)?, u(0x50)?, u(0x58)?],
+            scale: 1.0,
+            color: COLOR,
+            ..Self::default()
+        })
+    }
+
+    /// One tick. `view`: from the camera to what it looks at.
+    fn draw(&mut self, view: V3) -> Option<EffectMesh> {
+        if self.life < self.frame {
+            return None;
+        }
+        self.radius += self.growth;
+        self.growth *= self.growth_gain;
+        // Across the view: its plane is spanned by the ways across and up as the camera sees them.
+        let (across, up) = if self.flat {
+            let tilt =
+                |v| turn_about(self.turn, [0.0, 1.0, 0.0], turn_about(self.incline, [0.0, 0.0, 1.0], v));
+            let ways = (tilt([1.0, 0.0, 0.0]), tilt([0.0, 0.0, 1.0]));
+            self.turn += self.turn_speed;
+            self.turn_speed *= self.turn_gain;
+            ways
+        } else {
+            let across = normalized(cross([0.0, 1.0, 0.0], view));
+            (across, normalized(cross(view, across)))
+        };
+        let [a, b, c] = self.widths;
+        let radii = [self.radius, self.radius + a, self.radius + a + b, self.radius + a + b + c];
+        let rate = fade_rate(self.frame, self.life, self.fades);
+        self.frame += 1;
+        let tint = color_blend(self.color & 0xFF_FFFF, self.color, rate);
+        let byte = |c: u32, i: u32| (c >> (8 * i) & 0xFF) as f32;
+        let [edge_in, middle, edge_out] = self.colors;
+        let mut mesh = EffectMesh { material: self.blend as u16, ..EffectMesh::default() };
+        for k in 0..=self.steps {
+            let angle = k as f32 * (std::f32::consts::TAU / self.steps as f32);
+            let way = add(scaled(across, cos(angle)), scaled(up, sin(angle)));
+            for (r, color) in radii.into_iter().zip([edge_in, middle, middle, edge_out]) {
+                mesh.positions.push(add(self.pos, scaled(way, r * self.scale)));
+                mesh.colors.push(std::array::from_fn(|i| {
+                    let i = i as u32;
+                    byte(color, i) / if i == 3 { 128.0 } else { 255.0 } * byte(tint, i) / 128.0
+                }));
+            }
+        }
+        for k in 0..self.steps {
+            for b in 0..3 {
+                let i = k * 4 + b;
+                mesh.indices.extend([i, i + 1, i + 5, i, i + 5, i + 4]);
+            }
+        }
+        Some(mesh)
+    }
+}
+
+/// A unit an effect plays on: the middle of its body, half its height and its reach, how it is turned, the points of
+/// its body by number, and how large effects are on it; the sides' middles, fronts and heights (the user's side, then
+/// the targets'), and where the camera stands.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stand {
+    pub middle: V3,
+    pub half: f32,
+    pub reach: f32,
+    pub rot: [f32; 4],
+    pub points: Vec<(u8, V3)>,
+    pub scale: f32,
+    pub sides: [Side; 2],
+    pub eye: V3,
+    /// From the camera to what it looks at.
+    pub look: V3,
+    /// Whether the unit stands on the player's side.
+    pub player: bool,
+}
+
+/// A side of the battle as effects see it: its middle, its foremost depth, its middle and greatest height (y down), and
+/// whether it is the player's.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Side {
+    pub middle: V3,
+    pub front: f32,
+    pub height: f32,
+    pub top: f32,
+    pub player: bool,
+}
+
+/// What a part is placed by when not its unit (0): the user's side, the targets' side, the stage, points of the unit's body.
+const BY_USERS: u8 = 1;
+const BY_TARGETS: u8 = 2;
+const BY_STAGE: u8 = 3;
+const BY_POINT: [u8; 2] = [4, 5];
+/// The height that stands for the ground, the height and the way toward the camera, and the usual reach from a side and
+/// from the stage's middle, whose heights are this far apart.
+const GROUND: u8 = 5;
+const TO_CAMERA: (u8, u8) = (4, 9);
+const SIDE_REACH: f32 = 500.0;
+const STAGE_REACH: f32 = 750.0;
+const STAGE_HEIGHT: f32 = 250.0;
+
+/// The way of direction `n`: eighths of a turn.
+fn eighth(n: u8, depth: f32) -> V3 {
+    let a = if n < 8 { f32::from(n) * std::f32::consts::FRAC_PI_4 } else { 0.0 };
+    [sin(a) * depth, 0.0, cos(a) * depth]
+}
+
+impl Stand {
+    /// Where a part goes, and how it is turned.
+    fn place(&self, p: PartPlace) -> (V3, [f32; 4]) {
+        let (own, turned) = ([0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0]);
+        let side = |s: &Side| if s.player { own } else { turned };
+        let at = match p.target {
+            BY_USERS => self.by_side(&self.sides[0], p),
+            BY_TARGETS => self.by_side(&self.sides[1], p),
+            BY_STAGE => self.by_stage(p),
+            t if BY_POINT.contains(&t) => {
+                self.points.iter().find(|q| q.0 == p.height).map_or(self.middle, |q| q.1)
+            }
+            _ => self.by_unit(p),
+        };
+        let rot = match p.target {
+            BY_USERS => side(&self.sides[0]),
+            BY_TARGETS => side(&self.sides[1]),
+            BY_STAGE => own,
+            _ => half_turn_y(self.rot),
+        };
+        (at, rot)
+    }
+
+    fn by_unit(&self, p: PartPlace) -> V3 {
+        let straight = STRAIGHT.contains(&p.direction);
+        let reach = if p.radius == 0 { self.reach } else { p.radius as f32 };
+        let [x, y, z] = self.middle;
+        let y = if p.height == GROUND {
+            if straight && p.radius != 0 { -reach } else { -1.0 }
+        } else {
+            let y = y - self.half * HEIGHTS.get(usize::from(p.height)).copied().unwrap_or(0.0);
+            if straight && p.radius != 0 { y - reach } else { y }
+        };
+        if p.direction == TO_CAMERA.1 || p.height == TO_CAMERA.0 {
+            let at = [x, y, z];
+            return add(at, scaled(normalized(sub(self.eye, at)), reach.max(self.half)));
+        }
+        if straight {
+            return [x, y, z];
+        }
+        let o = turn_back(self.rot, eighth(p.direction, 1.0));
+        add([x, y, z], scaled(o, reach))
+    }
+
+    fn by_side(&self, s: &Side, p: PartPlace) -> V3 {
+        let reach = if p.radius == 0 { SIDE_REACH } else { p.radius as f32 };
+        let y = match p.height {
+            2 => s.height,
+            3 => s.top,
+            GROUND if STRAIGHT.contains(&p.direction) && p.radius != 0 => -reach,
+            GROUND => -1.0,
+            _ => 0.0,
+        };
+        match p.direction {
+            8 => [s.middle[0], y, s.front],
+            10 => [s.middle[0], y, s.middle[2]],
+            n => {
+                let o = eighth(n, if s.player { 1.0 } else { -1.0 });
+                add([s.middle[0], y, s.front], scaled(o, reach))
+            }
+        }
+    }
+
+    fn by_stage(&self, p: PartPlace) -> V3 {
+        let straight = STRAIGHT.contains(&p.direction);
+        let reach = if p.radius == 0 { STAGE_REACH } else { p.radius as f32 };
+        if p.direction == TO_CAMERA.1 || p.height == TO_CAMERA.0 {
+            // From the stage's middle, against the way the camera looks.
+            return scaled(normalized(self.look), -STAGE_REACH);
+        }
+        let y = match p.height {
+            GROUND if straight && p.radius != 0 => -reach,
+            GROUND => -1.0,
+            h => HEIGHTS.get(usize::from(h)).copied().unwrap_or(0.0) * STAGE_HEIGHT,
+        };
+        if straight {
+            return [0.0, y, 0.0];
+        }
+        let o = eighth(p.direction, if self.player { 1.0 } else { -1.0 });
+        [o[0] * reach, y, o[2] * reach]
+    }
+}
+
+/// How large effects are on a unit: `fixed` for some bosses, else by its size, within bounds.
+pub fn unit_scale(id: u16, width: f32, height: f32, scale: f32) -> f32 {
+    match id {
+        0x102 | 0x103 | 0x108 | 0x123..=0x125 | 0x141 | 0x158 => 3.0,
+        0x112 => 2.7,
+        _ => ((height * 0.5 + width) * 0.5 * scale * 0.014_285_714).clamp(0.8, 2.0),
+    }
+}
+
+/// A part of an effect on a unit made of separate files: its bytes, whether they are particles, where it goes, and the
+/// first tick it is drawn.
+#[derive(Clone, Debug)]
+pub struct LooseEffect {
+    pub data: Vec<u8>,
+    pub particles: bool,
+    pub place: PartPlace,
+    pub from: i32,
+}
+
+/// The ticks a cut fades out over at its end.
+const CUT_FADE: i32 = 6;
+
+/// The colour of a cut's parts at tick `frame` of `end`.
+fn cut_color(frame: i32, end: i32) -> u32 {
+    if end <= frame || end == 0 {
+        return COLOR & 0xFF_FFFF;
+    }
+    let v = if end < CUT_FADE {
+        (end - frame) as f32 / end as f32
+    } else if end - CUT_FADE < frame {
+        (end - frame) as f32 / CUT_FADE as f32
+    } else {
+        1.0
+    };
+    ((128.0 * v) as u32) << 24 | COLOR & 0xFF_FFFF
 }
 
 /// What a part draws.
@@ -630,12 +934,16 @@ enum Shape {
     Flash(FlashShape),
     Bolts(Bolts),
     Particles(ParticleEffect),
+    Color(ScreenColor),
+    Ring(Band3),
+    Picture(FrameBillboard),
 }
 
 /// One part of an effect.
 #[derive(Clone, Debug, PartialEq)]
 struct Part {
-    timing: u32,
+    /// Drawn after this tick.
+    timing: i64,
     place: PartPlace,
     shape: Option<Shape>,
 }
@@ -648,6 +956,11 @@ pub struct Effect {
     rot: [f32; 4],
     frame: u32,
     parts: Vec<Part>,
+    /// The unit it plays on, if one, and the tick by which its cut has faded (0: it does not).
+    pub stand: Option<Stand>,
+    end: i32,
+    /// Whether sizes follow the unit's.
+    scaled: bool,
 }
 
 impl Effect {
@@ -670,11 +983,87 @@ impl Effect {
             }
         };
         let parts = parts.iter().map(|p| Part {
-            timing: p.timing,
+            timing: p.timing.into(),
             place: p.place,
             shape: shape(d, p, alpha, rng, unported),
         });
-        Self { name: name.to_owned(), centre, rot, frame: 0, parts: parts.collect() }
+        Self {
+            name: name.to_owned(),
+            centre,
+            rot,
+            frame: 0,
+            parts: parts.collect(),
+            stand: None,
+            end: 0,
+            scaled: false,
+        }
+    }
+
+    /// Cut `cut` of file `d` played on a unit.
+    pub fn on_unit(
+        name: &str,
+        d: &[u8],
+        cut: u8,
+        stand: Stand,
+        rng: &mut Rng,
+        unported: &mut HashSet<u32>,
+    ) -> Self {
+        let mut e = Self::new(name, d, cut, ([0.0; 3], [0.0; 4]), 0.0, rng, unported);
+        if let Ok(f) = EffectFile::parse(d) {
+            let i = usize::from(cut > 1);
+            (e.end, e.scaled) = (f.draws[i], f.scaled[i]);
+        }
+        e.stand_on(stand);
+        e
+    }
+
+    /// An effect on a unit put together from separate files.
+    pub fn of_parts(
+        name: &str,
+        parts: Vec<LooseEffect>,
+        stand: Stand,
+        rng: &mut Rng,
+        unported: &mut HashSet<u32>,
+    ) -> Self {
+        let mut e = Self::new(name, &empty_file(), 0, ([0.0; 3], [0.0; 4]), 0.0, rng, unported);
+        for p in parts {
+            let kind = if p.particles { PARTICLE_PART } else { PROCEDURE_PARTS[1] };
+            let part = EffectPart { kind, place: p.place, ..EffectPart::default() };
+            let shape = shape(&p.data, &part, 0.0, rng, unported);
+            e.parts.push(Part { timing: i64::from(p.from) - 1, place: p.place, shape });
+        }
+        e.stand_on(stand);
+        e
+    }
+
+    fn stand_on(&mut self, stand: Stand) {
+        for p in self.parts.iter_mut().filter(|p| self.scaled && matches!(p.place.target, 0 | 4)) {
+            let s = stand.scale;
+            match &mut p.shape {
+                Some(Shape::Sphere(x)) => x.scale = s,
+                Some(Shape::Flash(x)) => x.scale = s,
+                Some(Shape::Particles(x)) => x.scale_by(s),
+                Some(Shape::Ring(x)) => x.scale = s,
+                Some(Shape::Picture(x)) => x.scale = s,
+                _ => {}
+            }
+        }
+        self.stand = Some(stand);
+    }
+
+    /// Give the particles that use pictures of the effect's own their files, by number.
+    pub fn set_pictures(&mut self, file: impl Fn(u32) -> Picture) {
+        for p in &mut self.parts {
+            match &mut p.shape {
+                Some(Shape::Particles(e)) => {
+                    if let Some(n) = e.own_picture() {
+                        e.set_picture(file(n));
+                    }
+                }
+                Some(Shape::Picture(b)) => b.set_pictures((0..b.picture_count()).map(&file).collect()),
+                _ => {}
+            }
+        }
     }
 
     /// Move the effect's centre and turn it.
@@ -689,33 +1078,50 @@ impl Effect {
         view: V3,
         out: &mut Vec<EffectMesh>,
         sprites: &mut Vec<SpriteBatch>,
+        screen: &mut Vec<ScreenTint>,
     ) {
         // Parts are turned as the effect, half a turn about y.
-        let turned = half_turn_y(self.rot);
+        let color = if self.end > 0 { cut_color(self.frame as i32, self.end) } else { COLOR };
         for part in &mut self.parts {
-            if part.timing >= self.frame {
+            if part.timing >= i64::from(self.frame) {
                 continue;
             }
-            let Some(at) = place(self.centre, self.rot, part.place) else { continue };
+            let (at, turned) = match &self.stand {
+                Some(s) => s.place(part.place),
+                None => match place(self.centre, self.rot, part.place) {
+                    Some(at) => (at, half_turn_y(self.rot)),
+                    None => continue,
+                },
+            };
             match &mut part.shape {
                 Some(Shape::Sphere(s)) => {
                     s.pos = at;
-                    s.color = COLOR;
+                    s.color = color;
                     out.extend(s.draw(rng, view));
                 }
                 Some(Shape::Flash(f)) => {
                     f.pos = at;
-                    f.color = COLOR;
+                    f.color = color;
                     out.extend(f.draw(rng, view));
                 }
                 Some(Shape::Bolts(b)) => {
                     b.set_position(at);
-                    b.color = COLOR;
+                    b.color = color;
                     out.extend(b.draw(rng, view));
                 }
                 Some(Shape::Particles(p)) => {
                     p.place(at, turned);
+                    p.set_color(color);
                     sprites.extend(p.draw((&mut *rng, &mut *order), view, out));
+                }
+                Some(Shape::Picture(b)) => {
+                    b.color = color;
+                    sprites.extend(b.draw(at));
+                }
+                Some(Shape::Color(c)) => screen.extend(c.draw(color)),
+                Some(Shape::Ring(r)) => {
+                    (r.pos, r.color) = (at, color);
+                    out.extend(r.draw(view));
                 }
                 None => {}
             }
@@ -740,6 +1146,10 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
             }
         };
     }
+    if p.kind == PICTURE_PART {
+        let b = FrameBillboard::parse(d.get(p.offset as usize..).unwrap_or_default());
+        return b.inspect_err(|e| log::warn!("effect part: {e:#}")).ok().map(Shape::Picture);
+    }
     if !PROCEDURE_PARTS.contains(&p.kind) {
         unported.insert((u32::from(p.kind) + 1) << 16);
         return None;
@@ -759,6 +1169,11 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
     let params = at + record[1] as usize;
     if proc.kind == SPHERE {
         return SphereParams::parse(d, params).map(|s| Shape::Sphere(Sphere::new(s, alpha))).ok();
+    }
+    match proc.kind {
+        SCREEN_COLOR => return ScreenColor::parse(d, params).map(Shape::Color),
+        BANDED_RING => return Band3::parse(d, params).map(Shape::Ring),
+        _ => {}
     }
     match flash::parse(proc.kind, d, params) {
         Some(Ok(f)) => Some(Shape::Flash(FlashShape::new(f, rng))),
@@ -794,6 +1209,91 @@ fn place(centre: V3, rot: [f32; 4], p: PartPlace) -> Option<V3> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stand() -> Stand {
+        Stand {
+            middle: [100.0, -80.0, 400.0],
+            half: 90.0,
+            reach: 50.0,
+            rot: [0.0, 0.0, 0.0, 1.0],
+            points: vec![(1, [1.0, 2.0, 3.0])],
+            scale: 1.5,
+            sides: [
+                Side {
+                    middle: [0.0, -90.0, -400.0],
+                    front: -350.0,
+                    height: -120.0,
+                    top: -200.0,
+                    player: true,
+                },
+                Side {
+                    middle: [0.0, -90.0, 400.0],
+                    front: 350.0,
+                    height: -110.0,
+                    top: -190.0,
+                    player: false,
+                },
+            ],
+            eye: [100.0, -80.0, -600.0],
+            look: [0.0, 0.0, 1.0],
+            player: false,
+        }
+    }
+
+    #[test]
+    fn parts_go_around_their_unit() {
+        let s = stand();
+        let at =
+            |target, height, direction, radius| s.place(PartPlace { target, height, direction, radius }).0;
+        assert_eq!(at(0, 1, 8, 0), [100.0, -80.0, 400.0]);
+        // On the ground, and over it by the radius.
+        assert_eq!(at(0, 5, 8, 0), [100.0, -1.0, 400.0]);
+        assert_eq!(at(0, 5, 8, 300), [100.0, -300.0, 400.0]);
+        // Half its height up; toward the camera by the larger of its reach and half its height.
+        assert_eq!(at(0, 2, 8, 0), [100.0, -170.0, 400.0]);
+        assert_eq!(at(0, 1, 9, 0), [100.0, -80.0, 310.0]);
+        assert_eq!(at(0, 1, 0, 0), [100.0, -80.0, 450.0]);
+        // A point of its body, or its middle when that is not known.
+        assert_eq!((at(4, 1, 0, 0), at(4, 7, 0, 0)), ([1.0, 2.0, 3.0], [100.0, -80.0, 400.0]));
+        // The sides' fronts and middles, and the stage.
+        assert_eq!((at(1, 0, 8, 0), at(2, 3, 10, 0)), ([0.0, 0.0, -350.0], [0.0, -190.0, 400.0]));
+        assert!((at(2, 0, 0, 0)[2] + 150.0).abs() < 0.01);
+        assert_eq!(at(3, 5, 8, 0), [0.0, -1.0, 0.0]);
+    }
+
+    #[test]
+    fn sizes_and_colours_follow_the_unit_and_the_cut() {
+        assert_eq!(unit_scale(0x102, 10.0, 10.0, 1.0), 3.0);
+        assert_eq!((unit_scale(1, 1.0, 1.0, 1.0), unit_scale(1, 900.0, 900.0, 1.0)), (0.8, 2.0));
+        assert_eq!((cut_color(0, 40), cut_color(37, 40), cut_color(40, 40)), (COLOR, 0x4080_8080, 0x80_8080));
+    }
+
+    #[test]
+    fn a_screen_colour_fades_in_and_out() {
+        let fades = Fades { fade_in: 4, fade_out: 4 };
+        let mut c = ScreenColor { life: 10, fades, color: 0x8011_2233, blend: 0x44, frame: 0 };
+        let alphas: Vec<u32> = std::iter::from_fn(|| c.draw(COLOR)).map(|t| t.1 >> 24).collect();
+        assert_eq!(alphas, [0, 32, 64, 96, 128, 128, 128, 96, 64, 32, 0]);
+    }
+
+    #[test]
+    fn a_banded_ring_grows_across_the_view() {
+        let mut d = vec![0u8; 0x5C];
+        let mut put = |o: usize, v: u32| d[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        for (o, v) in [(0x30, 50.0f32), (0x34, 10.0), (0x38, 1.0), (0x44, 5.0), (0x4C, 5.0), (0x54, 5.0)] {
+            put(o, v.to_bits());
+        }
+        for (o, v) in [(0x24, 9), (0x3C, 8), (0x40, 2), (0x50, 0x80FF_FFFF)] {
+            put(o, v);
+        }
+        let mut r = Band3::parse(&d, 0).unwrap();
+        let m = r.draw([0.0, 0.0, 1.0]).unwrap();
+        assert_eq!((m.material, m.positions.len(), m.indices.len()), (2, 36, 8 * 18));
+        let far = |m: &EffectMesh, i: usize| m.positions[i].iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((far(&m, 0) - 60.0).abs() < 0.01 && (far(&m, 3) - 75.0).abs() < 0.01);
+        assert!(m.positions.iter().all(|p| p[2].abs() < 1e-4));
+        assert!((far(&r.draw([0.0, 0.0, 1.0]).unwrap(), 0) - 70.0).abs() < 0.01);
+    }
 
     #[test]
     fn bolts_strike_from_their_offset_down_to_the_part() {

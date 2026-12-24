@@ -3,6 +3,7 @@
 //! is won or left, and back to the field.
 
 use crate::battle_camera::{BattleCamera, Seen};
+use crate::battle_effects::{ARRIVAL, Playground};
 use crate::battle_flow::{self, Event, Fight};
 use crate::battle_menu;
 use crate::battle_panel::{self, Gauge};
@@ -131,7 +132,7 @@ const STAGE_FADE_IN: u16 = 15;
 const STAGE_CAMERA: [f32; 3] = [0.0, -100.0, -600.0];
 const STAGE_FOVY: f32 = 0.698_131_7;
 /// The battle's sky table (rows by the stage area's sky index), and the alpha and colour share each row is shown
-/// with (rows 0 to 79; the original reads past the table for higher rows).
+/// with (rows 0 to 79, then the usual stage's).
 const BATTLE_SKY: (&str, &str) = ("f_bin", "dds3data/fld/f/bin/BATTLEBG.SKY.bytes");
 #[rustfmt::skip]
 const BATTLE_SKY_ALPHA: [(i32, i32); 81] = [
@@ -201,6 +202,8 @@ struct Battle {
     stage_camera: Option<i32>,
     start_camera: bool,
     tint: Tint,
+    /// The effects playing on units.
+    playground: Playground,
     /// Who strikes first (battle state bits), and the turns once both sides stand.
     start_state: u32,
     fight: Option<Fight>,
@@ -301,6 +304,8 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
     let over = fight(ctx, &mut b);
     if b.phase >= 1 {
         camera(ctx, &mut b);
+        let forms = b.fight.as_ref().map_or_else(|| b.forms.clone(), |f| standing(&b.forms, f));
+        b.playground.tick(ctx, &forms);
         fade_units(ctx, &mut b);
     }
     place_numbers(ctx, &mut b);
@@ -311,6 +316,9 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
         && crate::level_up::waits(ctx.global());
     let lost = over && b.lost;
     b.leaving = leveling || lost;
+    if over {
+        b.playground.clear(ctx);
+    }
     if let Some(d) = s.data_mut(id).and_then(|d| d.downcast_mut::<Battle>()) {
         *d = b;
     }
@@ -392,7 +400,7 @@ const POINT_TOP: u8 = 2;
 const POINT_NUMBERS: u8 = 10;
 
 /// Point `kind` of a unit's body, if its model has it.
-fn point<C: EventHost>(ctx: &mut C, form: &Form, kind: u8) -> Option<[f32; 3]> {
+pub(crate) fn point<C: EventHost>(ctx: &mut C, form: &Form, kind: u8) -> Option<[f32; 3]> {
     let &(.., bone, at) = crate::mark_points::POINTS.iter().find(|m| (m.0, m.1) == (form.demon, kind))?;
     let id = form.unit?;
     let (scene, view) = ctx.scene_view();
@@ -739,6 +747,8 @@ const HERO_FLAGS: u32 = 7;
 /// Unit flags: in the stock, in the battle.
 const IN_STOCK: u32 = 1;
 const IN_BATTLE: u32 = 2;
+/// The sound of an enemy's arrival.
+const ARRIVAL_SOUND: i32 = 0x10001;
 /// The most macca the party carries.
 pub(crate) const MOST_MACCA: i32 = 9_999_999;
 
@@ -931,6 +941,11 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 }
             }
             Event::EncounterReset => crate::encounter::reset(ctx.global()),
+            Event::Effect { what, place, ticks, user, on_enemies } => {
+                // Where the turns have put everyone.
+                let forms = standing(&b.forms, f);
+                b.playground.start(ctx, &forms, what, (place, ticks), (user, on_enemies));
+            }
             Event::Joins(demon) => {
                 let g = ctx.global();
                 if crate::party::add_demon(g, demon.into(), false).is_some() {
@@ -1005,6 +1020,15 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
             && !ctx.global().flag(GOES_ON_FLAG);
     log::info!("battle: over{}", if b.lost { ": game over" } else { ", back to the field" });
     true
+}
+
+/// The forms where the turns have put them.
+fn standing(forms: &[Form], f: &Fight) -> Vec<Form> {
+    let mut out = forms.to_vec();
+    for (o, now) in out.iter_mut().zip(&f.forms).filter(|(o, _)| o.used && !o.gone) {
+        (o.pos, o.rot) = (now.pos, now.rot);
+    }
+    out
 }
 
 /// The party's units as the battle leaves them.
@@ -1324,13 +1348,17 @@ fn intro<C: EventHost>(ctx: &mut C, b: &mut Battle) {
                 }
                 b.intro = Some(Intro::Party);
             } else if b.intro_ticks.is_multiple_of(LET_IN_EVERY) {
-                match b.forms.iter_mut().find(|f| f.used && f.enemy && f.held) {
-                    Some(f) => {
+                let next = b.forms.iter().position(|f| f.used && f.enemy && f.held);
+                match next {
+                    Some(place) => {
+                        let f = &mut b.forms[place];
                         f.held = false;
-                        log::debug!(
-                            "battle: demon {} comes in (its hit effect and sound are not ported)",
-                            f.demon
-                        );
+                        log::debug!("battle: demon {} comes in", f.demon);
+                        let (sounds, backend) = ctx.sounds();
+                        sounds.play_effect(backend, ARRIVAL_SOUND);
+                        let forms = b.forms.clone();
+                        let what = battle_flow::Effect::Own(ARRIVAL);
+                        b.playground.start(ctx, &forms, what, (place, 0), (place, true));
                     }
                     None => b.intro = Some(Intro::Party),
                 }
@@ -1366,7 +1394,7 @@ fn mark(demon: u16) -> Option<(&'static str, [f32; 3])> {
 }
 
 /// A unit's middle: its centre turned with it (the other way round, as the original turns it).
-fn middle(pos: [f32; 3], [x, y, z, w]: [f32; 4], c: [f32; 4]) -> [f32; 3] {
+pub(crate) fn middle(pos: [f32; 3], [x, y, z, w]: [f32; 4], c: [f32; 4]) -> [f32; 3] {
     [
         pos[0]
             + c[0] * (1.0 - 2.0 * (y * y + z * z))
@@ -1476,13 +1504,11 @@ fn battle_sky<C: EventHost>(ctx: &mut C, row: i32) {
     else {
         return log::error!("battle sky {row} is missing");
     };
-    let Some(&(alpha, share)) =
-        usize::try_from(row).ok().filter(|&r| r < SKY_ALPHA_ROWS).and_then(|r| BATTLE_SKY_ALPHA.get(r))
-    else {
-        return log::warn!(
-            "battle sky row {row}: the rows past the alpha table are not settled; the stage keeps its light"
-        );
-    };
+    // The usual stage's row stands past the others: its alpha is the table's last.
+    let (alpha, share) = usize::try_from(row)
+        .ok()
+        .filter(|&r| r < SKY_ALPHA_ROWS)
+        .map_or(BATTLE_SKY_ALPHA[SKY_ALPHA_ROWS], |r| BATTLE_SKY_ALPHA[r]);
     let scene = ctx.scene();
     scene.set_battle_sky(
         sky.filter as usize,

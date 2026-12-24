@@ -14,6 +14,12 @@ pub const SPHERE: u32 = 15;
 pub const RING: u32 = 16;
 pub const PIPE: u32 = 17;
 pub const GROWING_RING: u32 = 19;
+/// Kinds more: a disc of wedges across the view, a sphere fading in and out by set times, a sphere of strips moving out,
+/// and a ring fading by set times.
+pub const DISC: u32 = 18;
+pub const FADING_SPHERE: u32 = 64;
+pub const FLYING_SPHERE: u32 = 66;
+pub const FADING_RING: u32 = 67;
 /// A strip's colour when it starts, and the shape's own colour and scale when made.
 const STRIP_COLOR: u32 = 0x8080_8080;
 const SHAPE_COLOR: u32 = 0x8080_8080;
@@ -21,6 +27,9 @@ const SHAPE_SCALE: f32 = 1.0;
 /// Points per strip, and the triangles of a strip in the two point orders the shapes use.
 const POINTS: usize = 5;
 const FAN: [u32; 9] = [0, 3, 2, 0, 1, 3, 1, 4, 3];
+const WEDGE: [u32; 3] = [0, 1, 2];
+/// Where the ways across the view are turned from.
+const DOWN: V3 = [0.0, 1.0, 0.0];
 const COLUMN: [u32; 12] = [0, 2, 1, 0, 3, 2, 4, 1, 2, 4, 2, 3];
 /// Where the first strip stands on the circle.
 const FIRST_TURN: f32 = -std::f32::consts::FRAC_PI_2;
@@ -155,9 +164,119 @@ impl SphereParams {
 
 /// When a pipe or growing ring strip fades in and out (ticks; 0: not at all).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Fades {
-    fade_in: i32,
-    fade_out: i32,
+pub struct Fades {
+    pub fade_in: i32,
+    pub fade_out: i32,
+}
+
+/// A disc: wedges side by side across the view, growing to `radius` over `grow_time` ticks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DiscParams {
+    strips: Strips,
+    grow_time: i32,
+    color_in: u32,
+    color_out: u32,
+    radius: f32,
+    blend: u32,
+}
+
+impl DiscParams {
+    fn parse(d: &[u8], at: usize) -> Result<Self> {
+        let mut f = Fields { d, at };
+        f.pos()?;
+        let (number, repeat, life) = (f.u32()?, f.byte()? != 0, f.i32()?);
+        Ok(Self {
+            strips: Strips { number, repeat, life, interval: 1 },
+            grow_time: f.i32()?,
+            color_in: f.u32()?,
+            color_out: f.u32()?,
+            radius: f.f32()?,
+            blend: f.u32()?,
+        })
+    }
+}
+
+/// A sphere of strips each at a random way across the view, moving out ever faster or slower.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FlyingParams {
+    strips: Strips,
+    fades: Fades,
+    color_in: u32,
+    color_out: u32,
+    width: f32,
+    width_r: f32,
+    radius: f32,
+    turn: f32,
+    moved: f32,
+    speed: f32,
+    gain: f32,
+    blend: u32,
+}
+
+impl FlyingParams {
+    fn parse(d: &[u8], at: usize) -> Result<Self> {
+        let mut f = Fields { d, at };
+        f.pos()?;
+        let (number, repeat, life, interval) = (f.u32()?, f.byte()? != 0, f.i32()?, f.u32()?);
+        Ok(Self {
+            strips: Strips { number, repeat, life, interval },
+            fades: Fades { fade_in: f.i32()?, fade_out: f.i32()? },
+            color_in: f.u32()?,
+            color_out: f.u32()?,
+            width: f.f32()?,
+            width_r: f.f32()?,
+            radius: f.f32()?,
+            turn: f.f32()?,
+            moved: f.f32()?,
+            speed: f.f32()?,
+            gain: f.f32()?,
+            blend: f.u32()?,
+        })
+    }
+}
+
+/// The sphere (kind 64) and ring (kind 67) whose strips fade by set times: as the plain ones, with those times.
+fn fading_sphere(d: &[u8], at: usize) -> Result<Flash> {
+    let mut f = Fields { d, at };
+    f.pos()?;
+    let (number, repeat, life) = (f.u32()?, f.byte()? != 0, f.i32()?);
+    let (grow_time, interval) = (f.i32()?, f.u32()?);
+    f.u32()?;
+    let fades = Fades { fade_in: f.i32()?, fade_out: f.i32()? };
+    let p = SphereParams {
+        strips: Strips { number, repeat, life, interval },
+        grow_time,
+        color_in: f.u32()?,
+        color_out: f.u32()?,
+        width_in: f.f32()?,
+        width_out: f.f32()?,
+        radius: f.f32()?,
+        turn: f.f32()?,
+        blend: f.u32()?,
+    };
+    Ok(Flash::FadingSphere { p, fades })
+}
+
+fn fading_ring(d: &[u8], at: usize) -> Result<Flash> {
+    let mut f = Fields { d, at };
+    f.pos()?;
+    let (number, repeat, life) = (f.u32()?, f.byte()? != 0, f.i32()?);
+    let (grow_time, interval) = (f.i32()?, f.u32()?);
+    let fades = Fades { fade_in: f.i32()?, fade_out: f.i32()? };
+    let p = RingParams {
+        strips: Strips { number, repeat, life, interval },
+        grow_time,
+        color_in: f.u32()?,
+        color_out: f.u32()?,
+        width_in: f.f32()?,
+        width_out: f.f32()?,
+        radius: f.f32()?,
+        length: f.f32()?,
+        spread: f.f32()?,
+        turn: f.f32()?,
+        blend: f.u32()?,
+    };
+    Ok(Flash::FadingRing { p, fades })
 }
 
 /// A pipe: strips around a circle that rise by `rise` each tick.
@@ -275,7 +394,7 @@ fn restart(strip: &mut Strip, s: &Strips, rng: &mut Rng) {
 }
 
 /// How much of a strip shows at its age: rising over `fade_in` ticks, falling over the last `fade_out`.
-fn fade_rate(frame: i32, life: i32, f: Fades) -> f32 {
+pub fn fade_rate(frame: i32, life: i32, f: Fades) -> f32 {
     if frame < f.fade_in && f.fade_in != 0 {
         frame as f32 / f.fade_in as f32
     } else if f.fade_out < life - frame || f.fade_out == 0 {
@@ -283,6 +402,15 @@ fn fade_rate(frame: i32, life: i32, f: Fades) -> f32 {
     } else {
         (life - frame) as f32 / f.fade_out as f32
     }
+}
+
+/// How much of a strip shows: by its fades, or rising to the middle of its life and falling after.
+fn rate(frame: i32, life: i32, fades: Option<Fades>) -> f32 {
+    if let Some(f) = fades {
+        return fade_rate(frame, life, f);
+    }
+    let half = life >> 1;
+    (if half <= frame { life - frame } else { frame }) as f32 / half as f32
 }
 
 /// The way out from the centre at `turn`, and the way a strip leans out by `spread`.
@@ -309,10 +437,15 @@ struct Points {
 
 impl Points {
     fn mesh(self, pos: V3, scale: f32, blend: u32, order: &[u32]) -> Option<EffectMesh> {
+        self.mesh_of(pos, scale, blend, POINTS, order)
+    }
+
+    /// The same with shapes of `points` points each.
+    fn mesh_of(self, pos: V3, scale: f32, blend: u32, points: usize, order: &[u32]) -> Option<EffectMesh> {
         if self.positions.is_empty() {
             return None;
         }
-        let strips = self.positions.len() / POINTS;
+        let strips = self.positions.len() / points;
         let tint = channels(SHAPE_COLOR).map(|c| c / 128.0);
         Some(EffectMesh {
             material: blend as u16,
@@ -331,7 +464,7 @@ impl Points {
                 })
                 .collect(),
             indices: (0..strips as u32)
-                .flat_map(|s| order.iter().map(move |i| s * POINTS as u32 + i))
+                .flat_map(|s| order.iter().map(move |i| s * points as u32 + i))
                 .collect(),
         })
     }
@@ -348,6 +481,10 @@ pub enum Flash {
     Ring(RingParams),
     Pipe(PipeParams),
     GrowingRing { p: GrowingRingParams, frame: i32 },
+    Disc(DiscParams),
+    FadingSphere { p: SphereParams, fades: Fades },
+    Flying(FlyingParams),
+    FadingRing { p: RingParams, fades: Fades },
 }
 
 /// A shape with its strips, placed at `pos`.
@@ -357,14 +494,16 @@ pub struct FlashShape {
     strips: Vec<Strip>,
     pub pos: V3,
     pub color: u32,
-    scale: f32,
+    pub scale: f32,
 }
 
 impl FlashShape {
     pub fn new(mut shape: Flash, rng: &mut Rng) -> Self {
         let s = match &mut shape {
-            Flash::Sphere(p) => &mut p.strips,
-            Flash::Ring(p) => &mut p.strips,
+            Flash::Sphere(p) | Flash::FadingSphere { p, .. } => &mut p.strips,
+            Flash::Ring(p) | Flash::FadingRing { p, .. } => &mut p.strips,
+            Flash::Disc(p) => &mut p.strips,
+            Flash::Flying(p) => &mut p.strips,
             Flash::Pipe(p) => &mut p.strips,
             Flash::GrowingRing { p, .. } => &mut p.strips,
         };
@@ -375,22 +514,115 @@ impl FlashShape {
     /// One tick: the strips age, and those alive are drawn. `view`: from the camera to what it looks at.
     pub fn draw(&mut self, rng: &mut Rng, view: V3) -> Option<EffectMesh> {
         match self.shape.clone() {
-            Flash::Sphere(p) => self.draw_sphere(&p, view, rng),
-            Flash::Ring(p) => self.draw_ring(&p, rng),
+            Flash::Sphere(p) => self.draw_sphere(&p, None, view, rng),
+            Flash::FadingSphere { p, fades } => self.draw_sphere(&p, Some(fades), view, rng),
+            Flash::Disc(p) => self.draw_disc(&p, view),
+            Flash::Flying(p) => self.draw_flying(&p, view, rng),
+            Flash::Ring(p) => self.draw_ring(&p, None, rng),
+            Flash::FadingRing { p, fades } => self.draw_ring(&p, Some(fades), rng),
             Flash::Pipe(p) => self.draw_pipe(&p, rng),
             Flash::GrowingRing { p, frame } => self.draw_growing_ring(&p, frame, rng),
         }
     }
 
-    fn draw_sphere(&mut self, p: &SphereParams, view: V3, rng: &mut Rng) -> Option<EffectMesh> {
+    /// Wedges side by side about the view, each as old as the disc.
+    fn draw_disc(&mut self, p: &DiscParams, view: V3) -> Option<EffectMesh> {
+        let s = &p.strips;
+        let view = normalized(view);
+        let out_way = cross(DOWN, view);
+        let step = FULL_TURN / s.number as f32;
+        let mut out = Points::default();
+        for (n, strip) in self.strips.iter_mut().enumerate() {
+            let frame = strip.frame;
+            if frame == 0 {
+                strip.length = if p.grow_time == 0 { p.radius } else { 0.0 };
+                strip.color = STRIP_COLOR;
+            } else if frame < s.life {
+                let grown = frame as f32 * p.radius / p.grow_time as f32;
+                strip.length = if p.grow_time == 0 || p.radius < grown { p.radius } else { grown };
+                let angle = n as f32 * step;
+                let edge = |a| scaled(turn_about(a, view, out_way), strip.length);
+                out.positions.extend([edge(angle), edge(angle + step), [0.0; 3]]);
+                let half = s.life >> 1;
+                let t = if half <= frame { s.life - frame } else { frame };
+                let color = color_blend(0, strip.color, t as f32 / half as f32);
+                let color = color_multiply(color, self.color);
+                let edge = color_multiply(p.color_out & RGB, color);
+                out.colors.extend([edge, edge, color_multiply(p.color_in | INNER_ODD, color)]);
+            } else if s.repeat {
+                strip.frame = 0;
+            }
+            strip.frame += 1;
+        }
+        out.mesh_of(self.pos, self.scale, p.blend, WEDGE.len(), &WEDGE)
+    }
+
+    fn draw_flying(&mut self, p: &FlyingParams, view: V3, rng: &mut Rng) -> Option<EffectMesh> {
+        let s = &p.strips;
+        let mut out = Points::default();
+        for strip in &mut self.strips {
+            let frame = strip.frame;
+            if frame > s.life || (frame == s.life && !s.repeat) {
+                // Past its life it stays as it is.
+                strip.frame += i32::from(frame == s.life);
+                continue;
+            }
+            if frame == s.life {
+                restart(strip, s, rng);
+                continue;
+            }
+            if frame == 0 {
+                strip.length_max = rng.next_f32() * FULL_TURN;
+                strip.length = (rng.next_f32() * SPHERE_REACH[0] + SPHERE_REACH[1]) * p.radius;
+                strip.width_in = (rng.next_f32() * p.width_r + (1.0 - p.width_r)) * p.width;
+                strip.turn = plus_minus(rng) * p.turn;
+                (strip.rise, strip.spread) = (p.moved, p.speed);
+                strip.color = STRIP_COLOR;
+            } else if frame > 0 {
+                strip.rise += strip.spread;
+                strip.spread *= p.gain;
+                strip.length_max += strip.turn;
+                strip.way = turn_about(strip.length_max, view, normalized(cross(DOWN, view)));
+                let side = scaled(normalized(cross(strip.way, view)), strip.width_in);
+                let middle = scaled(strip.way, strip.rise);
+                out.positions.extend([
+                    scaled(strip.way, strip.length + strip.rise),
+                    add(middle, side),
+                    middle,
+                    sub(middle, side),
+                    scaled(strip.way, strip.rise - strip.length),
+                ]);
+                let color = color_blend(0, strip.color, fade_rate(frame, s.life, p.fades));
+                let color = color_multiply(color, self.color);
+                let (outer, inner) = (p.color_out & RGB, p.color_in & RGB);
+                let m = |c| color_multiply(c, color);
+                let edge = m(outer | PIPE_ALPHA);
+                out.colors.extend([edge, m(outer), m(inner | PIPE_ALPHA), m(outer), edge]);
+            }
+            strip.frame += 1;
+        }
+        out.mesh(self.pos, self.scale, p.blend, &COLUMN)
+    }
+
+    fn draw_sphere(
+        &mut self,
+        p: &SphereParams,
+        fades: Option<Fades>,
+        view: V3,
+        rng: &mut Rng,
+    ) -> Option<EffectMesh> {
         let s = &p.strips;
         let mut out = Points::default();
         for (n, strip) in self.strips.iter_mut().enumerate() {
             let frame = strip.frame;
             if frame == 0 {
                 // A random way across the view, a random reach and width, and a random turn.
-                let r = [plus_minus(rng), plus_minus(rng), plus_minus(rng)];
-                strip.way = normalized(cross(r, view));
+                if fades.is_some() {
+                    strip.rise = rng.next_f32() * FULL_TURN;
+                } else {
+                    let r = [plus_minus(rng), plus_minus(rng), plus_minus(rng)];
+                    strip.way = normalized(cross(r, view));
+                }
                 strip.length_max = (rng.next_f32() * SPHERE_REACH[0] + SPHERE_REACH[1]) * p.radius;
                 let k = (rng.next_f32() * SPHERE_WIDTH[0] + SPHERE_WIDTH[1]) * SPHERE_WIDTH[2];
                 (strip.width_in, strip.width_out) = (k * p.width_in, k * p.width_out);
@@ -401,7 +633,13 @@ impl FlashShape {
                 if frame > 0 {
                     let grown = frame as f32 * p.radius / p.grow_time as f32;
                     strip.length = if p.grow_time == 0 || p.radius < grown { p.radius } else { grown };
-                    strip.way = turn_about(strip.turn, view, strip.way);
+                    if fades.is_some() {
+                        // Its angle from straight across is kept, and follows the view.
+                        strip.rise += strip.turn;
+                        strip.way = turn_about(strip.rise, view, normalized(cross(DOWN, view)));
+                    } else {
+                        strip.way = turn_about(strip.turn, view, strip.way);
+                    }
                     // Widths grow with the reach against the strip's own (the radius may pass it).
                     let share = strip.length / strip.length_max;
                     let side = normalized(cross(strip.way, view));
@@ -415,9 +653,7 @@ impl FlashShape {
                         [0.0; 3],
                         scaled(inner, -1.0),
                     ]);
-                    let half = s.life >> 1;
-                    let t = if half <= frame { s.life - frame } else { frame };
-                    let color = color_blend(0, strip.color, t as f32 / half as f32);
+                    let color = color_blend(0, strip.color, rate(frame, s.life, fades));
                     let color = color_multiply(color, self.color);
                     out.colors.extend(ring_colors(n, color, p.color_in, p.color_out));
                 }
@@ -429,7 +665,7 @@ impl FlashShape {
         out.mesh(self.pos, self.scale, p.blend, &FAN)
     }
 
-    fn draw_ring(&mut self, p: &RingParams, rng: &mut Rng) -> Option<EffectMesh> {
+    fn draw_ring(&mut self, p: &RingParams, fades: Option<Fades>, rng: &mut Rng) -> Option<EffectMesh> {
         let s = &p.strips;
         let mut out = Points::default();
         for (n, strip) in self.strips.iter_mut().enumerate() {
@@ -457,9 +693,7 @@ impl FlashShape {
                         base,
                         sub(base, inner),
                     ]);
-                    let half = s.life >> 1;
-                    let t = if half <= frame { s.life - frame } else { frame };
-                    let color = color_blend(0, strip.color, t as f32 / half as f32);
+                    let color = color_blend(0, strip.color, rate(frame, s.life, fades));
                     let color = color_multiply(color, self.color);
                     out.colors.extend(ring_colors(n, color, p.color_in, p.color_out));
                 }
@@ -566,6 +800,10 @@ pub fn parse(kind: u32, d: &[u8], at: usize) -> Option<Result<Flash>> {
         RING => RingParams::parse(d, at).map(Flash::Ring),
         PIPE => PipeParams::parse(d, at).map(Flash::Pipe),
         GROWING_RING => GrowingRingParams::parse(d, at).map(|p| Flash::GrowingRing { p, frame: 0 }),
+        DISC => DiscParams::parse(d, at).map(Flash::Disc),
+        FADING_SPHERE => fading_sphere(d, at),
+        FLYING_SPHERE => FlyingParams::parse(d, at).map(Flash::Flying),
+        FADING_RING => fading_ring(d, at),
         _ => return None,
     })
 }
@@ -573,6 +811,49 @@ pub fn parse(kind: u32, d: &[u8], at: usize) -> Option<Result<Flash>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settings with their position first, then these words (floats as bits).
+    fn settings(words: &[u32]) -> Vec<u8> {
+        [0; 4].iter().chain(words).flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn drawn(kind: u32, words: &[u32], ticks: usize) -> Option<EffectMesh> {
+        let mut rng = Rng::seeded(3);
+        let shape = parse(kind, &settings(words), 0).unwrap().unwrap();
+        let mut f = FlashShape::new(shape, &mut rng);
+        (0..ticks).map(|_| f.draw(&mut rng, [0.0, 0.0, 1.0])).last().unwrap()
+    }
+
+    fn far(m: &EffectMesh) -> f32 {
+        m.positions.iter().map(|p| p.iter().map(|v| v * v).sum::<f32>().sqrt()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn a_disc_is_whole_and_grows() {
+        let f = f32::to_bits;
+        // Eight wedges, 20 ticks, grown to 100 in 10.
+        let words = [8, 0, 20, 10, 0xFF_FFFF, 0xFF, f(100.0), 2];
+        let m = drawn(DISC, &words, 6).unwrap();
+        assert_eq!((m.material, m.positions.len(), m.indices.len()), (2, 24, 24));
+        assert!((far(&m) - 50.0).abs() < 0.1);
+        assert!(m.positions.iter().all(|p| p[2].abs() < 1e-3));
+        assert!(drawn(DISC, &words, 22).is_none());
+    }
+
+    #[test]
+    fn strips_that_fade_by_set_times_and_those_that_fly_out() {
+        let f = f32::to_bits;
+        let sphere = [6, 0, 30, 5, 1, 0, 4, 4, 0xFF, 0xFF, f(2.0), f(4.0), f(90.0), f(0.0), 2];
+        let m = drawn(FADING_SPHERE, &sphere, 20).unwrap();
+        assert_eq!(m.positions.len(), 30);
+        assert!((far(&m) - 90.0).abs() < 1.0);
+        let ring = [6, 0, 30, 5, 1, 4, 4, 0xFF, 0xFF, f(2.0), f(4.0), f(50.0), f(20.0), f(0.0), f(0.0), 2];
+        assert_eq!(drawn(FADING_RING, &ring, 20).unwrap().positions.len(), 30);
+        let flying =
+            [6, 0, 30, 1, 4, 4, 0xFF, 0xFF, f(3.0), f(0.0), f(10.0), f(0.0), f(5.0), f(2.0), f(1.0), 2];
+        let reach = |n| far(&drawn(FLYING_SPHERE, &flying, n).unwrap());
+        assert!((reach(12) - reach(2) - 20.0).abs() < 0.1);
+    }
 
     const VIEW: V3 = [0.0, 0.0, 1.0];
 
