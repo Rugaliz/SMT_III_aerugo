@@ -12,10 +12,17 @@ pub const TALK: u16 = 0x8004;
 /// Tabs: commands, talk, items, summon, dismiss, retreat.
 pub const TABS: usize = 6;
 pub const ITEM_TAB: usize = 2;
-const SUMMON_TAB: usize = 3;
+pub const SUMMON_TAB: usize = 3;
 /// Rows shown at once per tab (the summon tab shows two, or three once grown).
 const ROWS: [usize; TABS] = [4, 4, 4, 3, 4, 4];
 const SUMMON_ROWS: usize = 2;
+/// Ticks the menu waits while its summon tab grows.
+const GROWS: u8 = 10;
+/// The menu's animation: its usual tabs, the summon tab, that tab growing, and grown.
+const LOOK_USUAL: i32 = 1;
+const LOOK_SUMMON: i32 = 2;
+const LOOK_GROWS: i32 = 3;
+const LOOK_GROWN: i32 = 4;
 /// The plain Talk entry's skill number.
 const TALK_SKILL: i32 = 0x180;
 
@@ -57,21 +64,31 @@ pub struct Menu {
     pub stat: u8,
     /// Ticks until the chosen sound plays (the pass shortcut plays it again a tick later).
     pub wait_se: u8,
+    /// The summon tab shows a row more, and the ticks it still grows; the number of the menu's animation.
+    pub grown: bool,
+    growing: u8,
+    pub look: i32,
     shown: String,
 }
 
 impl Menu {
-    /// The menu of the hero (`hero`) or a demon: Attack, its skills (with the reason each is refused) and Pass, Talk
-    /// and items for the hero, Dismiss for demons, and Retreat (refused when the battle can't be left). Skills for talking,
-    /// summons are not listed yet.
-    pub fn new(hero: bool, skills: Vec<(u16, u8)>, items: Vec<(u16, u8)>, can_escape: bool) -> Self {
+    /// The menu of the hero (`hero`) or a demon: Attack, its skills (with the reason each is refused) and Pass; Talk,
+    /// items and the stock's units for the hero, Dismiss for demons; and Retreat (refused when the battle can't be left).
+    /// Skills for talking are not listed yet.
+    pub fn new(
+        hero: bool,
+        skills: Vec<(u16, u8)>,
+        items: Vec<(u16, u8)>,
+        stock: Vec<(u16, u8)>,
+        can_escape: bool,
+    ) -> Self {
         let mut lists: [Vec<(u16, u8)>; TABS] = Default::default();
         lists[0] = std::iter::once((ATTACK, 0)).chain(skills).chain([(PASS, 0)]).collect();
         let escape = (ESCAPE, if can_escape { 0 } else { 1 });
         if hero {
             lists[1] = vec![(TALK, 0)];
             lists[ITEM_TAB] = items;
-            log::debug!("battle menu: summons are not listed (not ported)");
+            lists[SUMMON_TAB] = stock;
         } else {
             lists[4] = vec![(DISMISS, 0)];
         }
@@ -83,16 +100,19 @@ impl Menu {
             top: [0; TABS],
             stat: OPENING,
             wait_se: 0,
+            grown: false,
+            growing: 0,
+            look: 0,
             shown: String::new(),
         }
     }
 
     pub fn rows(&self, t: usize) -> usize {
-        if t == SUMMON_TAB { SUMMON_ROWS } else { ROWS[t] }
+        if t == SUMMON_TAB && !self.grown { SUMMON_ROWS } else { ROWS[t] }
     }
 
     /// The chosen command and its value: attack (0, 0), retreat (2, 0), pass (3, 0), dismiss (7, 0), talk (4, 0x180),
-    /// a skill (1, skill), an item (5, item).
+    /// a skill (1, skill), an item (5, item), a unit of the stock (6, unit).
     pub fn command(&self) -> (i32, i32) {
         let Some(&(e, _)) = self.lists[self.tab].get(self.cursor[self.tab]) else { return (0, 0) };
         match e {
@@ -102,6 +122,7 @@ impl Menu {
             DISMISS => (7, 0),
             TALK => (4, TALK_SKILL),
             item if self.tab == ITEM_TAB => (5, i32::from(item)),
+            unit if self.tab == SUMMON_TAB => (6, i32::from(unit)),
             skill => (if self.tab == 1 { 4 } else { 1 }, i32::from(skill)),
         }
     }
@@ -145,6 +166,7 @@ impl Menu {
                 DISMISS => "Dismiss".to_string(),
                 TALK => "Talk".to_string(),
                 s if self.tab == ITEM_TAB => format!("item {s}"),
+                s if self.tab == SUMMON_TAB => format!("unit {s}"),
                 s => format!("skill {s:#x}"),
             };
             if off != 0 { format!("({name})") } else { name }
@@ -168,6 +190,17 @@ impl Menu {
         let rep = |b| pad(b, 0, Check::Repeat);
         let t = self.tab;
         let n = self.lists[t].len();
+        // The summon tab grows by a row as the cursor would leave its two, with confirm or cancel pressed as well.
+        if t == SUMMON_TAB && !self.grown && (trig(PAD_CONFIRM) || trig(PAD_CANCEL)) {
+            let below = self.cursor[t].wrapping_sub(self.top[t]);
+            if rep(PAD_UP) && below == 0 || rep(PAD_DOWN) && below == 1 {
+                (self.grown, self.growing, self.look) = (true, GROWS, LOOK_GROWS);
+            }
+        }
+        if self.growing > 0 {
+            self.growing -= 1;
+            return;
+        }
         let rows = self.rows(t);
         // Up and down.
         if n > 1 {
@@ -225,6 +258,13 @@ impl Menu {
             self.tab = u;
             se.push(SE_MOVE);
         }
+        if self.tab != t {
+            if self.tab == SUMMON_TAB {
+                self.look = if self.grown { LOOK_GROWN } else { LOOK_SUMMON };
+            } else if t == SUMMON_TAB {
+                self.look = LOOK_USUAL;
+            }
+        }
         // Choose, go back, or pass at once.
         if rep(PAD_CONFIRM) {
             if !self.refused() {
@@ -234,6 +274,9 @@ impl Menu {
             }
         } else if trig(PAD_CANCEL) {
             if (self.tab, self.cursor[0], self.top[0]) != (0, 0, 0) {
+                if self.tab == SUMMON_TAB {
+                    self.look = LOOK_USUAL;
+                }
                 (self.tab, self.cursor[0], self.top[0]) = (0, 0, 0);
                 se.push(SE_BACK);
             }
@@ -354,7 +397,7 @@ mod tests {
 
     #[test]
     fn menu_moves_wraps_and_chooses() {
-        let mut m = Menu::new(true, Vec::new(), Vec::new(), true);
+        let mut m = Menu::new(true, Vec::new(), Vec::new(), Vec::new(), true);
         let mut se = Vec::new();
         m.tick(&press(&[]), &mut se);
         assert_eq!(m.stat, CHOOSING);
@@ -372,7 +415,7 @@ mod tests {
 
     #[test]
     fn menu_cancel_and_refused_retreat() {
-        let mut m = Menu::new(true, Vec::new(), Vec::new(), false);
+        let mut m = Menu::new(true, Vec::new(), Vec::new(), Vec::new(), false);
         let mut se = Vec::new();
         m.tick(&press(&[]), &mut se);
         m.tick(&press(&[PAD_RIGHT]), &mut se);
@@ -389,7 +432,7 @@ mod tests {
 
     #[test]
     fn pass_shortcut_plays_twice() {
-        let mut m = Menu::new(false, Vec::new(), Vec::new(), true);
+        let mut m = Menu::new(false, Vec::new(), Vec::new(), Vec::new(), true);
         let mut se = Vec::new();
         m.tick(&press(&[]), &mut se);
         m.tick(&|b, c, _| b == PAD_PASS && c == MENU_CONTEXT, &mut se);
@@ -427,7 +470,7 @@ mod tests {
 
     #[test]
     fn skills_stand_between_attack_and_pass() {
-        let m = Menu::new(true, vec![(1, 0), (0x24, 3)], vec![(2, 0)], true);
+        let m = Menu::new(true, vec![(1, 0), (0x24, 3)], vec![(2, 0)], Vec::new(), true);
         assert_eq!(m.lists[0], vec![(ATTACK, 0), (1, 0), (0x24, 3), (PASS, 0)]);
         assert_eq!(Menu { tab: 2, ..m }.command(), (5, 2));
     }

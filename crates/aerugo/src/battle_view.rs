@@ -2,7 +2,8 @@
 //! the game's own screens.
 
 use aerugo_sim::battle_panel::{
-    BattleScreen, BattleView, Cost, Gauge, HitMark, Icons, Look, Member, MenuScreen, ROWS,
+    BattleScreen, BattleView, Cost, Gauge, HitMark, Icons, Look, Member, MenuScreen, ROWS, ResultsScreen,
+    SIGNS, StockRow,
 };
 use aerugo_ui::localize::LANGUAGE_TAGS;
 use aerugo_ui::tex_switch::language_texture;
@@ -18,6 +19,11 @@ const TURNS: &str = "bturnset";
 const CURSOR: &str = "bcursur_chara";
 const BANNER: &str = "bannounce";
 const HIT: &str = "bhit_ef";
+const RESULTS_DIR: &str = "dds3data/UI";
+const RESULTS: &str = "resultUI";
+/// The results screen's rows and items.
+const RESULT_ROWS: usize = 4;
+const RESULT_ITEMS: usize = 3;
 /// The texture of the damage digits, and the digits' nodes from the units on.
 const HIT_DIGITS: &str = "Assets/AssetBundle/AssetData/dds3data/UI/tex/bui01_ja.png";
 const WORDS: [&str; 5] = ["talk", "weakpoint", "critical", "miss", "block"];
@@ -29,6 +35,10 @@ const TABS: usize = 5;
 const TITLES: usize = 6;
 const CURSOR_TOP: f32 = -66.0;
 const ROW_GAP: f32 = 50.0;
+/// The summon tab's rows, their gap, and the second half of its cursor under the first.
+const STOCK_ROWS: usize = 3;
+const STOCK_GAP: f32 = 100.0;
+const STOCK_HALF: f32 = 48.0;
 /// How bright a refused skill's cost is.
 const REFUSED_COST: f32 = 0.5;
 const MEMBERS: usize = 4;
@@ -62,6 +72,13 @@ pub struct BattleNodes {
     hit_digits: Vec<Sprite>,
     digits: Vec<Sprite>,
     gauge: IconGauge,
+}
+
+/// The results screen's nodes.
+#[derive(Debug)]
+pub struct ResultsNodes {
+    root: Option<NodeId>,
+    digits: Vec<Sprite>,
 }
 
 /// How the icons shown follow the side's.
@@ -114,13 +131,15 @@ impl TitleScreens {
         }
     }
 
+    fn load_digits(&self, texture: &str) -> Vec<Sprite> {
+        let Some((bundle, path)) = language_texture(texture, self.language()) else { return Vec::new() };
+        let mut a = self.assets.borrow_mut();
+        let sprites = a.bundle(&bundle).and_then(|ar| load_sprites(ar, &bundle, &path));
+        sprites.inspect_err(|e| log::error!("digits: {e:#}")).unwrap_or_default()
+    }
+
     fn load_battle(&mut self) -> BattleNodes {
-        let [digits, hit_digits] = [DIGITS, HIT_DIGITS].map(|texture| {
-            let Some((bundle, path)) = language_texture(texture, self.language()) else { return Vec::new() };
-            let mut a = self.assets.borrow_mut();
-            let sprites = a.bundle(&bundle).and_then(|ar| load_sprites(ar, &bundle, &path));
-            sprites.inspect_err(|e| log::error!("digits: {e:#}")).unwrap_or_default()
-        });
+        let [digits, hit_digits] = [DIGITS, HIT_DIGITS].map(|texture| self.load_digits(texture));
         let [banner, turns, party, menu] = [BANNER, TURNS, PARTY, MENU].map(|name| {
             let n = self.instantiate(BUNDLE, DIR, name);
             if let Some(n) = n {
@@ -189,10 +208,32 @@ impl TitleScreens {
         }
         self.turn_on(self.below(menu, "bmenu_scroll_up/bmenu_scroll_on"), m.above);
         self.turn_on(self.below(menu, "bmenu_scroll_down/bmenu_scroll_on"), m.below);
-        // The summon list, which has rows of its own, is not filled yet.
-        self.turn_on(self.below(menu, "summon_command"), false);
+        // The summon list has rows of its own, and no help line.
+        self.animate(menu, "bmenu", m.look);
+        self.turn_on(self.below(menu, "summon_command"), m.stock.is_some());
         let commands = self.below(menu, "normal_command");
-        self.turn_on(commands, true);
+        self.turn_on(commands, m.stock.is_none());
+        self.turn_on(self.below(set, "bhelp_window"), m.stock.is_none());
+        if let Some((rows, grown)) = &m.stock {
+            let list = self.below(menu, "summon_command");
+            for r in 0..STOCK_ROWS {
+                let row = self.below(list, &format!("bmenu_command/bmenu_command_s0{}", r + 1));
+                self.turn_on(row, rows.get(r).is_some());
+                if let Some(s) = rows.get(r) {
+                    self.draw_stock(nodes, row, s);
+                }
+            }
+            if let Some(r) = m.cursor {
+                let top = if *grown { STOCK_GAP } else { 0.0 } - STOCK_GAP * r as f32;
+                for (name, y) in [("bmenu_cursur01", top), ("bmenu_cursur02", top - STOCK_HALF)] {
+                    if let Some(n) = self.below(list, &format!("bmenu_cursur/{name}")) {
+                        let [x, _, z] = self.ui.local_position(n);
+                        self.ui.set_local_position(n, [x, y, z]);
+                    }
+                }
+            }
+            return;
+        }
         for r in 0..ROWS {
             let row = self.below(commands, &format!("bmenu_command/bmenu_command0{}", r + 1));
             let shown = m.rows.get(r);
@@ -237,6 +278,93 @@ impl TitleScreens {
             self.ui.set_local_position(n, [x, CURSOR_TOP - ROW_GAP * r as f32, z]);
         }
         self.write(self.below(set, "bhelp_window/text_mask/TextTM"), &m.help);
+    }
+
+    fn draw_stock(&mut self, nodes: &BattleNodes, row: Option<NodeId>, s: &StockRow) {
+        let color = match s.look {
+            Look::Plain => 0,
+            Look::Chosen => 1,
+            Look::Refused => 2,
+        };
+        self.write(self.below(row, "bmenu_text01TM"), &format!("<material=\"TMC{color:02}\">{}", s.name));
+        self.number(
+            &nodes.digits,
+            row,
+            ["num_lv03", "num_lv02", "num_lv01"],
+            s.level,
+            usize::from(s.fell),
+            1.0,
+        );
+        self.draw_gauge(&nodes.digits, row, "hp", s.life);
+        self.draw_gauge(&nodes.digits, row, "mp", s.magic);
+        // The signs are set by hand, so their animation rests.
+        let signs = self.below(row, "steff");
+        if let Some(n) = signs.filter(|&n| self.ui.animator_enabled(n)) {
+            self.ui.set_animator_enabled(n, false);
+        }
+        for (_, name) in SIGNS {
+            self.turn_on(self.below(signs, &format!("steff_{name}")), s.status == Some(name));
+        }
+    }
+
+    /// A number over the digits a counter names (units first), without leading zeros.
+    fn counter(&mut self, digits: &[Sprite], node: Option<NodeId>, value: i64) {
+        let Some(node) = node else { return };
+        let mut rest = value.max(0);
+        for (i, slot) in self.ui.links(node, "CounterCtr", "image").to_vec().into_iter().enumerate() {
+            let shown = i == 0 || rest > 0;
+            self.turn_on(slot, shown);
+            if let Some(n) = slot.filter(|_| shown) {
+                let sprite = format!("num_c{}", rest % 10);
+                let now = self.ui.node(n).image.as_ref().and_then(|i| i.sprite);
+                if now.is_none_or(|i| self.ui.sprites[i].name != sprite)
+                    && let Some(s) = digits.iter().find(|s| s.name == sprite)
+                {
+                    self.ui.set_sprite(n, s.clone());
+                }
+            }
+            rest /= 10;
+        }
+    }
+
+    fn draw_results(&mut self, nodes: &ResultsNodes, s: &ResultsScreen) {
+        let root = nodes.root;
+        let won = self.below(root, "brgetexp");
+        self.animate(won, "brgetexp", 1);
+        for (name, n) in [("brget_exp", s.exp), ("brget_makka", s.macca)] {
+            self.counter(&nodes.digits, self.below(won, &format!("{name}/britem_base/num_exp")), n.into());
+        }
+        let items = self.below(root, "brgetitem");
+        self.turn_on(items, !s.items.is_empty());
+        if !s.items.is_empty() {
+            self.animate(items, "brgetitem", 1);
+            for i in 0..RESULT_ITEMS {
+                let row = self.below(items, &format!("brget_item0{}", i + 1));
+                self.turn_on(row, s.items.get(i).is_some());
+                if let Some((name, n)) = s.items.get(i) {
+                    self.write(self.below(row, "TextTM"), name);
+                    self.counter(&nodes.digits, self.below(row, "num_exp"), i64::from(*n));
+                }
+            }
+        }
+        for j in 0..RESULT_ROWS {
+            let node = self.below(root, &format!("brparty/brchara0{}", j + 1));
+            self.turn_on(node, s.rows.get(j).is_some());
+            let Some((r, name)) = s.rows.get(j) else { continue };
+            self.animate(node, "brchara", r.anim);
+            if let (Some(n), Some(clip)) = (node, r.play) {
+                self.ui.animator_play(n, clip, 0.0);
+            }
+            let Some(v) = r.numbers else { continue };
+            self.write(self.below(node, "TextTM"), name);
+            self.counter(&nodes.digits, self.below(node, "num_lv"), v.level.into());
+            self.counter(&nodes.digits, self.below(node, "num_nextexp"), v.next.into());
+            if let Some(n) = self.below(node, "brexpbar/brexpbar_color")
+                && let Some(i) = self.ui.node_mut(n).image.as_mut()
+            {
+                i.fill_amount = v.bar;
+            }
+        }
     }
 
     fn draw_gauge(&mut self, digits: &[Sprite], row: Option<NodeId>, kind: &str, g: Gauge) {
@@ -478,7 +606,27 @@ impl BattleView for TitleScreens {
         self.battle = Some(nodes);
     }
 
+    fn show_results(&mut self, screen: Option<&ResultsScreen>) {
+        match (self.results.take(), screen) {
+            (None, None) => {}
+            (Some(n), None) => {
+                if let Some(root) = n.root {
+                    self.ui.destroy(root);
+                }
+            }
+            (n, Some(s)) => {
+                let nodes = n.unwrap_or_else(|| ResultsNodes {
+                    root: self.instantiate(BUNDLE, RESULTS_DIR, RESULTS),
+                    digits: self.load_digits(DIGITS),
+                });
+                self.draw_results(&nodes, s);
+                self.results = Some(nodes);
+            }
+        }
+    }
+
     fn end_battle(&mut self) {
+        self.show_results(None);
         let Some(n) = self.battle.take() else { return };
         let more = n.cursors.into_iter().map(|c| c.1).chain(n.hits.into_iter().map(|h| h.1));
         for id in [n.menu, n.party, n.turns, n.banner].into_iter().flatten().chain(more) {

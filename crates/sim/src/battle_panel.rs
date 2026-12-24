@@ -18,6 +18,16 @@ pub enum Look {
     Refused,
 }
 
+impl Look {
+    pub fn of(refused: bool, chosen: bool) -> Self {
+        match (refused, chosen) {
+            (true, _) => Self::Refused,
+            (_, true) => Self::Chosen,
+            _ => Self::Plain,
+        }
+    }
+}
+
 /// What a skill costs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cost {
@@ -35,7 +45,7 @@ pub struct Row {
 }
 
 /// The command menu.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MenuScreen {
     /// The tab, how many tabs with entries come before it, and how many there are.
     pub tab: usize,
@@ -47,6 +57,47 @@ pub struct MenuScreen {
     pub above: bool,
     pub below: bool,
     pub help: String,
+    /// The number of its animation, and the summon tab's rows with whether it has grown.
+    pub look: i32,
+    pub stock: Option<(Vec<StockRow>, bool)>,
+}
+
+/// A unit of the stock in the summon tab.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StockRow {
+    pub name: String,
+    pub look: Look,
+    pub level: i32,
+    pub fell: bool,
+    pub life: Gauge,
+    pub magic: Gauge,
+    /// The name of its status's sign.
+    pub status: Option<&'static str>,
+}
+
+/// The signs of the statuses, by name.
+pub const SIGNS: [(u16, &str); 12] = [
+    (1, "shock"),
+    (2, "freeze"),
+    (4, "sleep"),
+    (8, "panic"),
+    (0x10, "bind"),
+    (0x20, "close"),
+    (0x40, "poison"),
+    (0x80, "charm"),
+    (0x100, "palyze"),
+    (0x200, "fly"),
+    (0x400, "stone"),
+    (0x800, "dead"),
+];
+
+/// The results screen: what was won and each member's row (its name with its numbers).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResultsScreen {
+    pub exp: u32,
+    pub macca: u32,
+    pub items: Vec<(String, u8)>,
+    pub rows: Vec<(crate::battle_rewards::Row, String)>,
 }
 
 /// A gauge of a party member: the number, its colour (0 white, 1 yellow, 2 red), and how full the bar is.
@@ -265,6 +316,8 @@ pub struct BattleScreen {
 pub trait BattleView {
     /// Show the battle's interface as it is this tick, or hide it.
     fn show_battle(&mut self, screen: Option<&BattleScreen>);
+    /// Show the results screen as it is this tick, or put it away.
+    fn show_results(&mut self, screen: Option<&ResultsScreen>);
     /// The battle is over: put it away.
     fn end_battle(&mut self);
 }

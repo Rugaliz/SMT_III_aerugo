@@ -15,11 +15,14 @@ use crate::battle_menu::{self, Menu, Pad, Targets};
 use crate::battle_panel::{
     self, Banner, Icons, Label, Rising, WORD_BLOCK, WORD_CRITICAL, WORD_MISS, WORD_WEAK,
 };
+use crate::battle_rewards::{Rewards, Terms};
 use crate::battle_rule_tables::{DEMON_RULES, SPECIAL_VALUES};
 use crate::battle_rules::{self, Fighter, Hit, Strike, Taker};
 use crate::battle_script::{self, Running};
 use crate::battle_shots::{self, Body, Shots};
-use crate::battle_skill_looks::{HERO_SKILL_MOTIONS, MOTION_KINDS, SKILL_LOOKS, SKILL_MOTIONS};
+use crate::battle_skill_looks::{
+    HERO_ITEM_MOTION, HERO_SKILL_MOTIONS, HERO_SUMMON_MOTION, MOTION_KINDS, SKILL_LOOKS, SKILL_MOTIONS,
+};
 use crate::battle_turns::{Outcome, Press, Waiting, order};
 use crate::devil_ai_tables::{DEVIL_AI, ENEMY_FORMATS};
 use crate::effect_files::CutTimes;
@@ -151,7 +154,15 @@ const CHANCE_SKILLS: [u16; 6] = [0xED, 0xEE, 0xEF, 0xF0, 0xF6, 0xF8];
 const USED_UP: u8 = 4;
 const C_ESCAPE: i32 = 2;
 const C_PASS: i32 = 3;
+const C_SUMMON: i32 = 6;
 const C_LEAVE: i32 = 7;
+/// The skill a demon of the stock is called with.
+const CALL_A_DEMON: i32 = 0xFF;
+/// The banner's words for the player's calling a demon and sending one away.
+const NAME_SUMMON: u8 = 3;
+const NAME_DISMISS: u8 = 4;
+/// How far aside of the last unit a called one is to stand while its place is chosen (besides that one's size).
+const CALL_ASIDE: f32 = 150.0;
 const C_DAZED: i32 = 8;
 /// What a unit out of its mind may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -447,8 +458,12 @@ pub enum Event {
     Show { place: usize, shown: bool },
     /// The encounter counts start over.
     EncounterReset,
-    /// Demon `demon` joins the enemies at `place`.
-    Call { place: usize, demon: u16 },
+    /// Demon `demon` joins the enemies at `place`, or the party when it is a unit of its stock.
+    Call { place: usize, demon: u16, stock: Option<usize> },
+    /// A unit of the party's stock is out of the battle, as it is now.
+    Stored { stock: usize, unit: Unit },
+    /// The battle is won: the results screen comes.
+    Results,
     /// The party's macca changes by this much.
     Macca(i32),
     /// One of this item is used up.
@@ -486,6 +501,8 @@ struct Action {
     gives_up: bool,
     /// The item it uses: its skill then costs nothing and cannot be sealed.
     item: Option<u16>,
+    /// The unit of the stock it calls.
+    stock: Option<usize>,
     /// Whether a panic or a curse was checked for.
     minded: bool,
     timer: u32,
@@ -603,6 +620,8 @@ pub struct Setup {
     /// The extra icon some story battles give the player's side.
     pub extra_icon: bool,
     pub state: u32,
+    /// The battle is part of the boss rush.
+    pub boss_rush: bool,
 }
 
 /// How a skill's user moves: Sacrifice always goes to its targets.
@@ -658,6 +677,13 @@ pub struct Fight {
     /// How many of each item the party carries.
     pub items: Vec<u8>,
     chance_skill: u16,
+    /// The units of the stock that may be called, in order (kept up by the game).
+    pub stock: Vec<(usize, Unit)>,
+    /// What the fallen enemies gave, whether the flag of each place's special item is set, and whether the results
+    /// screen is still counting.
+    pub rewards: Rewards,
+    pub special_flags: Vec<bool>,
+    pub counting: bool,
     macca_change: i32,
     /// A called enemy's model is still loading.
     pub loading: bool,
@@ -1117,6 +1143,7 @@ impl Fight {
             skill: action.filter(|a| a.command == C_SKILL).map_or(0, |a| a.index.max(0) as usize),
             poisoned: self.places[user].unit.bad_status & STATUS == POISON,
             returned: self.returned,
+            calling: action.is_some_and(|a| a.stock.is_some()),
         };
         if !self.shots.seeded() {
             // The original seeds this generator by the clock; here it follows the battle's, without drawing from it.
@@ -1203,8 +1230,10 @@ impl Fight {
     fn banner_tick(&mut self) {
         let aimed = self.targets.as_ref().filter(|t| t.one()).map_or(0, Targets::chosen);
         if aimed != 0 {
-            let u = &self.places[aimed.trailing_zeros() as usize].unit;
-            if u.flag & HERO == 0 {
+            let i = aimed.trailing_zeros() as usize;
+            let u = &self.places[i].unit;
+            // An empty place (a demon is called to it) has no name.
+            if u.flag & HERO == 0 && self.forms[i].stat & F_USED != 0 {
                 self.banner.show(Label::Demon(u.id));
             }
         }
@@ -1217,7 +1246,12 @@ impl Fight {
         let named = NAMES.iter().find(|n| n.0 == a.command);
         let all = self.places[a.actor].skills_owned.contains(&ATTACK_ALL);
         let charmed = self.places[a.actor].unit.bad_status & STATUS == CHARM;
-        if a.command == C_ATTACK && all && !charmed {
+        let panics = self.places[a.actor].unit.bad_status & STATUS == PANIC;
+        if a.stock.is_some() {
+            self.banner.show(Label::Command(NAME_SUMMON));
+        } else if a.command == C_LEAVE && a.actor < PLAYER.end && !panics {
+            self.banner.show(Label::Command(NAME_DISMISS));
+        } else if a.command == C_ATTACK && all && !charmed {
             self.banner.show(Label::Skill(ATTACK_ALL as u16));
         } else if let Some(&(_, n)) = named {
             self.banner.show(Label::Command(n));
@@ -1290,7 +1324,7 @@ impl Fight {
                     None => {}
                 }
             }
-            12 => next = Some(13),
+            12 => next = (!self.counting).then_some(13),
             13 => self.done = true,
             _ => {}
         }
@@ -1369,8 +1403,12 @@ impl Fight {
             }
             12 => {
                 self.panels = false;
+                if matches!(self.end, WON | 9) {
+                    self.rewards.encounter_item(self.setup.encounter, self.setup.boss_rush);
+                }
                 if matches!(self.end, WON | 4 | 9) {
-                    log::warn!("the results screen (experience, macca, items) is not ported");
+                    self.counting = true;
+                    ev.push(Event::Results);
                 } else {
                     ev.push(Event::MusicFade);
                 }
@@ -1380,8 +1418,6 @@ impl Fight {
                 if matches!(self.end, HERO_FELL | ALL_UNABLE) {
                     log::warn!("game over is not ported: the battle holds");
                     self.phase = 0;
-                } else {
-                    log::debug!("battle: level ups after the battle are not ported");
                 }
             }
             _ => {}
@@ -1610,6 +1646,12 @@ impl Fight {
                     return false;
                 }
                 let (mut command, mut index) = m.command();
+                let mut stock = None;
+                if command == C_SUMMON {
+                    // So does calling a demon.
+                    stock = usize::try_from(index).ok();
+                    (command, index) = (C_SKILL, CALL_A_DEMON);
+                }
                 let quiet = m.wait_se != 0;
                 let item = (command == C_ITEM).then_some(index as u16);
                 if item.is_some() {
@@ -1620,10 +1662,13 @@ impl Fight {
                 }
                 {
                     let a = &mut self.actions[k];
-                    (a.command, a.index, a.item) = (command, index, item);
+                    (a.command, a.index, a.item, a.stock) = (command, index, item, stock);
                 }
                 match command {
-                    C_SKILL if let Err(why) = self.choosable(a.actor, index, item.is_some()) => {
+                    C_SKILL
+                        if stock.is_none()
+                            && let Err(why) = self.choosable(a.actor, index, item.is_some()) =>
+                    {
                         log::warn!("skill {index:#x} ({why}) is not ported: it is refused");
                         ev.push(Event::Se(battle_menu::SE_REFUSED));
                         if let Some(m) = &mut self.menu {
@@ -1635,7 +1680,7 @@ impl Fight {
                         ev.push(Event::Se(battle_menu::SE_CHOSEN));
                         self.go(k, TARSEL)
                     }
-                    C_ESCAPE | C_PASS => {
+                    C_ESCAPE | C_PASS | C_LEAVE => {
                         if !quiet {
                             ev.push(Event::Se(battle_menu::SE_CHOSEN));
                         }
@@ -1672,7 +1717,7 @@ impl Fight {
                     }
                     battle_menu::TARGET_CHOSEN => {
                         let select = t.chosen();
-                        if a.command == C_SKILL && !self.worth(&a, select) {
+                        if a.command == C_SKILL && a.stock.is_none() && !self.worth(&a, select) {
                             ev.push(Event::Se(battle_menu::SE_REFUSED));
                             if let Some(t) = &mut self.targets {
                                 t.stat = battle_menu::TARGET_CHOOSING;
@@ -1816,14 +1861,20 @@ impl Fight {
                     p.unit.flag & HERO != 0,
                     self.listed_skills(actor, can),
                     self.listed_items(can),
+                    self.listed_stock(),
                     can,
                 ));
             }
             TARSEL => {
                 self.actions[k].select = 0;
                 let (command, index) = (self.actions[k].command, self.actions[k].index);
-                let (kind, area, rule) = battle_ai::target_kind(&self.places, actor, command, index, false);
-                let valid = battle_ai::valid_targets(&self.places, actor, kind, area, rule);
+                let (kind, valid) = if self.actions[k].stock.is_some() {
+                    (0, self.call_places(actor))
+                } else {
+                    let (kind, area, rule) =
+                        battle_ai::target_kind(&self.places, actor, command, index, false);
+                    (kind, battle_ai::valid_targets(&self.places, actor, kind, area, rule))
+                };
                 let (own, others): (Vec<_>, Vec<_>) = valid.into_iter().partition(|&i| i < 4);
                 let others = others.into_iter().map(|i| (i, self.forms[i].home[0])).collect();
                 self.targets_new = true;
@@ -1910,7 +1961,7 @@ impl Fight {
                     log::debug!("battle: escape failed");
                 }
             }
-            CHECK1 => self.check1(k),
+            CHECK1 => self.check1(k, rng),
             _ => {}
         }
     }
@@ -1966,9 +2017,31 @@ impl Fight {
             .collect()
     }
 
+    /// The units of the stock for the menu; those that fell are refused.
+    fn listed_stock(&self) -> Vec<(u16, u8)> {
+        let fell = |u: &Unit| u.hp == 0 || u.bad_status == DEAD;
+        self.stock.iter().map(|(k, u)| (*k as u16, if fell(u) { 4 } else { 0 })).collect()
+    }
+
+    /// Where a unit of the stock may be called to: the first empty place after the first unit, which is then set out
+    /// beside the one before it; with none empty, another's place.
+    fn call_places(&mut self, actor: usize) -> Vec<usize> {
+        if self.players > 3 {
+            return battle_ai::valid_targets(&self.places, actor, 0, 1, 2);
+        }
+        let Some(i) = (1..PLAYER.end).find(|&i| self.forms[i].stat & F_USED == 0) else { return Vec::new() };
+        let last = self.forms[i - 1].clone();
+        let mut at = last.home;
+        at[0] += last.visual.map_or(crate::unit_visuals::HERO.size, |v| v.size) + CALL_ASIDE;
+        let f = &mut self.forms[i];
+        (f.home, f.pos, f.rot, f.home_rot) = (at, at, last.home_rot, last.home_rot);
+        vec![i]
+    }
+
     /// The skills of the items at hand.
     fn item_skills(&self) -> Vec<usize> {
         let mut v: Vec<usize> = CHANCE_SKILLS.iter().map(|&s| s.into()).collect();
+        v.push(CALL_A_DEMON as usize);
         v.extend(self.listed_items(true).iter().map(|i| usize::from(ITEMS[usize::from(i.0)].skill)));
         v
     }
@@ -2206,6 +2279,7 @@ impl Fight {
             let what = match command {
                 C_PASS => "passes",
                 C_DAZED => "does nothing",
+                C_LEAVE => "leaves",
                 _ => "retreats",
             };
             log::debug!("battle: place {actor} {what}");
@@ -2224,7 +2298,12 @@ impl Fight {
         if select == 0 {
             log::debug!("battle: place {actor} attacks with no target");
         }
-        let Some(m) = self.skill_motion(actor, skill) else { return self.hold("a skill's motion") };
+        let own = match &self.actions[k] {
+            a if a.stock.is_some() => Some(HERO_SUMMON_MOTION),
+            a if a.item.is_some() => Some(HERO_ITEM_MOTION),
+            _ => self.skill_motion(actor, skill),
+        };
+        let Some(m) = own else { return self.hold("a skill's motion") };
         self.add(0, 0, K_FORM_BITS, id, actor, 0, F_HIT as i32);
         self.forms[actor].stat &= !F_STAY;
         self.forms[actor].motion_end = m.end_kind;
@@ -2258,6 +2337,20 @@ impl Fight {
             }
             if mp != 0 {
                 self.add(1, 0, K_MP, id, actor, -mp, 0);
+            }
+        }
+        // Whoever stands where a demon is called goes first.
+        if self.actions[k].stock.is_some() {
+            for i in PLAYER {
+                if select & 1 << i == 0 || !self.alive(i) {
+                    continue;
+                }
+                self.places[i].flag |= LEAVING;
+                self.add(0, 0, K_COLOUR, id, i, LEAVE_FADE, 0);
+                self.add(LEAVE_CLEAR_AT, 0, K_ALPHA, id, i, LEAVE_FADE, 0);
+                self.add(LEAVE_GONE_AT, 0, K_RETURN, id, i, 0, 0);
+                self.add(0, 0, K_HIT_EFFECT, id, i, LEAVE_EFFECT, 0);
+                self.add_se(0, id, i, SE_FALL);
             }
         }
         // The skill's shot: the last one ends, the attack's starts.
@@ -2538,7 +2631,7 @@ impl Fight {
                 tl_set(&mut self.actions[k].times[taker], f, l, l);
                 if dead {
                     self.actions[k].times[taker].hp = 0;
-                    self.fall(k, taker);
+                    self.fall(k, taker, rng);
                     break;
                 }
                 f += l;
@@ -2611,7 +2704,7 @@ impl Fight {
             let at = if list.is_empty() { base } else { last };
             self.fall_visual(at, id, actor, false);
             tl_set(&mut self.actions[k].times[actor], at, FALL_TICKS, FALL_TICKS);
-            self.fall(k, actor);
+            self.fall(k, actor, rng);
         }
         if cut.is_some() {
             if on_user {
@@ -2863,12 +2956,20 @@ impl Fight {
     }
 
     /// A unit falls: counted at once; it leaves the battle when its time list ends.
-    fn fall(&mut self, k: usize, d: usize) {
+    fn fall(&mut self, k: usize, d: usize, rng: &mut Rng) {
         if self.places[d].flag & 0x20 != 0 {
             return;
         }
         if self.places[d].flag & ENEMY_SIDE != 0 {
-            log::debug!("battle: rewards for a fallen enemy are not ported");
+            let terms = Terms {
+                hero_level: self.places[0].unit.level.into(),
+                difficulty: self.setup.difficulty,
+                boss_rush: self.setup.boss_rush,
+                special_flag: self.special_flags.get(d).copied().unwrap_or(false),
+            };
+            let u = &self.places[d].unit;
+            self.rewards.fallen(u.id, u.level, &terms, rng);
+            log::debug!("battle: rewards so far {:?}", self.rewards);
         }
         if self.forms[d].stat & F_USED == 0 || self.forms[d].stat & F_SHOWN == 0 {
             return;
@@ -2897,42 +2998,50 @@ impl Fight {
         ENEMY.take(most).filter(empty).fold(0, |m, i| m | 1 << i)
     }
 
-    /// An enemy calls another to place `d` at tick `frame` of its action.
+    /// An enemy calls another, or the hero a demon of the stock, to place `d` at tick `frame` of the action.
     fn call(&mut self, k: usize, d: usize, frame: i32) {
-        let (actor, id, demon) = {
+        let (actor, id, stock, mut demon) = {
             let a = &self.actions[k];
-            (a.actor, a.id, a.summon)
+            (a.actor, a.id, a.stock, a.summon)
         };
-        if self.calls > 0 {
+        let mut hp = ENEMY_FORMATS.get(usize::from(demon)).map_or(0, |f| i32::from(f.hp));
+        if let Some(k) = stock {
+            let Some((_, u)) = self.stock.iter().find(|s| s.0 == k) else { return };
+            (demon, hp) = (u.id, u.hp.into());
+        } else if self.calls > 0 {
             self.calls -= 1;
         }
-        self.add(frame, 0, K_CALL, id, d, i32::from(demon), 0);
+        self.add(frame, 0, K_CALL, id, d, i32::from(demon), stock.map_or(-1, |k| k as i32));
         self.add(frame + 1, 0, K_COLOUR, id, d, 0, 0);
         self.add(frame + 1, 0, K_ALPHA, id, d, CALL_ALPHA, FULL_ALPHA);
         self.add(frame + CALL_COLOUR_AT, 0, K_COLOUR, id, d, CALL_COLOUR, OWN_COLOUR);
         tl_set(&mut self.actions[k].times[actor], frame, CALL_LOCK, CALL_END);
-        let hp = ENEMY_FORMATS.get(usize::from(demon)).map_or(0, |f| i32::from(f.hp));
         self.actions[k].times[d].hp = hp;
         log::debug!("battle: place {actor} calls demon {demon} to place {d}");
     }
 
-    /// The enemy called to `place` is there: every enemy at its new spot, and its turn to come in this side's order.
+    /// The unit called to `place` is there: its side at its new spots, and its turn to come if it is that side's.
     pub fn join(&mut self, place: usize, unit: Unit, form: Form, spots: &[(usize, [f32; 3])]) {
-        self.places[place] =
-            Place { flag: IN | ENEMY_SIDE, skills_owned: unit.skills.clone(), unit, ..Place::default() };
-        let stat = F_USED | F_MODEL | F_SHOWN | F_ENEMY_SIDE;
+        let enemy = ENEMY.contains(&place);
+        let flag = IN | if enemy { ENEMY_SIDE } else { 0 };
+        self.places[place] = Place { flag, skills_owned: unit.skills.clone(), unit, ..Place::default() };
+        let stat = F_USED | F_MODEL | F_SHOWN | if enemy { F_ENEMY_SIDE } else { 0 };
         self.forms[place] = Form { stat, colour: 0, alpha: 0, tinted: true, ..form };
         for &(i, at) in spots {
             (self.forms[i].home, self.forms[i].pos) = (at, at);
         }
-        self.enemies += 1;
+        if enemy {
+            self.enemies += 1;
+        } else {
+            self.players += 1;
+        }
         self.loading = true;
         for i in 0..ORDER {
             if usize::try_from(self.order[i]).is_ok_and(|o| !self.alive(o)) {
                 self.order[i] = -1;
             }
         }
-        if self.state & ENEMY_TURN == 0 {
+        if (self.state & ENEMY_TURN != 0) != enemy {
             return;
         }
         let from = (self.order_index + 1).max(0) as usize;
@@ -3041,6 +3150,7 @@ impl Fight {
         }
         let a = &mut self.actions[k];
         (a.command, a.index, a.select, a.summon) = (c.command, c.index, c.select, 0);
+        (a.item, a.stock) = (None, None);
         true
     }
 
@@ -3119,7 +3229,7 @@ impl Fight {
     }
 
     /// Poison hurts a unit once it has acted, while any opponent stands.
-    fn poison(&mut self, k: usize) {
+    fn poison(&mut self, k: usize, rng: &mut Rng) {
         let (actor, id) = (self.actions[k].actor, self.actions[k].id);
         let p = &self.places[actor];
         let falls = |f: &Self, i: usize| {
@@ -3150,16 +3260,16 @@ impl Fight {
         self.add(at, 0, K_HP, id, actor, -dmg, 0);
         if dead {
             tl_set(&mut self.actions[k].times[actor], at, FALL_TICKS, FALL_TICKS);
-            self.fall(k, actor);
+            self.fall(k, actor, rng);
             tl_set(&mut self.actions[k].times[actor], at, FALL_AFTER, FALL_AFTER);
         } else {
             tl_set(&mut self.actions[k].times[actor], at, ILL_TICKS, ILL_TICKS);
         }
     }
 
-    fn check1(&mut self, k: usize) {
+    fn check1(&mut self, k: usize, rng: &mut Rng) {
         let (actor, id) = (self.actions[k].actor, self.actions[k].id);
-        self.poison(k);
+        self.poison(k, rng);
         let lock = self.actions[k].times.iter().map(|t| t.lock).max().unwrap_or(0);
         for f in 0..PLACES {
             let t = self.actions[k].times[f];
@@ -3172,7 +3282,7 @@ impl Fight {
             {
                 self.fall_visual(lock, id, f, false);
                 tl_set(&mut self.actions[k].times[f], lock, FALL_TICKS, FALL_TICKS);
-                self.fall(k, f);
+                self.fall(k, f, rng);
                 tl_set(&mut self.actions[k].times[f], lock, FALL_AFTER, FALL_AFTER);
             }
         }
@@ -3379,7 +3489,7 @@ impl Fight {
                     f.tinted = true;
                 }
             }
-            K_CALL => ev.push(Event::Call { place: d, demon: p.a as u16 }),
+            K_CALL => ev.push(Event::Call { place: d, demon: p.a as u16, stock: usize::try_from(p.b).ok() }),
             K_RETURN => self.unit_returns(d, p.a != 0, ev),
             K_FORM_BITS => {
                 let f = &mut self.forms[d];
@@ -3453,7 +3563,10 @@ impl Fight {
             u.bad_status &= !STATUS;
         }
         p.flag |= RETURNED;
-        self.forms[d] = Form { stock: self.forms[d].stock, ..Form::default() };
+        if let Some(stock) = self.forms[d].stock {
+            ev.push(Event::Stored { stock, unit: p.unit.clone() });
+        }
+        self.forms[d] = Form::default();
         if enemy {
             self.enemies -= 1;
         } else {
@@ -3653,6 +3766,53 @@ mod tests {
         assert!(f.menu.is_some());
     }
 
+    /// The hero calls a unit of the stock (menu, tab, unit, place); returns the battle and what it asked for.
+    fn call_from_stock(mut f: Fight) -> (Fight, Vec<Event>) {
+        f.stock = vec![(3, unit(1, 61, 55, 9, [3, 0, 6, 4, 2, 7]))];
+        let (mut rng, mut ev) = (Rng::seeded(2), Vec::new());
+        let script = [(8, 5), (9, 5), (11, battle_menu::PAD_CONFIRM), (16, battle_menu::PAD_CONFIRM)];
+        for tick in 0..400 {
+            f.tick(&keys(&script, tick), &mut rng, &mut ev);
+            if ev.iter().any(|e| matches!(e, Event::Call { .. })) {
+                break;
+            }
+        }
+        (f, ev)
+    }
+
+    #[test]
+    fn the_hero_calls_a_demon_to_the_first_empty_place() {
+        let (mut f, ev) = call_from_stock(fight(100, 40));
+        assert!(ev.contains(&Event::Call { place: 1, demon: 61, stock: Some(3) }), "{ev:?}");
+        // Set out beside the hero while its place was chosen.
+        assert_eq!(f.forms[1].home[0], crate::unit_visuals::HERO.size + CALL_ASIDE);
+        let form = Form::new(None, [50.0, 0.0, -400.0], [0.0, 1.0, 0.0, 0.0], true, Some(3));
+        f.join(1, f.stock[0].1.clone(), form, &[(0, [-50.0, 0.0, -400.0]), (1, [50.0, 0.0, -400.0])]);
+        assert_eq!((f.players, f.enemies), (2, 1));
+        assert!(f.alive(1) && f.places[1].flag & ENEMY_SIDE == 0);
+        // It acts after the hero.
+        assert_eq!(f.order[f.order_index as usize + 1], 1);
+        assert_eq!(f.party_units(), vec![(3, f.places[1].unit.clone())]);
+    }
+
+    #[test]
+    fn with_the_side_full_another_goes_first() {
+        let mut f = fight(100, 40);
+        for i in 1..4 {
+            f.places[i] = Place { flag: IN, unit: unit(3, 61, 40, 9, [1; 6]), ..Place::default() };
+            f.forms[i] = Form { stat: f.forms[0].stat, stock: Some(9 + i), ..f.forms[0].clone() };
+        }
+        f.players = 4;
+        let (f, ev) = call_from_stock(f);
+        assert!(ev.contains(&Event::Call { place: 1, demon: 61, stock: Some(3) }), "{ev:?}");
+        let gone = ev.iter().find_map(|e| match e {
+            Event::Stored { stock: 10, unit } => Some(unit),
+            _ => None,
+        });
+        assert_eq!(gone.map(|u| (u.flag, u.hp)), Some((1, 40)));
+        assert_eq!(f.players, 3);
+    }
+
     #[test]
     fn hero_attack_kills_and_the_battle_is_won() {
         let mut f = fight(100, 1);
@@ -3667,11 +3827,16 @@ mod tests {
             if phases.last() != Some(&f.phase) {
                 phases.push(f.phase);
             }
+            if ev.contains(&Event::Results) {
+                assert!(f.phase == 12 || !f.counting);
+                f.counting = false;
+            }
             tick += 1;
         }
         assert!(f.done, "phases {phases:?}");
         assert_eq!(f.end, WON);
         assert_eq!(f.places[4].unit.hp, 0);
+        assert!(f.rewards.exp > 0 && f.rewards.macca > 0 && ev.contains(&Event::Results));
         assert!(ev.contains(&Event::Hide(4)) && ev.contains(&Event::EncounterReset));
         assert!(ev.contains(&Event::Se(SE_HIT)) || ev.contains(&Event::Se(SE_CRITICAL)));
     }
@@ -3687,6 +3852,7 @@ mod tests {
             let mut seen = None;
             for tick in 0..400 {
                 f.tick(&keys(&script, tick), &mut rng, &mut ev);
+                f.counting = false;
                 seen = seen.or(f
                     .packets
                     .iter()
@@ -3733,7 +3899,7 @@ mod tests {
         f.actions.push(Action::default());
         f.actions[0].times[0].hp = 100;
         f.actions[0].times[4].hp = 40;
-        f.poison(0);
+        f.poison(0, &mut Rng::default());
         assert_eq!(f.actions[0].times[0].hp, 88);
         f.packets_tick(&mut ev);
         assert_eq!(f.places[0].unit.hp, 88);
@@ -3763,6 +3929,7 @@ mod tests {
                 gone = Some(tick);
                 assert_eq!(f.press.total, 0);
             }
+            f.counting = false;
             if f.done {
                 break;
             }
@@ -4038,7 +4205,7 @@ mod tests {
         f.actions[0].times = f.fresh_times();
         f.actions[0].times[4].hp = 0;
         f.fall_visual(0, 1, 4, false);
-        f.fall(0, 4);
+        f.fall(0, 4, &mut Rng::default());
         assert!(!f.alive(4) && !f.packets.iter().any(|p| p.kind == K_RETURN));
         let (mut rng, mut ev) = (Rng::seeded(3), Vec::new());
         assert!(f.check(0, &mut rng, &mut ev));
@@ -4068,7 +4235,7 @@ mod tests {
         let mut f = against(256, 1);
         f.actions = vec![Action { id: 1, actor: 0, seq: CHECK3, ..Action::default() }];
         f.fall_visual(0, 1, 4, false);
-        f.fall(0, 4);
+        f.fall(0, 4, &mut Rng::default());
         assert!(f.end == SCENE_NEXT && !f.held && !f.packets.iter().any(|p| p.kind == K_RETURN));
         f.phase = 7;
         let (mut rng, mut ev) = (Rng::seeded(3), Vec::new());

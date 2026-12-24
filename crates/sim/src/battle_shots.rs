@@ -132,6 +132,8 @@ pub struct Info {
     /// The user is poisoned; the last skill was sent back or drained.
     pub poisoned: bool,
     pub returned: bool,
+    /// A demon is being called to the user's side.
+    pub calling: bool,
 }
 
 /// The generator the camera's own choices draw from (apart from the battle's).
@@ -564,6 +566,9 @@ impl Shots {
     fn choosing(&mut self, b: &mut [Body], i: &Info) {
         let aimed = |f: &Body, n: usize, enemy| i.targets & 1 << n != 0 && f.enemy == enemy;
         let on = |enemy| b.iter().enumerate().any(|(n, f)| aimed(f, n, enemy));
+        if i.calling {
+            return self.room_for_one(b, false);
+        }
         match (on(false), on(true)) {
             (true, true) => self.everyone(b),
             (false, true) | (false, false) => {
@@ -581,6 +586,17 @@ impl Shots {
                 self.direction = rot_x(-DEG_15, side_facing(false));
             }
         }
+    }
+
+    /// As a target of the own side is chosen, with room for one more.
+    fn room_for_one(&mut self, b: &mut [Body], enemy: bool) {
+        pop(b, true, true);
+        show_all(b, true);
+        let (s, v) = sphere(b, enemy);
+        let more = if side(b, enemy).count() < 4 { 100.0 } else { 0.0 };
+        self.target = [more, v[1], v[2]];
+        self.distance = (s.max(250.0) + more) / atan(DEG_28);
+        self.direction = rot_x(-DEG_15, side_facing(enemy));
     }
 
     /// Both sides at once.
@@ -887,15 +903,8 @@ impl Shots {
             3 => self.over(b, i, t, i.user, DEG_20),
             4 => self.targets_side(b, i),
             8 => {
-                // As a target of the own side is chosen, with room for one more.
                 let enemy = b[i.user].enemy;
-                pop(b, true, true);
-                show_all(b, true);
-                let (s, v) = sphere(b, enemy);
-                let more = if side(b, enemy).count() < 4 { 100.0 } else { 0.0 };
-                self.target = [more, v[1], v[2]];
-                self.distance = (s.max(250.0) + more) / atan(DEG_28);
-                self.direction = rot_x(-DEG_15, side_facing(enemy));
+                self.room_for_one(b, enemy);
             }
             _ => {}
         }

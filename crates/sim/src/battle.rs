@@ -6,6 +6,7 @@ use crate::battle_camera::{BattleCamera, Seen};
 use crate::battle_flow::{self, Event, Fight};
 use crate::battle_menu;
 use crate::battle_panel::{self, Gauge};
+use crate::battle_rewards::{self, Ask, Results};
 use crate::battle_script;
 use crate::battle_tint::Tint;
 use crate::battle_units::{self, Form, Load};
@@ -179,6 +180,9 @@ struct Battle {
     /// The places and who stands there, and the gap between enemies.
     forms: Vec<Form>,
     enemy_gap: f32,
+    /// The results screen, and whether the party's units have been handed back already.
+    results: Option<Results>,
+    stored: bool,
     /// The intro (enemies brought in) and its run ticks, the camera (and the scene camera it moves; the start camera
     /// asked for), and the stage's tint.
     intro: Option<Intro>,
@@ -311,6 +315,8 @@ const ARROW_SHOWN: u32 = 13;
 
 /// The battle's interface as it is this tick.
 fn show_panels<C: EventHost>(ctx: &mut C, b: &Battle) {
+    let results = b.results.as_ref().filter(|r| r.shown()).map(|r| results_screen(ctx, r));
+    ctx.battle_view().show_results(results.as_ref());
     let Some(p) = b.fight.as_ref().filter(|_| b.phase >= 3).and_then(Fight::panel) else {
         return ctx.battle_view().show_battle(None);
     };
@@ -330,9 +336,12 @@ fn show_panels<C: EventHost>(ctx: &mut C, b: &Battle) {
             order,
         });
     }
-    let items = b.fight.as_ref().map_or(&[][..], |f| f.items.as_slice());
-    if let Some((m, unit)) = p.menu {
-        screen.menu = Some(menu_screen(ctx, m, unit, b.time, items));
+    if let (Some((m, unit)), Some(f)) = (p.menu, &b.fight) {
+        let mut menu = menu_screen(ctx, m, unit, b.time, &f.items);
+        if m.tab == battle_menu::SUMMON_TAB {
+            menu.stock = Some((stock_rows(ctx, m, f), m.grown));
+        }
+        screen.menu = Some(menu);
     }
     let (eye, direction, fovy) = (b.camera.eye(), b.camera.direction, b.camera.fovy);
     for place in p.aimed {
@@ -442,6 +451,25 @@ fn unit_name<C: EventHost>(ctx: &mut C, u: &crate::global::Unit) -> String {
     }
 }
 
+/// The summon tab's rows.
+fn stock_rows<C: EventHost>(ctx: &mut C, m: &battle_menu::Menu, f: &Fight) -> Vec<battle_panel::StockRow> {
+    let t = battle_menu::SUMMON_TAB;
+    let mut rows = Vec::new();
+    for (i, &(k, refused)) in m.lists[t].iter().enumerate().skip(m.top[t]).take(m.rows(t)) {
+        let Some((_, u)) = f.stock.iter().find(|s| s.0 == usize::from(k)) else { continue };
+        rows.push(battle_panel::StockRow {
+            name: unit_name(ctx, u),
+            look: battle_panel::Look::of(refused != 0, i == m.cursor[t]),
+            level: u.level.min(99).into(),
+            fell: refused != 0,
+            life: Gauge::new(u.hp.into(), u.max_hp.into()),
+            magic: Gauge::new(u.mp.into(), u.max_mp.into()),
+            status: battle_panel::SIGNS.iter().find(|s| s.0 == u.bad_status & 0xFFF).map(|s| s.1),
+        });
+    }
+    rows
+}
+
 /// The menu `m` of `unit`, `ticks` into the battle.
 fn menu_screen<C: EventHost>(
     ctx: &mut C,
@@ -455,6 +483,9 @@ fn menu_screen<C: EventHost>(
     let (top, cursor, shown) = (m.top[tab], m.cursor[tab], m.rows(tab));
     let mut rows = Vec::new();
     for (i, &(entry, refused)) in list.iter().enumerate().skip(top).take(shown.min(battle_panel::ROWS)) {
+        if tab == battle_menu::SUMMON_TAB {
+            break;
+        }
         let item = tab == battle_menu::ITEM_TAB;
         let count = item.then(|| items.get(usize::from(entry)).map_or(0, |&n| n.into()));
         let (text, cost) = match battle_panel::entry_texts(entry) {
@@ -469,13 +500,7 @@ fn menu_screen<C: EventHost>(
                 (ctx.localized(&crate::name_tags::skill_tag(entry.into(), plain)), cost)
             }
         };
-        let look = if refused != 0 {
-            battle_panel::Look::Refused
-        } else if i == cursor {
-            battle_panel::Look::Chosen
-        } else {
-            battle_panel::Look::Plain
-        };
+        let look = battle_panel::Look::of(refused != 0, i == cursor);
         rows.push(battle_panel::Row { text, look, cost, count });
     }
     let help = list.get(cursor).map_or(String::new(), |&(entry, _)| match battle_panel::entry_texts(entry) {
@@ -497,6 +522,8 @@ fn menu_screen<C: EventHost>(
         above: blink && top > 0,
         below: blink && top + shown < list.len(),
         help: help.replace('\n', ""),
+        look: m.look,
+        stock: None,
     }
 }
 
@@ -595,8 +622,11 @@ impl<C: EventHost> battle_script::Stage for ScriptStage<'_, C> {
     }
 }
 
+/// Unit flags: in the stock, in the battle.
+const IN_STOCK: u32 = 1;
+const IN_BATTLE: u32 = 2;
 /// The most macca the party carries.
-const MOST_MACCA: i32 = 9_999_999;
+pub(crate) const MOST_MACCA: i32 = 9_999_999;
 
 /// What the enemies there need: their scripts, and the timings of the effects of the skills they may use.
 fn prepare_enemies<C: EventHost>(ctx: &mut C, fight: &mut Fight) {
@@ -657,6 +687,7 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
             magatama: g.magatama_worn,
             extra_icon: g.flag(EXTRA_ICON_FLAG),
             state: b.start_state,
+            boss_rush: battle_rewards::in_boss_rush(g, b.call.parts().0),
         };
         // The flags the enemies' scripts keep for one battle.
         for n in SCRIPT_FLAGS {
@@ -670,6 +701,30 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
     let Some(f) = &mut b.fight else { return false };
     f.macca = ctx.global().macca;
     f.items = ctx.global().items.to_vec();
+    let g = ctx.global();
+    f.stock = g
+        .stock_list
+        .iter()
+        .take(usize::try_from(g.stock_count).unwrap_or(0))
+        .filter_map(|&k| usize::try_from(k).ok())
+        .filter_map(|k| g.party.get(k).map(|u| (k, u)))
+        .filter(|(_, u)| u.flag & (IN_STOCK | IN_BATTLE | battle_flow::HERO) == IN_STOCK)
+        .map(|(k, u)| (k, u.clone()))
+        .collect();
+    f.special_flags = f
+        .places
+        .iter()
+        .map(|p| crate::reward_tables::REWARDS.get(usize::from(p.unit.id)).map_or(0, |r| r.special.0))
+        .map(|flag| flag != 0 && g.flag(flag.into()))
+        .collect();
+    if let Some(mut r) = b.results.take() {
+        if count_results(ctx, &mut r, &b.forms) {
+            fade_music(ctx, b.music.as_deref());
+            f.counting = false;
+        } else {
+            b.results = Some(r);
+        }
+    }
     f.marks = b.forms.iter().take(battle_flow::PLACES).map(|form| point(ctx, form, POINT_CLOSE_UP)).collect();
     f.loading = b.forms.iter().any(|f| f.used && !f.gone && f.load != Load::In);
     let mut rng = ctx.scene().random;
@@ -734,11 +789,19 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 }
             }
             Event::MusicFade => {
-                if let Some(name) = &b.music {
-                    let (sounds, backend) = ctx.sounds();
-                    let n = sounds.music_number(name);
-                    sounds.fade_out_music_number(backend, n);
+                fade_music(ctx, b.music.as_deref());
+            }
+            Event::Stored { stock, unit } => {
+                if let Some(u) = ctx.global().party.get_mut(stock) {
+                    *u = unit;
                 }
+            }
+            Event::Results => {
+                let g = ctx.global();
+                store_party(g, f);
+                b.stored = true;
+                b.results = Some(Results::new(g, f.rewards, b.call.parts().0));
+                ctx.load_more_text("battle", "MISCACTION");
             }
             // The next shot sets the camera and the units shown.
             Event::ViewBack => b.old_view = None,
@@ -753,18 +816,32 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 let g = ctx.global();
                 g.macca = (g.macca + n).clamp(0, MOST_MACCA);
             }
-            Event::Call { place, demon } => {
+            Event::Call { place, demon, stock } => {
+                let enemy = stock.is_none();
                 // Those that left make room, and everyone moves up.
                 for form in b.forms.iter_mut().filter(|f| f.gone) {
                     form.used = false;
                 }
-                b.forms[place] = Form::called(demon);
-                b.enemy_gap = battle_units::line_up(&mut b.forms, true, b.enemy_gap);
-                let spots: Vec<_> =
-                    battle_units::ENEMIES.filter(|&i| b.forms[i].used).map(|i| (i, b.forms[i].pos)).collect();
+                b.forms[place] = Form::called(demon, stock);
+                if enemy {
+                    b.enemy_gap = battle_units::line_up(&mut b.forms, true, b.enemy_gap);
+                } else {
+                    battle_units::line_up(&mut b.forms, false, 0.0);
+                }
+                let spots: Vec<_> = (0..b.forms.len())
+                    .filter(|&i| b.forms[i].used && b.forms[i].enemy == enemy)
+                    .map(|i| (i, b.forms[i].pos))
+                    .collect();
                 let form = &b.forms[place];
-                let form = battle_flow::Form::new(form.visual, form.pos, form.rot, false, None);
-                let unit = battle_flow::enemy_unit(ctx.global(), demon);
+                let form = battle_flow::Form::new(form.visual, form.pos, form.rot, !enemy, stock);
+                let g = ctx.global();
+                let unit = match stock.and_then(|k| g.party.get_mut(k)) {
+                    Some(u) => {
+                        u.flag |= IN_BATTLE;
+                        u.clone()
+                    }
+                    None => battle_flow::enemy_unit(g, demon),
+                };
                 f.join(place, unit, form, &spots);
                 prepare_enemies(ctx, f);
             }
@@ -788,15 +865,76 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
     if !f.done {
         return false;
     }
-    let units = f.party_units();
-    let g = ctx.global();
-    for (k, u) in units {
+    if !b.stored {
+        store_party(ctx.global(), f);
+    }
+    log::info!("battle: over, back to the field");
+    true
+}
+
+/// The party's units as the battle leaves them.
+fn store_party(g: &mut crate::global::GlobalWork, f: &Fight) {
+    for (k, u) in f.party_units() {
         if let Some(slot) = g.party.get_mut(k) {
             *slot = u;
         }
     }
-    log::info!("battle: over, back to the field");
-    true
+}
+
+fn fade_music<C: EventHost>(ctx: &mut C, name: Option<&str>) {
+    if let Some(name) = name {
+        let (sounds, backend) = ctx.sounds();
+        let n = sounds.music_number(name);
+        sounds.fade_out_music_number(backend, n);
+    }
+}
+
+/// One tick of the results screen. At its end what was won is handed out; whether that is now.
+fn count_results<C: EventHost>(ctx: &mut C, r: &mut Results, forms: &[Form]) -> bool {
+    let party = ctx.global().party.clone();
+    let mut asks = Vec::new();
+    r.tick(&party, &|button, context, check| ctx.name_pad(button, context, check), &mut asks);
+    let mut over = false;
+    for a in asks {
+        match a {
+            Ask::Se(n) => {
+                let (sounds, backend) = ctx.sounds();
+                sounds.play_effect(backend, n);
+            }
+            Ask::Black => ctx.fade().fade_out(0, 0, 0, 0),
+            Ask::FadeIn(ticks) => ctx.fade().fade_in_from_current(ticks),
+            Ask::FadeOut(ticks) => ctx.fade().fade_out(0, 0, 0, ticks),
+            Ask::Clear => {
+                for id in forms.iter().filter_map(|f| f.unit) {
+                    ctx.scene().show_unit(id, false);
+                }
+            }
+            Ask::Over => over = true,
+        }
+    }
+    if over {
+        let g = ctx.global();
+        r.give(g);
+        let (exp, macca) = r.exp_and_macca();
+        log::info!("battle: won {exp} experience, {macca} macca, items {:?}", r.rewards.items);
+        if battle_rewards::levels_wait(g) {
+            log::warn!("level ups are not ported: the experience is kept, the levels wait");
+        }
+    }
+    over
+}
+
+/// The results screen as it is this tick.
+fn results_screen<C: EventHost>(ctx: &mut C, r: &Results) -> battle_panel::ResultsScreen {
+    let (exp, macca) = r.exp_and_macca();
+    let items = if r.items_shown { r.items() } else { Vec::new() };
+    let items = items.into_iter().map(|(i, n)| (item_name(ctx, i.into()), n)).collect();
+    let mut rows = Vec::new();
+    for row in &r.rows {
+        let unit = ctx.global().party[row.unit].clone();
+        rows.push((row.clone(), unit_name(ctx, &unit)));
+    }
+    battle_panel::ResultsScreen { exp, macca, items, rows }
 }
 
 fn prepare<C: EventHost>(ctx: &mut C, b: &mut Battle) {

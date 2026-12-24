@@ -56,14 +56,15 @@ pub struct Form {
 }
 
 impl Form {
-    /// An enemy called during the battle, its model asked for.
-    pub fn called(demon: u16) -> Self {
+    /// An enemy, or a unit of the stock, called during the battle, its model asked for.
+    pub fn called(demon: u16, stock: Option<usize>) -> Self {
         Self {
             used: true,
-            enemy: true,
+            enemy: stock.is_none(),
+            stock,
             demon,
             visual: visual(demon),
-            rot: [0.0, 0.0, 0.0, 1.0],
+            rot: if stock.is_none() { [0.0, 0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0, 0.0] },
             load: Load::Asked,
             called: true,
             ..Self::default()

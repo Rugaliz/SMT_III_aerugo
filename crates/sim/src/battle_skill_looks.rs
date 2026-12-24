@@ -731,3 +731,9 @@ pub static HERO_SKILL_MOTIONS: [Motion; 18] = [
     m(20, 1, 15, 1.0, 1e+02, 1),
     m(21, 2, 30, 1.0, 1.8e+02, 3),
 ];
+
+/// The hero's motion when it calls a demon.
+pub const HERO_SUMMON_MOTION: Motion = m(24, 1, 58, 1.0, 1e+02, 1);
+
+/// The hero's motion when it uses an item.
+pub const HERO_ITEM_MOTION: Motion = m(4, 1, 32, 1.0, 1e+02, 1);
