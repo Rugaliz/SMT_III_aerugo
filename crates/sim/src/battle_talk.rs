@@ -14,14 +14,48 @@ const CURSING: i32 = 0x18B;
 const LOAN: i32 = 0x191;
 const DUEL: i32 = 0x193;
 const DARK_TALK: i32 = 0x1A5;
-const HELPERS: std::ops::RangeInclusive<i32> = 0x199..=0x1A4;
+/// What party members help with, and the skills that do (one of them only among its own race).
+const HAGGLE: [i32; 1] = [0x199];
+const CALM: [i32; 3] = [0x19A, 0x1A2, 0x1A3];
+const DETAIN: [i32; 2] = [0x19B, 0x1A3];
+const PERSUADE: [i32; 8] = [KINSHIP, CHARMING, 0x19E, 0x19F, 0x1A0, 0x1A1, 0x1A3, 0x1A4];
+const KINSHIP: i32 = 0x19C;
+const CHARMING: i32 = 0x19D;
+/// The likeliest one, and one more with words of its own for one demon each.
+const SOOTHING: i32 = 0x1A2;
+const SETTLING: i32 = 0x1A3;
+/// Demons the charming one never works on.
+const UNCHARMED: [u16; 6] = [0x3A, 0x3C, 0x3D, 0x5A, 0x5B, 0x5C];
+/// The skills whose helper may get on well with the demon.
+const HELP_AFFINITY: [i32; 8] = [0x19C, 0x19D, 0x19E, 0x19F, 0x1A0, 0x1A1, 0x1A3, 0x1A4];
+/// What is told of each helper's skill.
+const HELP_TOLD: [(i32, i32); 10] = [
+    (0x199, 0xC),
+    (0x19A, 0xD),
+    (0x19B, 0xF),
+    (0x19C, 0x10),
+    (0x19D, 0x12),
+    (0x19E, 0x13),
+    (0x19F, 0x14),
+    (0x1A2, 0xE),
+    (0x1A3, 0x15),
+    (0x1A4, 0x11),
+];
+/// What a demon that is persuaded says to it.
+const PERSUADED: [(i32, i32); 6] =
+    [(0x1A2, 0x6E), (0x1A4, 0x6F), (0x19D, 0x70), (0x19E, 0x71), (0x19F, 0x72), (0x1A3, 0x73)];
+/// Skills one brings to help at most.
+const HELP_MOST: usize = 8;
 /// The skill of a talker who is teased.
 const TEASED: i32 = 0x163;
 
-/// How a talk ends: nothing came of it, the demon leaves, anger, the hero fell, the demon joins.
+/// How a talk ends: nothing came of it, the demon leaves, it joins to be spared, anger, it is not
+/// spared, the hero fell, the demon joins.
 pub const NOTHING: u8 = 1;
 pub const LEAVES: u8 = 2;
+pub const SPARED: u8 = 3;
 pub const ANGER: u8 = 4;
+pub const NOT_SPARED: u8 = 7;
 pub const HERO_FELL: u8 = 8;
 pub const JOINS: u8 = 9;
 
@@ -60,13 +94,16 @@ const REPLY: u32 = 15;
 const COUNTED_ITEMS: i32 = 0x70;
 const MOST_ITEMS: u8 = 99;
 
-/// Why one talks: asked by the player, out of one's mind, or an enemy after a failed escape.
+/// Why one talks: asked by the player, out of one's mind, an enemy after a failed escape, one that
+/// begs for its life, or one that wants what another got.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Why {
     #[default]
     Asked,
     Panicking,
     FailedEscape,
+    Begging,
+    JoiningIn,
 }
 
 /// What a demon asks for.
@@ -94,8 +131,31 @@ pub enum Ask {
         place: usize,
         to: usize,
     },
-    /// The camera shows both talkers, one alone, or turns to one that butts in.
-    Both,
+    /// It steps back from the one at `to`, away from it.
+    Back {
+        place: usize,
+        to: usize,
+    },
+    /// It is put unseen behind where one talks to the one at `to`; it comes forward from there, in sight.
+    Behind {
+        place: usize,
+        to: usize,
+    },
+    StepUp {
+        place: usize,
+        to: usize,
+    },
+    /// One that faded out has its look back; it goes home.
+    Restore(usize),
+    Home(usize),
+    /// A unit is shown or hidden.
+    Seen(usize, bool),
+    /// The name of a skill.
+    Name(i32),
+    /// The camera looks at both talkers over a helper's shoulder.
+    Helper(usize),
+    /// The camera shows both talkers (who stands before the demon), one alone, or turns to one that butts in.
+    Both(usize),
     One(usize),
     Butt(usize),
     /// The word "talk" over a place.
@@ -217,10 +277,34 @@ pub struct Talk {
     pondering: i32,
     wavering: i32,
     well_then: i32,
-    helper_logged: bool,
+    /// Who may help, with their skills, until they have.
+    helpers: Option<Vec<(usize, Vec<i32>)>>,
+    /// Who helps, and stands before the demon for the talker; with what; and where that leads.
+    helper: usize,
+    helps: bool,
+    help_skill: i32,
+    worked: Step,
+    failed: Step,
+    /// What the demon says to a helper it likes.
+    liked: Option<i32>,
+    /// Where to go once the talker is back.
+    back: Step,
+    /// What a demon that begs offers: itself, macca, an item, information.
+    offer: i32,
+    news: i32,
+    /// The talk brought something.
+    pub paid: bool,
 }
 
-fn talks(u: &Unit) -> bool {
+/// The first of the skills that help in talks.
+const HELP_FIRST: i32 = 0x199;
+
+fn listed_help(skill: i32) -> bool {
+    (TALK..TALK + SKILLS.len() as i32).contains(&skill) && skill_row(skill).kind == 7
+}
+
+/// Whether a unit is in a state to talk.
+pub fn talks(u: &Unit) -> bool {
     !SPEECHLESS.contains(&(u.bad_status & STATUS))
 }
 
@@ -388,8 +472,13 @@ impl World<'_> {
 
 impl Talk {
     pub fn new(why: Why, talker: usize, demon: usize, skill: i32) -> Self {
-        let step = if why == Why::FailedEscape { (16, 1) } else { (1, 7) };
-        let skill = if why == Why::FailedEscape { TALK } else { skill };
+        let step = match why {
+            Why::Asked | Why::Panicking => (1, 7),
+            Why::FailedEscape => (16, 1),
+            Why::Begging => (15, 1),
+            Why::JoiningIn => (14, 1),
+        };
+        let skill = if matches!(why, Why::FailedEscape | Why::Begging) { TALK } else { skill };
         Self { why, talker, demon, skill, step, ..Self::default() }
     }
 
@@ -401,6 +490,9 @@ impl Talk {
 
     /// One tick. How the talk ended, once it has.
     pub fn tick(&mut self, w: &mut World, voice: &mut Voice) -> Option<u8> {
+        if self.helpers.is_none() {
+            self.gather(w);
+        }
         match self.state {
             State::Speaking => {
                 voice.say = self.line;
@@ -437,7 +529,7 @@ impl Talk {
                     Go(s) => self.next = Some(s),
                     End(r) => self.result = Some(r),
                 }
-                let shown = |a: &Ask| matches!(a, Ask::Both | Ask::One(_) | Ask::Party(_));
+                let shown = |a: &Ask| matches!(a, Ask::Both(_) | Ask::One(_) | Ask::Party(_));
                 if !w.asks.iter().all(shown) || self.pending() {
                     return None;
                 }
@@ -524,19 +616,56 @@ impl Talk {
         }
     }
 
-    /// Whether a party member could help here. (Their help is not ported: the talk goes on without it.)
-    fn helper(&mut self, w: &World) -> bool {
+    /// Who of the party may help, and with what.
+    fn gather(&mut self, w: &World) {
         let able = |i: &usize| {
             let p = &w.places[*i];
-            *i != self.talker
-                && p.alive()
-                && talks(&p.unit)
-                && p.unit.skills.iter().any(|s| HELPERS.contains(s))
+            *i != self.talker && p.flag & 1 != 0 && p.alive() && talks(&p.unit)
         };
-        if (0..4).any(|i| able(&i)) && !std::mem::replace(&mut self.helper_logged, true) {
-            log::warn!("talks: the help of a party member is not ported");
+        let known = |i: usize| {
+            let own = w.places[i].unit.skills.iter().copied();
+            own.filter(|&s| HELP_FIRST <= s && listed_help(s)).take(HELP_MOST).collect()
+        };
+        let mut l: Vec<(usize, Vec<i32>)> = (0..4)
+            .filter(|&i| i != self.talker && w.places[i].flag & 1 != 0)
+            .map(|i| (i, if able(&i) { known(i) } else { Vec::new() }))
+            .collect();
+        // The quickest first, in the order the original's sort leaves equals in.
+        let agility = |n: usize| party::stat(&w.places[n].unit, 4);
+        for a in 0..l.len() {
+            for b in a + 1..l.len() {
+                if agility(l[a].0) < agility(l[b].0) {
+                    l.swap(a, b);
+                }
+            }
         }
-        false
+        self.helpers = Some(l);
+    }
+
+    /// The first party member with a skill for this steps in (each once in a talk): it works out or it does not.
+    fn call_helper(&mut self, w: &mut World, with: &[i32], worked: Step, failed: Step) -> Option<Then> {
+        let kin = race(&w.places[self.demon].unit);
+        let l = self.helpers.as_mut()?;
+        for (i, own) in l.iter_mut() {
+            let same = race(&w.places[*i].unit) == kin;
+            let fits = |s: &&i32| with.contains(s) && (**s != KINSHIP || same);
+            let of: Vec<i32> = own.iter().filter(fits).copied().collect();
+            if of.is_empty() {
+                continue;
+            }
+            (self.helper, self.help_skill) = (*i, of[w.rng.below(of.len() as u32) as usize]);
+            own.clear();
+            (self.worked, self.failed) = (worked, failed);
+            log::debug!("talk: place {} helps with skill {:#x}", self.helper, self.help_skill);
+            return Some(Go((6, 52)));
+        }
+        None
+    }
+
+    /// The talker comes back to the front, if a helper stands there; then `next`.
+    fn talker_back(&mut self, next: Step) -> Then {
+        self.back = next;
+        Go((6, 74))
     }
 
     /// A refusal or failure ends the talk; with the dying curse first.
@@ -738,10 +867,13 @@ impl Talk {
             }
             (1, 31) => match phase {
                 0 => {
-                    if self.why != Why::FailedEscape {
-                        w.asks.push(Ask::Forward { place: self.talker, to: self.demon });
-                        w.asks.push(Ask::Both);
+                    let (p, d) = (self.talker, self.demon);
+                    match self.why {
+                        Why::Asked | Why::Panicking => w.asks.push(Ask::Forward { place: p, to: d }),
+                        Why::Begging | Why::JoiningIn => w.asks.push(Ask::Forward { place: d, to: p }),
+                        Why::FailedEscape => return Stay,
                     }
+                    w.asks.push(Ask::Both(p));
                     Stay
                 }
                 1 => Stay,
@@ -1081,10 +1213,12 @@ impl Talk {
             (6, 42 | 70) => Go(if self.demand == Demand::Life { (11, 2) } else { (6, 22) }),
             (6, 48) if self.lowered >= 3 => Go((10, 1)),
             (6, 48) => {
-                if self.demand == Demand::Macca {
-                    self.helper(w);
-                }
                 self.then = (6, 9);
+                if self.demand == Demand::Macca
+                    && let Some(t) = self.call_helper(w, &HAGGLE, (6, 58), (6, 63))
+                {
+                    return t;
+                }
                 Go((6, 65))
             }
             (6, 22) => {
@@ -1117,7 +1251,9 @@ impl Talk {
                 self.go_saying(w, self.wavering, (6, 28))
             }
             (6, 28) => {
-                self.helper(w);
+                if let Some(t) = self.call_helper(w, &PERSUADE, (6, 29), (6, 33)) {
+                    return t;
+                }
                 let grown = w.grown();
                 if self.offers < 2 && grown {
                     return Go((6, 36));
@@ -1135,9 +1271,10 @@ impl Talk {
             {
                 Go((9, 1))
             }
-            (6, 36 | 37) => {
-                let n = 0x5C + self.offers.min(4);
-                self.go_saying(w, n, (6, 39))
+            (6, 36..=38) => {
+                let n = 0x5C + self.offers.clamp(1, 4);
+                self.say(w, n);
+                self.talker_back((6, 39))
             }
             (6, 39) => {
                 let row = tables::FURTHER[usize::from(talker_of(e.id).further)];
@@ -1179,9 +1316,9 @@ impl Talk {
                 if w.enemies == 1 && self.offers > 3 && w.below(10) < 6 {
                     return self.go_saying(w, 0x61, (9, 1));
                 }
-                self.helper(w);
-                self.go_saying(w, 0x62, (10, 23))
+                self.go_saying(w, 0x62, (6, 44))
             }
+            (6, 44) => self.call_helper(w, &DETAIN, (6, 46), (6, 47)).unwrap_or(Go((10, 23))),
             (6, 65) => {
                 if self.won != 0 {
                     return Go((10, 1));
@@ -1221,6 +1358,227 @@ impl Talk {
                 (self.right, self.wrong) = ((6, 24), (6, 65));
                 self.go_saying(w, if self.won == 0 { 0x3E } else { 0x38 }, (7, 3))
             }
+
+            // ---- A party member helps.
+            (6, 52) => {
+                self.hush = true;
+                self.liked = None;
+                Go((6, 53))
+            }
+            (6, 53) => {
+                let (talker, helper, demon) = (self.talker, self.helper, self.demon);
+                match phase {
+                    0 => {
+                        w.asks.push(Ask::Helper(helper));
+                        let n = HELP_TOLD.iter().find(|t| t.0 == self.help_skill).map_or(0, |t| t.1);
+                        self.tell(n);
+                    }
+                    1 => {
+                        self.hush = true;
+                        w.asks.extend([
+                            Ask::Both(talker),
+                            Ask::Back { place: talker, to: demon },
+                            Ask::Seen(helper, false),
+                            Ask::Behind { place: helper, to: demon },
+                        ]);
+                        self.wait = 10;
+                    }
+                    2 => {
+                        w.asks.extend([
+                            Ask::Seen(talker, false),
+                            Ask::Restore(talker),
+                            Ask::StepUp { place: helper, to: demon },
+                            Ask::Seen(helper, true),
+                            Ask::Both(helper),
+                        ]);
+                        self.helps = true;
+                        self.wait = 5;
+                    }
+                    3 => {
+                        w.asks.push(Ask::Name(self.help_skill));
+                        self.wait = 60;
+                    }
+                    _ => return Go((6, 54)),
+                }
+                Stay
+            }
+            (6, 54) => {
+                let own = [(SOOTHING, 0x14, 2, 0x58), (SETTLING, 0xF, 6, 0x59)];
+                let id = w.places[self.helper].unit.id;
+                if let Some(o) = own.iter().find(|o| (o.0, o.1) == (self.help_skill, id)) {
+                    self.put(tables::VOICES[o.2][0], o.3, false);
+                }
+                Go((6, 56))
+            }
+            (6, 56) => {
+                let h = w.places[self.helper].unit.clone();
+                if HELP_AFFINITY.contains(&self.help_skill) {
+                    for &(from, to, words) in
+                        skill_row(self.help_skill).well.iter().filter(|l| (l.0, l.1) != (0, 0))
+                    {
+                        let mine = suits(&h, &e, from, true, w.moon, w.rng);
+                        let its = suits(&e, &h, to, true, w.moon, w.rng);
+                        if mine && its {
+                            self.liked = Some(words);
+                            break;
+                        }
+                    }
+                }
+                Go((6, 57))
+            }
+            (6, 57) => {
+                let mut chance = if self.help_skill == SOOTHING { 85 } else { 70 };
+                let (mine, its) = self.wits(w);
+                if its + 5 < mine {
+                    chance += 10;
+                } else if mine < its - 5 {
+                    chance -= 10;
+                }
+                if self.help_skill == CHARMING && UNCHARMED.contains(&e.id) {
+                    chance = 0;
+                }
+                Go(if w.below(100) < chance { self.worked } else { self.failed })
+            }
+            // It wavers no more...
+            (6, 29) => match self.liked {
+                Some(n) => {
+                    self.say_affinity(w, n);
+                    Go((6, 31))
+                }
+                None => Go((6, 32)),
+            },
+            (6, 31) if w.below(10) == 0 => {
+                self.say(w, 0x114);
+                self.talker_back((6, 39))
+            }
+            (6, 31) => Go((9, 1)),
+            (6, 32) if w.below(10) < 2 => Go((6, 34)),
+            (6, 32) => {
+                if let Some(t) = PERSUADED.iter().find(|t| t.0 == self.help_skill) {
+                    self.say(w, t.1);
+                }
+                Go((9, 1))
+            }
+            // ...or is not persuaded.
+            (6, 33) if self.help_skill == CHARMING && UNCHARMED.contains(&e.id) => {
+                self.go_saying(w, 0x8E, (6, 38))
+            }
+            (6, 33) => {
+                w.below(10);
+                Go((6, 34))
+            }
+            (6, 34) => self.go_saying(w, 0x47, (6, 38)),
+            // It is held back from making off, or not.
+            (6, 46) => {
+                (self.offers, self.won) = (0, 0);
+                self.say(w, 0x4F);
+                self.talker_back((6, 9))
+            }
+            (6, 47) => {
+                self.put(tables::HELP_LATER, 9, false);
+                self.wait = 60;
+                Go((10, 29))
+            }
+            // It takes half, or no less.
+            (6, 58) => {
+                self.lowered += 1;
+                self.amount = self.amount * 50 / 100;
+                self.macca = self.amount;
+                self.say(w, 0x59 + self.lowered);
+                self.talker_back((6, 60))
+            }
+            (6, 60) => self.go_saying(w, 0x54 + self.lowered, (6, 70)),
+            (6, 63) if phase == 0 => self.reply(w, false),
+            (6, 63) => {
+                self.say(w, 0x53);
+                self.talker_back((6, 64))
+            }
+            (6, 64) => self.go_saying(w, 0x54, (6, 70)),
+            (6, 74) if !self.helps => Go(self.back),
+            (6, 74) => {
+                let (talker, helper, demon) = (self.talker, self.helper, self.demon);
+                match phase {
+                    0 => w.asks.extend([
+                        Ask::Back { place: helper, to: demon },
+                        Ask::Seen(talker, false),
+                        Ask::Behind { place: talker, to: demon },
+                        Ask::Both(talker),
+                    ]),
+                    1 => w.asks.extend([
+                        Ask::Seen(helper, false),
+                        Ask::Restore(helper),
+                        Ask::Home(helper),
+                        Ask::Seen(talker, true),
+                        Ask::StepUp { place: talker, to: demon },
+                    ]),
+                    _ => {
+                        self.helps = false;
+                        return Go(self.back);
+                    }
+                }
+                self.wait = 10;
+                Stay
+            }
+
+            // ---- Another wants what the last one got.
+            (14, 1) => arrive(self, (14, 2)),
+            (14, 2) if phase == 0 => self.reply(w, true),
+            (14, 2) => self.go_saying(w, 0x110, (1, 30)),
+
+            // ---- The last one begs for its life.
+            (15, 1) => arrive(self, (15, 5)),
+            (15, 5) => {
+                self.offer = w.below(4);
+                if WILD.contains(&kin) {
+                    self.offer = 0;
+                }
+                if self.offer == 0 && (w.known(e.id) || w.stock_full() || w.hero_level() < le) {
+                    self.offer = 1;
+                }
+                if self.offer == 2 {
+                    self.item = w.gift(&talker_of(e.id).gifts).max(1);
+                    if w.item_full(self.item) {
+                        self.offer = 1;
+                    }
+                }
+                if self.offer == 1 {
+                    self.macca = w.small_macca(le);
+                }
+                self.go_saying(w, 0x10A + self.offer, (15, 7))
+            }
+            (15, 7) if phase == 0 => {
+                self.choose(w, 0xD2);
+                Stay
+            }
+            (15, 7) if self.answer != 0 => self.end_with(w, 0x115, NOT_SPARED),
+            (15, 7) => {
+                let kept = if talker_of(e.id).faithless { 40 } else { 85 };
+                Go(if w.below(100) < kept { (15, 10) } else { (15, 20) })
+            }
+            (15, 10) if phase == 0 => self.reply(w, true),
+            (15, 10) => {
+                self.go_saying(w, if self.offer == 0 { 0x117 } else { 0x10F }, (15, 11 + self.offer as u8))
+            }
+            (15, 11) => {
+                self.tell(2);
+                End(SPARED)
+            }
+            (15, 12 | 13) => {
+                self.tell(if self.offer == 1 { 3 } else { 5 });
+                Go((15, 17))
+            }
+            (15, 17) => {
+                self.heard_out(w, self.offer == 2);
+                Go((10, 29))
+            }
+            (15, 14) => {
+                let of = if w.below(2) == 0 { 0 } else { 30 };
+                self.news = of + w.below(30);
+                self.put(Self::file(w, self.demon, 3), self.news, false);
+                Go((10, 28))
+            }
+            (15, 20) if phase == 0 => Stay,
+            (15, 20) => self.end_with(w, 0x10E, ANGER),
 
             // ---- Questions.
             (7, 3) => {
@@ -1276,7 +1634,7 @@ impl Talk {
                     && !matches!(e.id, 0x5C | 0x61)
                     && w.below(10) < 8
                 {
-                    return Go((6, 21));
+                    return self.talker_back((6, 21));
                 }
                 w.asks.push(Ask::One(self.demon));
                 Go(match wants {
@@ -1292,6 +1650,7 @@ impl Talk {
             (9, 3) if w.stock_full() => Go((9, 6)),
             (9, 3) if w.hero_level() < le => self.go_saying(w, 0xAC, (9, 10)),
             (9, 3) => {
+                self.paid = true;
                 self.tell(2);
                 Go((9, 7))
             }
@@ -1311,6 +1670,7 @@ impl Talk {
                 Go((9, 15))
             }
             (9, 15) => {
+                self.paid = true;
                 self.heard_out(w, false);
                 if self.skill == LOAN {
                     let n = &mut w.g.talks.loans[usize::from(kin) & 0x3F];
@@ -1340,6 +1700,7 @@ impl Talk {
                 Go((9, 18))
             }
             (9, 18) => {
+                self.paid = true;
                 self.heard_out(w, true);
                 Go((10, 28))
             }
@@ -1356,6 +1717,7 @@ impl Talk {
                 }
                 _ => {
                     let n = w.below(30) + if self.answer != 0 { 30 } else { 0 };
+                    self.paid = true;
                     self.put(Self::file(w, self.demon, 3), n, false);
                     Go((10, 28))
                 }
@@ -1375,10 +1737,23 @@ impl Talk {
             (10, 2) if phase == 0 => self.reply(w, false),
             (10, 2) => {
                 let n = 0xD7 + w.below(2);
-                self.go_saying(w, n, (10, 6))
+                self.go_saying(w, n, (10, 3))
+            }
+            (10, 3) => self.call_helper(w, &CALM, (10, 10), (10, 5)).unwrap_or(Go((10, 6))),
+            (10, 5) if phase == 0 => self.reply(w, false),
+            (10, 5) => {
+                w.asks.push(Ask::One(self.demon));
+                self.go_saying(w, 0xDA, (10, 6))
+            }
+            (10, 10) => {
+                (self.offers, self.won) = (0, 0);
+                match self.liked {
+                    Some(n) => self.say_affinity(w, n),
+                    None => self.say(w, 0xD9),
+                }
+                self.talker_back((6, 9))
             }
             (10, 6) => {
-                self.helper(w);
                 w.asks.push(Ask::One(self.demon));
                 let n = 0xDB + self.parting(w, wants);
                 self.say(w, n);
@@ -1433,7 +1808,7 @@ impl Talk {
             (10, 29) => End(LEAVES),
             (10, 33) => match phase {
                 0 => {
-                    w.asks.push(Ask::Both);
+                    w.asks.push(Ask::Both(self.talker));
                     Stay
                 }
                 1 => {
@@ -1558,6 +1933,9 @@ impl Talk {
             } else if mine < its - 5 {
                 shift(-10, 5);
             }
+        }
+        if self.why == Why::JoiningIn {
+            r = [70, 20, 5, 5];
         }
         let grown = w.grown();
         if self.won == 1 {
@@ -1767,5 +2145,76 @@ mod tests {
             assert!((400..=850).contains(&w.asked_macca_again(50)));
         }
         assert_eq!([4, 5, 14].map(tens), [1, 10, 10]);
+    }
+
+    /// A scene with a demon of the party that knows `skill`.
+    fn helped(skill: i32, seed: u32) -> Scene {
+        let mut s = scene(PIXIE, 60, seed);
+        s.g.set_flag(GROWN);
+        s.places[2] = Place { unit: unit(0x20, 3, 20), flag: 1, ..Place::default() };
+        s.places[2].unit.skills = vec![1, skill];
+        s
+    }
+
+    #[test]
+    fn helpers_step_in_and_go_back() {
+        for skill in HELP_FIRST..=0x1A4 {
+            let (mut helps, mut returns) = (0, 0);
+            for seed in 1..1500 {
+                let mut s = helped(skill, seed);
+                s.enemies = 2;
+                let (_, asks, lines) = ask(&mut s, TALK, (seed % 3 == 0).into());
+                let at = |a: &Ask| asks.iter().position(|b| a == b);
+                let Some(i) = at(&Ask::Helper(2)) else { continue };
+                helps += 1;
+                // Once in a talk; the talker goes, then the helper comes.
+                assert_eq!(asks.iter().filter(|a| **a == Ask::Helper(2)).count(), 1);
+                assert!(i < at(&Ask::Back { place: 0, to: 4 }).unwrap());
+                assert!(at(&Ask::Back { place: 0, to: 4 }) < at(&Ask::StepUp { place: 2, to: 4 }));
+                assert!(at(&Ask::Name(skill)).is_some());
+                returns += usize::from(at(&Ask::Home(2)).is_some());
+                assert!(!lines.is_empty());
+            }
+            // Kinship only works among one race.
+            assert_eq!(helps > 0, skill != KINSHIP, "{skill:#x}");
+            assert_eq!(returns > 0, skill != KINSHIP, "{skill:#x}");
+        }
+    }
+
+    #[test]
+    fn a_haggler_halves_the_price() {
+        let halved = (1..500).any(|seed| {
+            let mut s = helped(0x199, seed);
+            let (_, _, lines) = ask(&mut s, TALK, 1);
+            let Some(i) = lines.iter().position(|l| l.number == 0x5A) else { return false };
+            let asked = lines[..i].iter().rev().find(|l| l.number == 0x3F).unwrap().macca;
+            assert_eq!((lines[i + 1].number, lines[i + 1].macca), (0x55, asked / 2));
+            true
+        });
+        assert!(halved);
+    }
+
+    #[test]
+    fn begging_ends_as_it_should() {
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 1..400 {
+            for answer in 0..2 {
+                let mut s = scene(PIXIE, 60, seed * 0x1_0001 % 0x7FFF_FFFF + 1);
+                let t = Talk::new(Why::Begging, 0, 4, TALK);
+                let (r, asks, lines) = talk(&mut s, t, answer);
+                assert_eq!(asks[0], Ask::Forward { place: 4, to: 0 });
+                assert!((0x10A..=0x10D).contains(&lines[0].number));
+                assert_eq!(answer == 1, r == NOT_SPARED);
+                seen.insert(r);
+            }
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), [LEAVES, SPARED, ANGER, NOT_SPARED]);
+    }
+
+    #[test]
+    fn one_that_joins_in_bargains() {
+        let mut s = scene(PIXIE, 60, 2);
+        let (_, _, lines) = talk(&mut s, Talk::new(Why::JoiningIn, 0, 4, TALK), 0);
+        assert_eq!((lines[0].number, lines[1].number), (0x110, 0xF));
     }
 }

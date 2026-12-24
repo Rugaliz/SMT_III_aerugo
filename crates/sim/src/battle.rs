@@ -820,6 +820,7 @@ fn prepare_enemies<C: EventHost>(ctx: &mut C, fight: &mut Fight) {
 fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
     if b.phase == 3 && b.fight.is_none() {
         let difficulty = ctx.config_value(crate::script_process::CONFIG_DIFFICULTY);
+        let area = ctx.field().field;
         let remembers = REMEMBER_SETTINGS.map(|n| ctx.config_value(n) != 0);
         let g = ctx.global();
         let units = b
@@ -851,6 +852,7 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
             state: b.start_state,
             boss_rush: battle_rewards::in_boss_rush(g, b.call.parts().0),
             remembers,
+            area,
         };
         // The flags the enemies' scripts keep for one battle.
         for n in SCRIPT_FLAGS {

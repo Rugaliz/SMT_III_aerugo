@@ -20,6 +20,7 @@ pub const CUT_SECOND: u8 = 9;
 /// Both of a talk; the demon alone.
 pub const TALK_BOTH: u8 = 14;
 pub const TALK_ONE: u8 = 15;
+pub const TALK_HELP: u8 = 16;
 pub const PLAYER_SIDE: u8 = 20;
 pub const ENEMY_SIDE: u8 = 21;
 pub const ENEMY_BAD: u8 = 25;
@@ -29,6 +30,8 @@ const DEG_10: f32 = 0.174_532_92;
 const DEG_15: f32 = 0.261_799_4;
 /// How far a talk's view is turned from its line.
 const TALK_TURN: f32 = std::f32::consts::FRAC_PI_6;
+/// Half the view that both talkers must fit in when a helper steps in.
+const HELP_VIEW: f32 = 0.495_673_48;
 const DEG_20: f32 = 0.349_065_84;
 const DEG_24: f32 = 0.418_879_03;
 const DEG_27: f32 = 0.471_238_88;
@@ -462,6 +465,7 @@ impl Shots {
             }
             TALK_BOTH => self.both_start(b, i),
             TALK_ONE => self.one_start(b, i),
+            TALK_HELP => self.help_start(b, i),
             ENEMY_BAD => {
                 self.whole_side(b, true, DEG_10, DEG_10);
                 let c = i.commander.map_or(self.target, |c| b[c].middle());
@@ -482,6 +486,10 @@ impl Shots {
             COMMAND | COMMAND_BAD if self.turn != i.turn => self.command(b, i),
             TALK_BOTH => self.both_run(b, i),
             TALK_ONE => self.one_run(b, i),
+            TALK_HELP => {
+                self.closing.rate *= 0.925;
+                self.distance = (1.0 - self.closing.rate) * self.closing.distance;
+            }
             ATTACK => self.attack_run(b, i),
             CUT_USER => self.user_run(b, i, rng),
             CUT_FIRST | CUT_SECOND => self.targets_run(b, i, rng),
@@ -565,6 +573,38 @@ impl Shots {
             }
             _ => {}
         }
+    }
+
+    /// Both talkers (the two targets) over a helper's head, moving away; the party steps back where that is too near.
+    fn help_start(&mut self, b: &mut [Body], i: &Info) {
+        show_all(b, true);
+        let p = Self::first(b, i);
+        let e = (0..b.len()).rev().find(|n| i.targets & 1 << n != 0).unwrap_or(p);
+        let m = lerp(b[e].middle(), b[p].middle(), 0.5);
+        let half = |f: &Body| f.scale * f.r.max(f.h * 0.5) + len(sub(m, f.middle()));
+        let need = half(&b[p]).max(half(&b[e])) / atan(HELP_VIEW);
+        let h = &b[i.user];
+        let sr = h.sr();
+        let mut eye = h.middle();
+        eye[1] = -h.height();
+        let room = match sr {
+            r if r > 150.0 => r,
+            r if r > 90.0 => r * 1.5,
+            r => r * 2.0,
+        };
+        self.distance = len(sub(m, eye)) + room / atan(DEG_20);
+        if self.distance < need {
+            let back = need - self.distance;
+            for f in b.iter_mut().filter(|f| f.there && !f.enemy) {
+                f.pos[2] -= back;
+            }
+            eye[2] -= back;
+            self.distance = need;
+        }
+        self.target = m;
+        self.direction = unit(sub(m, eye));
+        b[i.user].face(m);
+        self.closing = Closing { distance: self.distance, rate: 0.5, ..Closing::default() };
     }
 
     // ---- Command shots.
