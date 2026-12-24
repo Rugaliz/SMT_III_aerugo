@@ -47,6 +47,9 @@ mod at {
     pub const FLOATS: usize = 1126;
     pub const FLAGS: usize = 2150;
     pub const ITEMS: usize = 7082;
+    pub const LOANS: usize = 7562;
+    pub const QUESTIONS: usize = 7626;
+    pub const BELIEFS: usize = 7630;
     pub const MOON: usize = 2662;
     pub const MACCA: usize = 2682;
     pub const MAX_STOCK: usize = 2690;
@@ -431,6 +434,11 @@ impl Slot {
         g.max_stock = i32_at(d, at::MAX_STOCK);
         g.stock_list = std::array::from_fn(|i| i32_at(d, at::STOCK_LIST + 4 * i));
         g.stock_count = i32_at(d, at::STOCK_COUNT);
+        g.talks = crate::global::Talks {
+            loans: std::array::from_fn(|i| d[at::LOANS + i]),
+            questions: std::array::from_fn(|i| d[at::QUESTIONS + i]),
+            beliefs: std::array::from_fn(|i| d[at::BELIEFS + i]),
+        };
         g.encounters = crate::encounter::Counters {
             distance: f32::from_bits(u32_at(d, at::ENCOUNTER_DISTANCE)),
             count: u16_at(d, at::ENCOUNTER_COUNT),

@@ -377,8 +377,10 @@ struct WithVariables<'a> {
 }
 
 impl TextContext for WithVariables<'_> {
+    /// (A speaker that is a variable is asked for as `<V` and its number.)
     fn localize(&self, id: &str) -> String {
-        self.text.localize(id)
+        let number = id.trim_matches(['<', '>']).strip_prefix('V').and_then(|n| n.parse().ok());
+        number.map_or_else(|| self.text.localize(id), |n| self.variable(n))
     }
 
     fn western(&self) -> bool {
@@ -734,20 +736,18 @@ impl MessageManager {
                 self.switch_speaker(env.view, false, false);
             } else {
                 i.speaker_panel = false;
-                let text = if speaker & 0x8000 != 0 {
-                    log::debug!(
-                        "speaker variable {}: script variables in text are not ported yet",
-                        speaker & 0x7FFF
-                    );
-                    None
+                // A name of the file, or what a variable holds.
+                let name = if speaker & 0x8000 != 0 {
+                    format!("<V{}>", speaker & 0x7FFF).into_bytes()
                 } else {
-                    let name = i.file.speaker_name(speaker);
-                    let mut t = message_text::analyze(&name, SPEAKER_START, env.text, false);
-                    for r in &mut t.runs {
-                        r.speed = SPEAKER_SPEED;
-                    }
-                    Some(t).filter(|t| !t.runs.is_empty())
+                    i.file.speaker_name(speaker)
                 };
+                let words = WithVariables { text: env.text, variables: &i.variables };
+                let mut t = message_text::analyze(&name, SPEAKER_START, &words, false);
+                for r in &mut t.runs {
+                    r.speed = SPEAKER_SPEED;
+                }
+                let text = Some(t).filter(|t| !t.runs.is_empty());
                 if text.is_none() {
                     i.stat &= !SPEAKER_MASK;
                     i.speaker_num = 0;

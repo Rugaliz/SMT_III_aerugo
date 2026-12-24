@@ -701,6 +701,9 @@ impl EventHost for Game {
     fn enemy_scripts(&mut self, second: bool) -> Option<Vec<u8>> {
         self.fixed(|t| t.enemy_scripts(usize::from(second)))
     }
+    fn message_file(&mut self, n: usize) -> Option<Vec<u8>> {
+        self.fixed(|t| t.message_file(n))
+    }
     fn load_enemy_texts(&mut self, edition: bool) {
         let (name, other) = if edition { ("AI_MSGD", "AI_MSG") } else { ("AI_MSG", "AI_MSGD") };
         self.messages.remove(other);

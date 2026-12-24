@@ -55,6 +55,7 @@ pub struct GlobalWork {
     pub encounters: crate::encounter::Counters,
     /// Which variant of the battle music comes next (moves on with each result screen; not saved).
     pub battle_music: u32,
+    pub talks: Talks,
 }
 
 /// Bytes of treasure bits, the first number of the second set, and the treasures whose taking also sets an event flag
@@ -117,6 +118,21 @@ pub struct Unit {
     pub inherited_kinds: [u8; 24],
     pub before: u16,
     pub before_exp: u32,
+}
+
+/// What talks with demons leave behind: loans taken from each race, questions asked of each kind, and how far answers
+/// have spoken for each belief (from 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Talks {
+    pub loans: [u8; 64],
+    pub questions: [u8; 4],
+    pub beliefs: [u8; 4],
+}
+
+impl Default for Talks {
+    fn default() -> Self {
+        Self { loans: [0; 64], questions: [0; 4], beliefs: [0; 4] }
+    }
 }
 
 /// The most macca the party carries.
@@ -219,6 +235,7 @@ impl Default for GlobalWork {
             treasure_high: [0; TREASURE_HIGH_BYTES],
             encounters: crate::encounter::Counters::default(),
             battle_music: 0,
+            talks: Talks::default(),
         }
     }
 }
@@ -238,6 +255,11 @@ impl GlobalWork {
             Some(have) if id < COUNTED_ITEMS => *have = (i32::from(*have) + n).clamp(0, MOST) as u8,
             _ => self.set_flag(ITEM_FLAGS + id),
         }
+    }
+
+    /// Whether the party has item `id`, one of those there is only one of.
+    pub fn item_owned(&self, id: i32) -> bool {
+        self.flag(ITEM_FLAGS + id)
     }
 
     /// Whether the downloadable story is on.

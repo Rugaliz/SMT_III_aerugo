@@ -23,6 +23,7 @@ use crate::battle_shots::{self, Body, Shots};
 use crate::battle_skill_looks::{
     HERO_ITEM_MOTION, HERO_SKILL_MOTIONS, HERO_SUMMON_MOTION, MOTION_KINDS, SKILL_LOOKS, SKILL_MOTIONS,
 };
+use crate::battle_talk::{self, Ask, Talk, Why};
 use crate::battle_turns::{Outcome, Press, Waiting, order};
 use crate::devil_ai_tables::{DEVIL_AI, ENEMY_FORMATS};
 use crate::effect_files::CutTimes;
@@ -114,6 +115,8 @@ pub const WON: u8 = 1;
 pub const HERO_FELL: u8 = 2;
 pub const ESCAPED: u8 = 3;
 pub const ALL_UNABLE: u8 = 6;
+/// Nobody is left after a talk.
+const TALKED_AWAY: u8 = 9;
 const CHAIN: u8 = 5;
 
 /// Action steps.
@@ -134,7 +137,7 @@ const CHECK3: u8 = 20;
 /// The script of an enemy that fell, and the kind of action that runs it.
 const FALL_SCRIPT: u8 = 19;
 /// The step of an enemy that ends its side's turn instead of acting.
-const GIVE_UP: u8 = 10;
+const GIVE_UP: u8 = NEGO_RESULT;
 /// How the battle stands while a fall leads to its scene.
 const SCENE_NEXT: u8 = 7;
 const KIND_FALL: u8 = 5;
@@ -173,6 +176,7 @@ const CHANCE_SKILLS: [u16; 6] = [0xED, 0xEE, 0xEF, 0xF0, 0xF6, 0xF8];
 const USED_UP: u8 = 4;
 const C_ESCAPE: i32 = 2;
 const C_PASS: i32 = 3;
+const C_TALK: i32 = 4;
 const C_SUMMON: i32 = 6;
 const C_LEAVE: i32 = 7;
 /// The skill a demon of the stock is called with.
@@ -285,6 +289,23 @@ const K_SCRIPTED_FALL: u8 = 0xF3;
 const K_FADE_OUT: u8 = 0x2F;
 const K_FADE_IN: u8 = 0x30;
 const K_SCENE: u8 = 0x2E;
+/// (Of a talk: a motion of its own, once.)
+const K_TALK_MOTION: u8 = 0xF4;
+/// Forced actions: an enemy talks after a failed escape.
+const KIND_FAILED_ESCAPE: u8 = 3;
+/// Statuses a talk leaves a demon's motion alone in.
+const TALK_STILL: [u16; 3] = [SLEEP, PANIC, 0x200];
+/// All a demon's enemies leave within these ticks once it has joined.
+const ALL_LEAVE_WITHIN: u32 = 20;
+/// What a stepping talker keeps clear, how fast the demon turns to it, and the word over whoever begins.
+const TALK_REACH: f32 = 100.0;
+const TALK_TURN: i32 = 25;
+const TALK_WORD_AT: i32 = 30;
+const WORD_TALK: i32 = 0;
+/// A talk's blows: when life goes, and when one who has none left falls.
+const TALK_DRAIN_AT: i32 = 0x2D;
+const TALK_FALL_AT: i32 = 0x4B;
+const SHOT_BUTT_IN: u8 = SHOT_MOVE_IN;
 /// A skill's name on the banner.
 const K_NAME: u8 = 0x31;
 const K_APART: u8 = 0x1B;
@@ -429,6 +450,7 @@ const TURN_MOST: f32 = 0.157_079_64;
 const TURN_DONE: f32 = 0.9998;
 /// The steps a status keeps a unit in, and a talk's result.
 const BAD: u8 = 4;
+const TALKING: u8 = 9;
 const NEGO_RESULT: u8 = 10;
 /// The skill colour's end (it ends the skill's shot).
 const K_SKILL_COLOUR_OFF: u8 = 0xE;
@@ -487,6 +509,10 @@ pub enum Event {
     Stored { stock: usize, unit: Unit },
     /// The battle is won: the results screen comes.
     Results,
+    /// The demon `0` talked to joins the party's stock.
+    Joins(u16),
+    /// The music plays quietly under a talk, or as loud as before.
+    MusicQuiet(bool),
     /// The party's macca changes by this much.
     Macca(i32),
     /// One of this item is used up.
@@ -527,6 +553,9 @@ struct Action {
     item: Option<u16>,
     /// The unit of the stock it calls.
     stock: Option<usize>,
+    /// Why its unit talks, and how the talk ended.
+    why: Why,
+    talk_result: u8,
     /// Whether a panic or a curse was checked for.
     minded: bool,
     timer: u32,
@@ -648,6 +677,17 @@ pub struct Setup {
     pub boss_rush: bool,
 }
 
+/// A unit's skills for talking, each with the reason it is refused; and that reason for the plain talk.
+fn listed_talks(u: &Unit) -> Vec<(u16, u8)> {
+    let own = u.skills.iter().filter(|&&s| s > battle_talk::TALK && battle_talk::listed(s));
+    own.map(|&s| (s as u16, mute(u))).collect()
+}
+
+/// A flying unit does not talk.
+fn mute(u: &Unit) -> u8 {
+    if u.bad_status & STATUS == 0x200 { 5 } else { 0 }
+}
+
 /// How a skill's user moves: Sacrifice always goes to its targets.
 fn move_kind(skill: usize, kind: i16) -> i16 {
     if skill == SACRIFICE { 2 } else { kind }
@@ -659,7 +699,7 @@ fn move_kind(skill: usize, kind: i16) -> i16 {
 pub struct Panel<'a> {
     pub menu: Option<(&'a Menu, &'a Unit)>,
     pub members: Vec<(Option<&'a Unit>, i32, Option<usize>)>,
-    pub icons: Icons,
+    pub icons: Option<Icons>,
     pub aimed: Vec<usize>,
 }
 
@@ -719,6 +759,9 @@ pub struct Fight {
     script_step: i32,
     /// The script an enemy is choosing by.
     running: Option<Running>,
+    /// A talk under way, and whether the party's rows are shown for it.
+    talk: Option<Talk>,
+    talk_rows: bool,
     /// Whether the panels are shown, whether the last icons went by a miss or a block, and the ticks a closed menu
     /// stays.
     panels: bool,
@@ -1116,7 +1159,13 @@ impl Fight {
         }
         if matches!(
             self.shot.state,
-            SHOT_COMMAND..=SHOT_SKILL_END | battle_shots::PLAYER_SIDE | SHOT_ENEMY_SIDE | SHOT_ENEMY_BAD
+            SHOT_COMMAND
+                ..=SHOT_SKILL_END
+                    | battle_shots::TALK_BOTH
+                    | battle_shots::TALK_ONE
+                    | battle_shots::PLAYER_SIDE
+                    | SHOT_ENEMY_SIDE
+                    | SHOT_ENEMY_BAD
         ) {
             self.run_shot(rng, ev);
         }
@@ -1280,6 +1329,10 @@ impl Fight {
             self.banner.show(Label::Skill(ATTACK_ALL as u16));
         } else if let Some(&(_, n)) = named {
             self.banner.show(Label::Command(n));
+        } else if a.command == C_TALK {
+            if a.why == Why::Asked {
+                self.banner.show(Label::Skill(a.index as u16));
+            }
         } else if let Some(n) = a.item {
             self.banner.show(Label::Item(n));
         } else if a.command == C_SKILL && a.index != NAMELESS {
@@ -1697,6 +1750,12 @@ impl Fight {
                 for c in [ALL_ACTIONS, PRESS_ACTIONS] {
                     p.counters[c] = (p.counters[c] + 1).min(COUNT_MOST);
                 }
+                if a.kind == KIND_FAILED_ESCAPE {
+                    let b = &mut self.actions[k];
+                    (b.command, b.index, b.select) = (C_TALK, battle_talk::TALK, 1 << a.target);
+                    b.why = Why::FailedEscape;
+                    return self.go(k, READY);
+                }
                 if a.kind != 0 {
                     self.hold(&format!("a forced action (kind {})", a.kind));
                     return false;
@@ -1744,6 +1803,14 @@ impl Fight {
                     (a.command, a.index, a.item, a.stock) = (command, index, item, stock);
                 }
                 match command {
+                    C_TALK if !battle_talk::begins(index) => {
+                        log::warn!("talking with skill {index:#x} is not ported: it is refused");
+                        ev.push(Event::Se(battle_menu::SE_REFUSED));
+                        if let Some(m) = &mut self.menu {
+                            m.stat = battle_menu::CHOOSING;
+                        }
+                        false
+                    }
                     C_SKILL
                         if stock.is_none()
                             && let Err(why) = self.choosable(a.actor, index, item.is_some()) =>
@@ -1755,7 +1822,7 @@ impl Fight {
                         }
                         false
                     }
-                    C_ATTACK | C_SKILL => {
+                    C_ATTACK | C_SKILL | C_TALK => {
                         ev.push(Event::Se(battle_menu::SE_CHOSEN));
                         self.go(k, TARSEL)
                     }
@@ -1841,11 +1908,13 @@ impl Fight {
                     C_ATTACK | C_SKILL => SKILL,
                     C_ESCAPE => ESCAPE,
                     C_LEAVE => LEAVE,
+                    C_TALK => TALKING,
                     _ => WAIT,
                 };
                 self.go(k, next)
             }
             SKILL | WAIT | LEAVE => self.go(k, CHECK1),
+            TALKING => a.talk_result != 0 && self.go(k, NEGO_RESULT),
             ESCAPE => match (a.seqtime / ESCAPE_STEP, a.escaped) {
                 (1, false) => {
                     self.actions[k].packettime = 0;
@@ -1939,9 +2008,11 @@ impl Fight {
                 self.menu = Some(Menu::new(
                     p.unit.flag & HERO != 0,
                     self.listed_skills(actor, can),
+                    listed_talks(&p.unit),
                     self.listed_items(can),
                     self.listed_stock(),
                     can,
+                    mute(&p.unit),
                 ));
             }
             TARSEL => {
@@ -1949,6 +2020,8 @@ impl Fight {
                 let (command, index) = (self.actions[k].command, self.actions[k].index);
                 let (kind, valid) = if self.actions[k].stock.is_some() {
                     (0, self.call_places(actor))
+                } else if command == C_TALK {
+                    (0, battle_ai::valid_targets(&self.places, actor, 0, 2, 0))
                 } else {
                     let (kind, area, rule) =
                         battle_ai::target_kind(&self.places, actor, command, index, false);
@@ -1965,6 +2038,8 @@ impl Fight {
                 }
             }
             READY => self.ready(k, rng, ev),
+            TALKING => self.talk_start(k, ev),
+            NEGO_RESULT if !self.actions[k].gives_up => self.talk_result(k, rng, ev),
             GIVE_UP => {
                 let id = self.actions[k].id;
                 log::debug!("battle: place {actor} ends its side's turn");
@@ -2320,6 +2395,256 @@ impl Fight {
         }
     }
 
+    // ---- Talks.
+
+    /// Whoever is talked to turns to the talker.
+    fn listen(&mut self, id: u32, actor: usize, select: u16) {
+        for i in (0..PLACES).filter(|&i| select & 1 << i != 0 && i != actor) {
+            let v = flat_dir(centre(&self.forms[actor]), centre(&self.forms[i]));
+            let p = self.add(0, 0, K_TURN, id, i, TALK_TURN, 0);
+            self.packets[p].v = v;
+            if (i < PLAYER.end) != (actor < PLAYER.end) {
+                let c = &mut self.places[i].counters[AIMED_AT];
+                *c = (*c + 1).min(COUNT_MOST);
+            }
+        }
+    }
+
+    fn talk_motion(&self, i: usize, which: usize) -> i32 {
+        let own = if self.hero(i) {
+            crate::talk_tables::HERO_MOTIONS
+        } else {
+            crate::talk_tables::TALKERS[usize::from(self.places[i].unit.id)].motions
+        };
+        own[which].into()
+    }
+
+    fn talk_start(&mut self, k: usize, ev: &mut Vec<Event>) {
+        let a = &self.actions[k];
+        let (actor, other) = (a.actor, a.select.trailing_zeros() as usize);
+        if other >= PLACES {
+            self.actions[k].talk_result = battle_talk::NOTHING;
+            return;
+        }
+        let (talker, demon) = if actor < PLAYER.end { (actor, other) } else { (other, actor) };
+        log::debug!("battle: place {talker} and place {demon} talk");
+        self.talk = Some(Talk::new(a.why, talker, demon, a.index));
+        self.panels = false;
+        self.talk_rows = false;
+        self.menu = None;
+        ev.push(Event::MusicQuiet(true));
+        if !TALK_STILL.contains(&(self.places[demon].unit.bad_status & STATUS)) {
+            ev.push(Event::Motion { place: demon, motion: self.talk_motion(demon, 0), mode: 1 });
+        }
+    }
+
+    /// Whether no talk is under way.
+    pub fn talk_over(&self) -> bool {
+        self.talk.is_none()
+    }
+
+    /// One tick of the talk under way.
+    pub fn talk_tick(
+        &mut self,
+        g: &mut crate::global::GlobalWork,
+        area: i32,
+        voice: &mut battle_talk::Voice,
+        rng: &mut Rng,
+        ev: &mut Vec<Event>,
+    ) {
+        let Some(mut t) = self.talk.take() else { return };
+        let Some(k) = self.actions.iter().position(|a| a.seq == TALKING && a.over == 0) else { return };
+        let mut asks = Vec::new();
+        let result = t.tick(
+            &mut battle_talk::World {
+                places: &self.places,
+                enemies: self.enemies,
+                boss: self.state & NO_LEAVE != 0,
+                area,
+                moon: self.setup.moon_age,
+                g,
+                rng,
+                asks: &mut asks,
+                busy: self.packets.iter().any(|p| p.id == 0),
+            },
+            voice,
+        );
+        let (talker, demon) = (t.talker, t.demon);
+        for ask in asks {
+            self.talk_ask(k, talker, demon, ask, rng, ev);
+        }
+        if let Some(r) = result {
+            let r = if self.places[0].unit.hp == 0 { battle_talk::HERO_FELL } else { r };
+            log::debug!("battle: the talk ends ({r})");
+            self.actions[k].talk_result = r;
+            self.panels = true;
+            ev.push(Event::MusicQuiet(false));
+        } else {
+            self.talk = Some(t);
+        }
+    }
+
+    fn talk_ask(
+        &mut self,
+        k: usize,
+        talker: usize,
+        demon: usize,
+        ask: Ask,
+        rng: &mut Rng,
+        ev: &mut Vec<Event>,
+    ) {
+        match ask {
+            Ask::Motion { place, yes, voice } => {
+                self.add(0, 0, K_TALK_MOTION, 0, place, self.talk_motion(place, if yes { 1 } else { 2 }), 0);
+                if voice {
+                    log::debug!("battle: the voice of demon {} is not ported", self.places[place].unit.id);
+                }
+            }
+            Ask::Forward { place, to } => {
+                for f in PLAYER {
+                    let f = &mut self.forms[f];
+                    (f.pos, f.rot, f.turn, f.mv) = (f.home, f.home_rot, None, None);
+                }
+                let (dest, facing) = self.before_the_other(place, to);
+                let p = self.add(0, 0, K_MOVE, 0, place, 0, 0);
+                (self.packets[p].v, self.packets[p].f) = (dest, MOVE_SPEED);
+                let p = self.add(0, 0, K_TURN, 0, place, TURN_SPEED, 0);
+                self.packets[p].v = facing;
+            }
+            Ask::Both => self.shot(battle_shots::TALK_BOTH),
+            Ask::One(_) => self.shot(battle_shots::TALK_ONE),
+            Ask::Butt(i) => {
+                self.shot(SHOT_BUTT_IN);
+                ev.push(Event::MoveIn(i));
+            }
+            Ask::Word(i) => {
+                let id = if self.actions[k].why == Why::FailedEscape { self.actions[k].id } else { 0 };
+                let p = self.add(0, TALK_WORD_AT, K_WORD, id, i, WORD_TALK, 0);
+                self.packets[p].copy = 0;
+            }
+            Ask::Heal(i) => {
+                self.talk_rows = true;
+                let most = self.places[i].unit.max_hp.into();
+                self.gains(0, 0, i, most, 0);
+                self.actions[k].times[i].hp = most;
+            }
+            Ask::Party(on) => self.talk_rows = on,
+            Ask::Drain(n) => self.talk_drain(k, talker, demon, n, rng),
+            Ask::Curse => {
+                let u = &self.places[demon].unit;
+                let b = battle_rules::Battle {
+                    difficulty: self.setup.difficulty,
+                    moon_age: self.setup.moon_age,
+                    hardest_event: false,
+                    state: 0,
+                    encounter: self.setup.encounter,
+                };
+                let f = fighter(demon, u, u.hp.into(), &self.places[demon], None, self.setup.difficulty);
+                let v = battle_rules::affinity(&b, 0, &f, battle_rules::DARK);
+                if v & (battle_rules::REPEL | battle_rules::DRAIN) != 0 {
+                    log::debug!("battle: the curse does nothing to place {demon}");
+                } else if v & 0x11_0000 != 0 {
+                    self.add_word(4, 0, demon, WORD_BLOCK);
+                } else {
+                    self.add(0, 0, K_ILL_HURT, 0, demon, 0x400, 0);
+                    self.add(0, 0, K_ILL, 0, demon, 0x400, 0);
+                }
+            }
+        }
+    }
+
+    /// Life `n` goes from the talker to the demon. One who holds out keeps 1; another may fall.
+    fn talk_drain(&mut self, k: usize, talker: usize, demon: usize, n: i32, rng: &mut Rng) {
+        let u = &self.places[demon].unit;
+        let gained = n.min(i32::from(u.max_hp) - i32::from(u.hp));
+        self.actions[k].times[demon].hp += gained;
+        self.gains(0, 0, demon, n, 0);
+        let hp = i32::from(self.places[talker].unit.hp);
+        let mut taken = n;
+        let holds = self.places[talker].flag & battle_rules::HELD_OUT_NOW << 1 == 0
+            && battle_rules::ENDURE.iter().any(|&s| party::has_skill(&self.places[talker].unit, s));
+        if n > 0 && hp <= n && holds {
+            taken = hp - 1;
+            self.add(TALK_DRAIN_AT, 0, K_NAME, 0, talker, battle_rules::ENDURE[0], 0);
+            self.places[talker].flag |= battle_rules::HELD_OUT_NOW * 3;
+        }
+        log::debug!("battle: place {demon} drinks {taken} life of place {talker}");
+        self.actions[k].times[talker].hp = (hp - taken).max(0);
+        self.add_number(TALK_DRAIN_AT + 1, 0, talker, battle_panel::LIFE_LOST, [taken, 0]);
+        self.add(TALK_DRAIN_AT, 0, K_HP, 0, talker, -taken, 0);
+        if hp > taken {
+            self.add(TALK_DRAIN_AT, 0, K_HURT, 0, talker, 0, 0);
+            return;
+        }
+        tl_set(&mut self.actions[k].times[talker], TALK_FALL_AT, FALL_TICKS, FALL_TICKS);
+        self.fall_visual(TALK_FALL_AT, 0, talker, false);
+        self.fall(k, talker, rng);
+    }
+
+    /// Where the unit at `i` stands to talk to the one at `t`, and the way it then faces: nearer the more alike in
+    /// height they are.
+    fn before_the_other(&self, i: usize, t: usize) -> ([f32; 3], [f32; 3]) {
+        let (fi, ft) = (&self.forms[i], &self.forms[t]);
+        let (vi, vt) =
+            (fi.visual.unwrap_or(crate::unit_visuals::HERO), ft.visual.unwrap_or(crate::unit_visuals::HERO));
+        let (ci, ct) = (centre(fi), centre(ft));
+        let (yi, yt) = (ci[1] - vi.scale * vi.height * 0.25, ct[1] - vt.scale * vt.height * 0.25);
+        let slope = battle_shots::atan2((yi - yt).abs(), 100.0);
+        let p = if yi > yt { (slope * 50.0).min(50.0) } else { (slope * 100.0).min(100.0) };
+        let room = ((vi.size - TALK_REACH / vi.scale) * vi.scale).max(vi.scale * vi.center[2] + p + 100.0);
+        let dist = TALK_REACH + vt.size * vt.scale + room;
+        let d = flat_dir(ci, ct);
+        let dest = [ct[0] + d[0] * dist, fi.home[1], ct[2] + d[2] * dist];
+        (dest, flat_dir(ct, dest))
+    }
+
+    /// The enemy at `i` leaves, from tick `start` on.
+    fn sends_away(&mut self, k: usize, start: i32, i: usize) {
+        let id = self.actions[k].id;
+        self.places[i].flag |= LEAVING;
+        self.add(start, 0, K_COLOUR, id, i, LEAVE_FADE, 0);
+        self.add(start + LEAVE_CLEAR_AT, 0, K_ALPHA, id, i, LEAVE_FADE, 0);
+        self.add(start + LEAVE_GONE_AT, 0, K_RETURN, id, i, 0, 0);
+        tl_set(&mut self.actions[k].times[i], start, LEAVE_TICKS, LEAVE_TICKS);
+    }
+
+    /// What a talk's end does.
+    fn talk_result(&mut self, k: usize, rng: &mut Rng, ev: &mut Vec<Event>) {
+        let a = self.actions[k].clone();
+        let demon = if a.actor < PLAYER.end { a.select.trailing_zeros() as usize } else { a.actor };
+        let press = match a.talk_result {
+            battle_talk::NOTHING => Some(Outcome::Normal),
+            battle_talk::LEAVES => {
+                self.sends_away(k, 0, demon);
+                Some(Outcome::Normal)
+            }
+            battle_talk::ANGER => Some(Outcome::Repel),
+            battle_talk::JOINS => {
+                ev.push(Event::Joins(self.places[demon].unit.id));
+                for i in ENEMY {
+                    if self.places[i].flag & (IN | ENEMY_SIDE | LEAVING) == IN | ENEMY_SIDE {
+                        let start = rng.below(ALL_LEAVE_WITHIN) as i32;
+                        if self.places[i].flag & RETURNED == 0 {
+                            self.sends_away(k, start, i);
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(o) = press {
+            self.add(0, 0, K_OLD_PRESS, a.id, a.actor, 0, 0);
+            self.add_press(a.id, a.actor, o);
+        }
+        if matches!(a.talk_result, battle_talk::NOTHING | battle_talk::ANGER) && self.alive(demon) {
+            ev.push(Event::Motion { place: demon, motion: self.waiting(demon), mode: 1 });
+        }
+        if !ENEMY.clone().any(|i| self.places[i].flag & (IN | LEAVING) == IN) {
+            self.end = TALKED_AWAY;
+        }
+    }
+
     /// Every unit faces as it was placed.
     fn turn_home(&mut self) {
         for f in &mut self.forms {
@@ -2356,6 +2681,7 @@ impl Fight {
         let skill = if command == C_SKILL { self.actions[k].index as usize } else { 0 };
         if !matches!(command, C_ATTACK | C_SKILL) {
             let what = match command {
+                C_TALK => "talks",
                 C_PASS => "passes",
                 C_DAZED => "does nothing",
                 C_LEAVE => "leaves",
@@ -2367,6 +2693,9 @@ impl Fight {
                 if self.state & ENEMY_TURN != 0 {
                     self.shot(SHOT_ENEMY_BAD);
                 }
+            }
+            if command == C_TALK {
+                self.listen(id, actor, select);
             }
             if command == C_LEAVE {
                 self.add(0, 0, K_HIT_EFFECT, id, actor, LEAVE_EFFECT, 0);
@@ -3236,10 +3565,6 @@ impl Fight {
                 r < acc
             });
             let Some(n) = n else { break };
-            if list[n].0 == Whim::Talk {
-                self.hold("a panicking unit's talk");
-                return false;
-            }
             if let Some(found) = self.act_out(actor, list[n].0, rng) {
                 c = found;
                 break;
@@ -3256,6 +3581,7 @@ impl Fight {
         let a = &mut self.actions[k];
         (a.command, a.index, a.select, a.summon) = (c.command, c.index, c.select, 0);
         (a.item, a.stock) = (None, None);
+        a.why = if c.command == C_TALK { Why::Panicking } else { Why::Asked };
         true
     }
 
@@ -3281,7 +3607,15 @@ impl Fight {
                 let can = u.flag & HERO == 0 && u.id < LEAVES_BELOW;
                 return can.then(|| Choice { command: C_LEAVE, ..Choice::default() });
             }
-            Whim::Talk | Whim::Nothing => return Some(Choice { command: C_DAZED, ..Choice::default() }),
+            Whim::Talk => {
+                let valid = battle_ai::valid_targets(&self.places, me, 0, 2, 0);
+                if me >= PLAYER.end || valid.is_empty() {
+                    return None;
+                }
+                let select = 1 << valid[rng.below(valid.len() as u32) as usize];
+                return Some(Choice { command: C_TALK, index: battle_talk::TALK, select, summon: 0 });
+            }
+            Whim::Nothing => return Some(Choice { command: C_DAZED, ..Choice::default() }),
         };
         let (kind, area, rule) = battle_ai::target_kind(&self.places, me, command, index, turned);
         let mut valid = battle_ai::valid_targets(&self.places, me, kind, area, rule);
@@ -3564,6 +3898,7 @@ impl Fight {
                 let hero = self.hero(d);
                 self.hurt(d, !hero, ev);
             }
+            K_TALK_MOTION => ev.push(Event::Motion { place: d, motion: p.a, mode: 0 }),
             K_APART => ev.push(Event::Motion { place: d, motion: APART_MOTION, mode: 2 }),
             K_FADE_OUT => ev.push(Event::WhiteOut(p.a as u16)),
             K_FADE_IN => ev.push(Event::FadeIn(p.a as u16)),
@@ -3736,6 +4071,14 @@ impl Fight {
 
     /// What the interface shows, but for the texts and the cursors' places. None while it is put away.
     pub fn panel(&self) -> Option<Panel<'_>> {
+        if self.talk.is_some() {
+            // Numbers and words still rise; the party's rows come back while life is taken or given.
+            let rows = PLAYER.map(|i| {
+                let there = self.talk_rows && self.forms[i].stat & F_USED != 0;
+                (there.then_some(&self.places[i].unit), if there { 0 } else { 4 }, None)
+            });
+            return Some(Panel { menu: None, members: rows.collect(), icons: None, aimed: Vec::new() });
+        }
         if !self.panels {
             return None;
         }
@@ -3767,12 +4110,12 @@ impl Fight {
         Some(Panel {
             menu: self.menu.as_ref().filter(open).map(|m| (m, &self.places[actor].unit)),
             members: members.collect(),
-            icons: Icons {
+            icons: Some(Icons {
                 enemy: !players,
                 total: self.press.total,
                 full: self.press.full,
                 lost: self.icons_lost,
-            },
+            }),
             aimed: ENEMY.filter(|i| aimed & 1 << i != 0).collect(),
         })
     }
@@ -4459,5 +4802,78 @@ mod tests {
         let power = i32::from(battle_rules::rule(0x5E).unwrap().power);
         assert!(f.packets.iter().any(|p| p.kind == K_HP && (p.place, p.a) == (0, power)));
         assert!(!act(&mut f, 12, 0x5D).iter().any(|e| matches!(e, Event::ItemUsed(_))));
+    }
+
+    /// Play until `until`, with every line of a talk heard and every choice answered with yes.
+    fn play(
+        f: &mut Fight,
+        g: &mut crate::global::GlobalWork,
+        seed: u32,
+        until: impl Fn(&Fight) -> bool,
+    ) -> Vec<Event> {
+        let (mut rng, mut all) = (Rng::seeded(seed), Vec::new());
+        let mut lines = 0;
+        for _ in 0..6000 {
+            let mut ev = Vec::new();
+            f.tick(&|_, _, _| false, &mut rng, &mut ev);
+            let mut voice = battle_talk::Voice { said: Some(0), ..battle_talk::Voice::default() };
+            f.talk_tick(g, 1, &mut voice, &mut rng, &mut ev);
+            lines += usize::from(voice.say.is_some());
+            all.extend(ev);
+            if until(f) {
+                assert!(lines > 0);
+                return all;
+            }
+        }
+        panic!("the talk never ends (phase {}, held {})", f.phase, f.held);
+    }
+
+    #[test]
+    fn a_failed_escape_costs_all_icons() {
+        let mut f = fight(100, 40);
+        f.press = Press { full: 3, total: 3 };
+        f.enter(6);
+        f.stack = vec![Waiting { kind: KIND_FAILED_ESCAPE, from: 4, to: 0, data: 0 }];
+        f.phase = 6;
+        let ev = play(&mut f, &mut crate::global::GlobalWork::default(), 5, |f| f.press.total == 0);
+        assert!(!f.held && ev.contains(&Event::MoveIn(4)));
+    }
+
+    #[test]
+    fn a_demon_that_joins_ends_the_battle() {
+        let mut g = crate::global::GlobalWork { macca: 99_999, max_stock: 8, ..Default::default() };
+        let joined = (1..60).any(|seed| {
+            let mut f = fight(100, 40);
+            f.setup.moon_age = 3;
+            f.press = Press { full: 1, total: 1 };
+            f.panels = true;
+            let a = Action { id: 9, actor: 0, seq: READY, minded: true, ..Action::default() };
+            f.actions = vec![Action {
+                command: C_TALK,
+                index: battle_talk::TALK,
+                select: 1 << 4,
+                next: READY,
+                passed: true,
+                ..a
+            }];
+            (f.phase, f.order_index) = (7, 0);
+            f.order[0] = 0;
+            let ev = play(&mut f, &mut g, seed, |f| f.done || f.actions.is_empty() && f.phase != 7);
+            if !ev.contains(&Event::Joins(61)) {
+                return false;
+            }
+            assert_eq!(f.end, TALKED_AWAY);
+            assert!(f.panels && !f.alive(4));
+            true
+        });
+        assert!(joined);
+    }
+
+    #[test]
+    fn a_panicking_unit_may_talk() {
+        let mut f = fight(100, 40);
+        let c = f.act_out(0, Whim::Talk, &mut Rng::seeded(1)).unwrap();
+        assert_eq!((c.command, c.select), (C_TALK, 1 << 4));
+        assert!(f.act_out(4, Whim::Talk, &mut Rng::seeded(1)).is_none());
     }
 }

@@ -17,6 +17,7 @@ pub mod battle_rules;
 pub mod battle_script;
 pub mod battle_shots;
 mod battle_skill_looks;
+pub mod battle_talk;
 pub mod battle_tint;
 pub mod battle_turns;
 pub mod battle_units;
@@ -90,6 +91,7 @@ mod sky_tables;
 pub mod sound;
 pub mod sound_ids;
 pub mod talk;
+pub mod talk_tables;
 #[cfg(test)]
 mod test_support;
 pub mod tick;

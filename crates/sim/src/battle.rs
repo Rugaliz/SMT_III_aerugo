@@ -8,6 +8,7 @@ use crate::battle_menu;
 use crate::battle_panel::{self, Gauge};
 use crate::battle_rewards::{self, Ask, Results};
 use crate::battle_script;
+use crate::battle_talk;
 use crate::battle_tint::Tint;
 use crate::battle_units::{self, Form, Load};
 use crate::encounter_tables::{ENCOUNTERS, PACKS};
@@ -193,6 +194,10 @@ struct Battle {
     camera: BattleCamera,
     /// The camera as it was before an enemy's script placed it.
     old_view: Option<BattleCamera>,
+    /// The windows of a talk's files, and the window that speaks with its line (number, and whether it is a choice)
+    /// while it is shown.
+    talk_windows: Vec<(usize, i32)>,
+    talk_line: Option<SpokenLine>,
     stage_camera: Option<i32>,
     start_camera: bool,
     tint: Tint,
@@ -641,6 +646,91 @@ impl<C: EventHost> battle_script::Stage for ScriptStage<'_, C> {
     }
 }
 
+/// The window that spoke last, and its line while that is shown.
+type SpokenLine = (i32, Option<(i32, bool)>);
+
+/// Show a line of a talk. Each file has a window of its own, opened as it first speaks.
+fn say<C: EventHost>(
+    ctx: &mut C,
+    windows: &mut Vec<(usize, i32)>,
+    now: &mut Option<SpokenLine>,
+    l: &battle_talk::Line,
+    [demon, talker]: [&crate::global::Unit; 2],
+) {
+    let handle = match windows.iter().find(|w| w.0 == l.file.0) {
+        Some(w) => w.1,
+        None => {
+            ctx.load_more_text("battle", l.file.1);
+            let Some(data) = ctx.message_file(l.file.0) else {
+                return log::error!("the words of a talk are missing ({})", l.file.1);
+            };
+            let h = ctx.with_messages(|m, _| m.initialize(data));
+            windows.push((l.file.0, h));
+            h
+        }
+    };
+    if let Some(old) = now.filter(|n| n.0 != handle) {
+        ctx.with_messages(|m, env| m.close_window_command(old.0, env.view));
+    }
+    let [its, mine] = [demon, talker].map(|u| {
+        let format = crate::devil_ai_tables::ENEMY_FORMATS.get(usize::from(u.id));
+        let race = if u.flag & battle_flow::HERO != 0 { 0 } else { format.map_or(0, |f| f.race) };
+        crate::field::variable_text(ctx, crate::field::VARIABLE_RACE, race.into()).unwrap_or_default()
+    });
+    let item = if l.item == 0 { String::new() } else { item_name(ctx, l.item as u16) };
+    let words = [unit_name(ctx, demon), unit_name(ctx, talker), item, l.macca.to_string(), its, mine];
+    ctx.with_messages(|m, env| {
+        for (n, text) in words.into_iter().enumerate() {
+            m.set_variable(handle, n as i32, text);
+        }
+        if l.choice {
+            m.select_command(handle, l.number, env);
+        } else {
+            m.open_window_command(handle);
+            m.message_command(handle, l.number, env);
+        }
+    });
+    *now = Some((handle, Some((l.number, l.choice))));
+}
+
+/// One tick of a talk under way, with its windows.
+fn talk<C: EventHost>(ctx: &mut C, b: &mut Battle, rng: &mut crate::rng::Rng, ev: &mut Vec<Event>) {
+    let Some(f) = &mut b.fight else { return };
+    let said = match b.talk_line {
+        Some((h, Some((n, true)))) => ctx.with_messages(|m, env| m.select_command(h, n, env)),
+        Some((h, Some((n, false)))) => ctx.with_messages(|m, env| m.message_command(h, n, env)).then_some(0),
+        _ => Some(0),
+    };
+    let mut voice = battle_talk::Voice { said, ..Default::default() };
+    let over = said.is_some();
+    let area = ctx.field().field;
+    f.talk_tick(ctx.global(), area, &mut voice, rng, ev);
+    if over && let Some(l) = &mut b.talk_line {
+        // The window stays for the next line.
+        l.1 = None;
+    }
+    if voice.hush
+        && let Some((h, ..)) = b.talk_line.take()
+    {
+        ctx.with_messages(|m, env| m.close_window_command(h, env.view));
+    }
+    if let Some(l) = voice.say {
+        let units = [l.demon, l.talker].map(|i| f.places[i].unit.clone());
+        say(ctx, &mut b.talk_windows, &mut b.talk_line, &l, [&units[0], &units[1]]);
+    }
+    if f.talk_over() {
+        end_talk(ctx, b);
+    }
+}
+
+/// The windows of a talk are given up.
+fn end_talk<C: EventHost>(ctx: &mut C, b: &mut Battle) {
+    b.talk_line = None;
+    for (_, h) in b.talk_windows.drain(..) {
+        ctx.with_messages(|m, env| m.release(h, env.view));
+    }
+}
+
 /// The event of a game over, and the flag that makes the game go on after a defeat.
 const GAME_OVER_EVENT: i32 = 799;
 const GOES_ON_FLAG: i32 = 0xC0C;
@@ -762,6 +852,8 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
             ScriptStage { ctx: &mut *ctx, forms: &b.forms, camera: &mut b.camera, old: &mut b.old_view };
         f.script_tick(&mut stage, &mut rng);
     }
+    talk(ctx, b, &mut rng, &mut ev);
+    let Some(f) = &mut b.fight else { return false };
     if let Some((target, direction, distance)) = f.view.take() {
         b.camera.look(target, direction, distance);
     }
@@ -839,6 +931,13 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 }
             }
             Event::EncounterReset => crate::encounter::reset(ctx.global()),
+            Event::Joins(demon) => {
+                let g = ctx.global();
+                if crate::party::add_demon(g, demon.into(), false).is_some() {
+                    log::info!("battle: demon {demon} joins the party");
+                }
+            }
+            Event::MusicQuiet(quiet) => ctx.sounds().0.set_music_quiet(quiet),
             Event::ItemUsed(n) => ctx.global().add_item(n, -1),
             Event::Macca(n) => {
                 let g = ctx.global();

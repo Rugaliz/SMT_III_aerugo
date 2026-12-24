@@ -74,19 +74,22 @@ pub struct Menu {
 impl Menu {
     /// The menu of the hero (`hero`) or a demon: Attack, its skills (with the reason each is refused) and Pass; Talk,
     /// items and the stock's units for the hero, Dismiss for demons; and Retreat (refused when the battle can't be left).
-    /// Skills for talking are not listed yet.
+    /// `talks` are the skills for talking.
     pub fn new(
         hero: bool,
         skills: Vec<(u16, u8)>,
+        talks: Vec<(u16, u8)>,
         items: Vec<(u16, u8)>,
         stock: Vec<(u16, u8)>,
         can_escape: bool,
+        mute: u8,
     ) -> Self {
         let mut lists: [Vec<(u16, u8)>; TABS] = Default::default();
         lists[0] = std::iter::once((ATTACK, 0)).chain(skills).chain([(PASS, 0)]).collect();
         let escape = (ESCAPE, if can_escape { 0 } else { 1 });
+        lists[1] = talks;
         if hero {
-            lists[1] = vec![(TALK, 0)];
+            lists[1].insert(0, (TALK, mute));
             lists[ITEM_TAB] = items;
             lists[SUMMON_TAB] = stock;
         } else {
@@ -397,7 +400,7 @@ mod tests {
 
     #[test]
     fn menu_moves_wraps_and_chooses() {
-        let mut m = Menu::new(true, Vec::new(), Vec::new(), Vec::new(), true);
+        let mut m = Menu::new(true, Vec::new(), Vec::new(), Vec::new(), Vec::new(), true, 0);
         let mut se = Vec::new();
         m.tick(&press(&[]), &mut se);
         assert_eq!(m.stat, CHOOSING);
@@ -415,7 +418,7 @@ mod tests {
 
     #[test]
     fn menu_cancel_and_refused_retreat() {
-        let mut m = Menu::new(true, Vec::new(), Vec::new(), Vec::new(), false);
+        let mut m = Menu::new(true, Vec::new(), Vec::new(), Vec::new(), Vec::new(), false, 0);
         let mut se = Vec::new();
         m.tick(&press(&[]), &mut se);
         m.tick(&press(&[PAD_RIGHT]), &mut se);
@@ -432,7 +435,7 @@ mod tests {
 
     #[test]
     fn pass_shortcut_plays_twice() {
-        let mut m = Menu::new(false, Vec::new(), Vec::new(), Vec::new(), true);
+        let mut m = Menu::new(false, Vec::new(), Vec::new(), Vec::new(), Vec::new(), true, 0);
         let mut se = Vec::new();
         m.tick(&press(&[]), &mut se);
         m.tick(&|b, c, _| b == PAD_PASS && c == MENU_CONTEXT, &mut se);
@@ -470,7 +473,7 @@ mod tests {
 
     #[test]
     fn skills_stand_between_attack_and_pass() {
-        let m = Menu::new(true, vec![(1, 0), (0x24, 3)], vec![(2, 0)], Vec::new(), true);
+        let m = Menu::new(true, vec![(1, 0), (0x24, 3)], Vec::new(), vec![(2, 0)], Vec::new(), true, 0);
         assert_eq!(m.lists[0], vec![(ATTACK, 0), (1, 0), (0x24, 3), (PASS, 0)]);
         assert_eq!(Menu { tab: 2, ..m }.command(), (5, 2));
     }

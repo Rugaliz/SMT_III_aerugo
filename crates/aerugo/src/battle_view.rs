@@ -589,15 +589,16 @@ impl BattleView for TitleScreens {
             (None, Some(_)) => self.load_battle(),
         };
         self.draw_menu(&nodes, screen.and_then(|s| s.menu.as_ref()));
-        for n in [nodes.party, nodes.turns] {
-            self.turn_on(n, screen.is_some());
-        }
+        self.turn_on(nodes.party, screen.is_some());
+        self.turn_on(nodes.turns, screen.is_some_and(|s| s.icons.is_some()));
         if let Some(s) = screen {
             for (i, m) in s.party.iter().enumerate().take(MEMBERS) {
                 self.draw_member(&nodes, i, m);
             }
             let mut gauge = nodes.gauge;
-            self.draw_icons(nodes.turns, &mut gauge, s.icons);
+            if let Some(icons) = s.icons {
+                self.draw_icons(nodes.turns, &mut gauge, icons);
+            }
             nodes.gauge = gauge;
         }
         self.draw_banner(nodes.banner, screen.and_then(|s| s.banner.as_deref()));

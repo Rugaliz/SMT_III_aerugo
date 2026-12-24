@@ -307,7 +307,8 @@ pub struct BattleScreen {
     pub hits: Vec<HitMark>,
     pub menu: Option<MenuScreen>,
     pub party: Vec<Member>,
-    pub icons: Icons,
+    /// None while they are put away.
+    pub icons: Option<Icons>,
     /// Where the target cursors stand (canvas, from its middle), by place.
     pub cursors: Vec<(usize, [f32; 2])>,
 }

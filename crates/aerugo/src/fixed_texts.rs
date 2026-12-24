@@ -82,6 +82,15 @@ impl FixedTexts {
         Ok(d.to_vec())
     }
 
+    /// The game's message file `n`, in the order they are kept.
+    pub fn message_file(&self, n: usize) -> Result<Vec<u8>> {
+        let marks = self.data.windows(MESSAGE_MARK.len()).enumerate();
+        let mark = marks.filter(|(_, w)| *w == MESSAGE_MARK).map(|(i, _)| i).nth(n);
+        let start = mark.and_then(|m| m.checked_sub(MESSAGE_MARK_AT)).context("no message file")?;
+        let d = self.data.get(start..start + self.at(start + 4)?).context("message file cut short")?;
+        Ok(d.to_vec())
+    }
+
     fn at(&self, o: usize) -> Result<usize> {
         let b = self.data.get(o..o + 4).context("fixed texts cut short")?;
         Ok(u32::from_le_bytes(b.try_into()?) as usize)

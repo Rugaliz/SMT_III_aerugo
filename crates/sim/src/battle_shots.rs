@@ -17,6 +17,9 @@ pub const SKILL_START: u8 = 6;
 pub const CUT_USER: u8 = 7;
 pub const CUT_FIRST: u8 = 8;
 pub const CUT_SECOND: u8 = 9;
+/// Both of a talk; the demon alone.
+pub const TALK_BOTH: u8 = 14;
+pub const TALK_ONE: u8 = 15;
 pub const PLAYER_SIDE: u8 = 20;
 pub const ENEMY_SIDE: u8 = 21;
 pub const ENEMY_BAD: u8 = 25;
@@ -24,6 +27,8 @@ pub const ENEMY_BAD: u8 = 25;
 /// Angles (radians) and the slopes distances are reckoned with.
 const DEG_10: f32 = 0.174_532_92;
 const DEG_15: f32 = 0.261_799_4;
+/// How far a talk's view is turned from its line.
+const TALK_TURN: f32 = std::f32::consts::FRAC_PI_6;
 const DEG_20: f32 = 0.349_065_84;
 const DEG_24: f32 = 0.418_879_03;
 const DEG_27: f32 = 0.471_238_88;
@@ -233,7 +238,7 @@ pub fn rot_y(a: f32, [x, y, z]: V) -> V {
 }
 
 /// The original's two-sided arctangent, by its series.
-fn atan2(y: f32, x: f32) -> f32 {
+pub(crate) fn atan2(y: f32, x: f32) -> f32 {
     let (ax, ay) = (x.abs(), y.abs());
     let v = if ax > ay { atan(ay / ax) } else { std::f32::consts::FRAC_PI_2 - atan(ax / ay) };
     let v = if x < 0.0 { std::f32::consts::PI - v } else { v };
@@ -455,6 +460,8 @@ impl Shots {
                 let round = [0.0, 0.0, -DEG_15, DEG_15][(self.dice.next() & 3) as usize];
                 self.whole_side(b, self.state == ENEMY_SIDE, DEG_15, round);
             }
+            TALK_BOTH => self.both_start(b, i),
+            TALK_ONE => self.one_start(b, i),
             ENEMY_BAD => {
                 self.whole_side(b, true, DEG_10, DEG_10);
                 let c = i.commander.map_or(self.target, |c| b[c].middle());
@@ -473,6 +480,8 @@ impl Shots {
         }
         match self.state {
             COMMAND | COMMAND_BAD if self.turn != i.turn => self.command(b, i),
+            TALK_BOTH => self.both_run(b, i),
+            TALK_ONE => self.one_run(b, i),
             ATTACK => self.attack_run(b, i),
             CUT_USER => self.user_run(b, i, rng),
             CUT_FIRST | CUT_SECOND => self.targets_run(b, i, rng),
@@ -508,6 +517,53 @@ impl Shots {
             let up = t[1] - FLOOR;
             let r = (self.distance * self.distance + up * up).sqrt();
             self.direction = unit([-n[0] * r, up, -n[2] * r]);
+        }
+    }
+
+    // ---- Talks: `user` is the talker, `targets` the demon.
+
+    fn both_start(&mut self, b: &mut [Body], i: &Info) {
+        show_all(b, false);
+        let t = Self::first(b, i);
+        (b[i.user].shown, b[t].shown) = (Some(true), Some(true));
+        self.angle = if b[i.user].middle()[0] > b[t].middle()[0] { TALK_TURN } else { -TALK_TURN };
+    }
+
+    /// Both talkers from the side, near enough to fill the view.
+    fn both_run(&mut self, b: &mut [Body], i: &Info) {
+        let (p, e) = (&b[i.user], &b[Self::first(b, i)]);
+        let low = |f: &Body| add(f.middle(), [0.0, -f.r * 0.5, 0.0]);
+        let (a, c) = (low(p), e.middle());
+        self.target = lerp(a, c, 0.5);
+        // The original turns the other way round, as for the scripts' own views.
+        self.direction = rot_y(-self.angle, unit(sub(c, a)));
+        let across = (p.sr() + len(sub(a, c)) + e.sr()) * TALK_TURN.sin();
+        // (The talker's scale counts for the demon too.)
+        let size = across.max(e.height() - e.r * p.scale * 0.5).max(p.height() - p.sr() * 0.5);
+        self.distance = size * 0.5 / atan(FOVY * 0.5);
+        self.floor();
+    }
+
+    /// The demon alone, from straight ahead.
+    fn one_start(&mut self, b: &mut [Body], i: &Info) {
+        show_all(b, false);
+        let t = Self::first(b, i);
+        b[t].shown = Some(true);
+        self.direction = rot_y(b[t].heading, [0.0, 0.0, -1.0]);
+        self.distance = b[t].one_shot * b[t].scale / atan(DEG_20);
+        self.target = b[t].point();
+    }
+
+    /// Three demons are looked at in places of their own.
+    fn one_run(&mut self, b: &mut [Body], i: &Info) {
+        let f = &b[Self::first(b, i)];
+        match f.id {
+            0x3E => self.target = add(f.middle(), [16.092, -50.881, -37.809]),
+            0x3D | 0x5B => {
+                self.target = f.point();
+                self.target[1] = -120.0;
+            }
+            _ => {}
         }
     }
 
