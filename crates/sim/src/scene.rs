@@ -479,6 +479,32 @@ pub struct OwnLight {
     pub ramp: f32,
 }
 
+/// A light's colour, ambient colour and direction.
+pub type LightLook = ([f32; 3], [f32; 3], [f32; 3]);
+
+/// The light an effect throws on a unit, as it is now, and what it changes to (none: back to the scene's) over the
+/// ticks left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ThrownLight {
+    now: LightLook,
+    to: Option<LightLook>,
+    left: Option<i32>,
+}
+
+impl ThrownLight {
+    /// One tick. Whether it still lights the unit.
+    fn tick(&mut self, scene: LightLook) -> bool {
+        let Some(left) = self.left else { return true };
+        let (to, share) = (self.to.unwrap_or(scene), if left > 0 { 1.0 / left as f32 } else { 1.0 });
+        let mix = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
+            std::array::from_fn(|i| color_byte(a[i] * (1.0 - share) + b[i] * share))
+        };
+        self.now = (mix(self.now.0, to.0), mix(self.now.1, to.1), between(self.now.2, to.2, share));
+        self.left = (left > 0).then_some(left - 1);
+        self.left.is_some() || self.to.is_some()
+    }
+}
+
 /// A change from a placed light to another.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct LightChange {
@@ -647,6 +673,8 @@ pub struct Unit {
     pub controlled: Option<Controlled>,
     /// Its own light, in place of the scene's.
     pub light: Option<OwnLight>,
+    /// The light an effect throws on it, in place of the scene's.
+    thrown: Option<ThrownLight>,
     /// Its light has its own colors.
     own_colors: bool,
     /// The placed light that lights it.
@@ -1005,6 +1033,26 @@ impl SceneState {
         }
     }
 
+    /// Throw a light on a unit over `ticks`.
+    pub fn throw_light(&mut self, unit: i32, ticks: i32, to: LightLook) {
+        let scene = self.scene_light();
+        if let Some(u) = self.unit_mut(unit) {
+            let now = u.thrown.map_or(scene, |t| t.now);
+            u.thrown = Some(ThrownLight { now, to: Some(to), left: Some(ticks) });
+        }
+    }
+
+    /// Give a unit back to the scene's light over `ticks`.
+    pub fn end_thrown_light(&mut self, unit: i32, ticks: i32) {
+        if let Some(t) = self.unit_mut(unit).and_then(|u| u.thrown.as_mut()) {
+            (t.to, t.left) = (None, Some(ticks));
+        }
+    }
+
+    pub fn scene_light(&self) -> LightLook {
+        (self.light_color.now, self.ambient.now, self.light_dir.now)
+    }
+
     /// Make the camera following the player the active one.
     pub fn select_follow_camera(&mut self) {
         self.camera = None;
@@ -1257,6 +1305,9 @@ impl SceneState {
     pub fn unit_lighting(&self, u: &Unit, centre: [f32; 3]) -> UnitLighting {
         let (color, ambient) = u.colors(self.light_color.now, self.ambient.now);
         let mut l = UnitLighting { color, ambient, dir: self.light_dir.now, ramp: 0.0, start: 0.0 };
+        if let Some(t) = &u.thrown {
+            (l.color, l.ambient, l.dir) = t.now;
+        }
         let placed = u.placed_light.and_then(|i| self.lights.get(i));
         if let Some(p) = placed {
             let (way, k) = p.reach(centre);
@@ -1297,7 +1348,7 @@ impl SceneState {
             }
             (l.ramp, l.start) = (soften.min(SOFTEST) + SOFTEN_STEP, bias * BIAS_SCALE);
         }
-        if placed.is_some() || u.own_colors {
+        if placed.is_some() || u.own_colors || u.thrown.is_some() {
             let (a, b) = SOFT_LIGHT.get((l.ramp + SOFTEN_STEP) as usize).copied().unwrap_or((1.0, 1.0));
             l.color = l.color.map(|v| v * a);
             l.ambient = l.ambient.map(|v| v * b);
@@ -1867,7 +1918,11 @@ impl SceneState {
             u.mouth(view, mouth);
         }
         let (speech, timed) = (self.speech, self.lips.timed());
+        let light = self.scene_light();
         for u in &mut self.units {
+            if u.thrown.as_mut().is_some_and(|t| !t.tick(light)) {
+                u.thrown = None;
+            }
             u.tick(view, &self.objects.paths);
             if u.controlled.is_none() {
                 u.tick_groups(view, speech, timed);
@@ -2732,6 +2787,7 @@ fn place_model(
         controlled: None,
         light: None,
         own_colors: false,
+        thrown: None,
         placed_light: None,
         light_change: None,
         posed: false,
@@ -2924,6 +2980,7 @@ mod tests {
             controlled: None,
             light: None,
             own_colors: false,
+            thrown: None,
             placed_light: None,
             light_change: None,
             posed: false,
@@ -2937,6 +2994,20 @@ mod tests {
             prefab: String::new(),
         });
         s
+    }
+
+    #[test]
+    fn a_thrown_light_comes_evenly_and_goes_back_to_the_scenes() {
+        let scene = ([1.0; 3], [0.5; 3], [0.0, 1.0, 0.0]);
+        let to = ([0.0, 0.5, 1.0], [0.0; 3], [1.0, 0.0, 0.0]);
+        let mut l = ThrownLight { now: scene, to: Some(to), left: Some(4) };
+        assert!(l.tick(scene) && l.now.0 == [0.75, 0.875, 1.0]);
+        (0..4).for_each(|_| assert!(l.tick(scene)));
+        assert_eq!((l.now.0, l.now.1, l.left), (to.0, to.1, None));
+        assert!((l.now.2[0] - 1.0).abs() < 1e-3);
+        (l.to, l.left) = (None, Some(2));
+        assert!(l.tick(scene) && l.tick(scene) && !l.tick(scene));
+        assert_eq!(l.now.0, scene.0);
     }
 
     #[test]

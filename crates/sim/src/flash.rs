@@ -466,6 +466,7 @@ impl Points {
             indices: (0..strips as u32)
                 .flat_map(|s| order.iter().map(move |i| s * points as u32 + i))
                 .collect(),
+            ..EffectMesh::default()
         })
     }
 }

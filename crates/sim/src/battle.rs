@@ -940,6 +940,14 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                     ctx.scene().show_unit(id, shown);
                 }
             }
+            Event::SkillStart(skill) => {
+                b.tint.start_skill(b.call.stage(), skill);
+                b.playground.lights_on();
+            }
+            Event::SkillEnd => {
+                b.tint.end();
+                b.playground.lights_off();
+            }
             Event::EncounterReset => crate::encounter::reset(ctx.global()),
             Event::Effect { what, place, ticks, user, on_enemies } => {
                 // Where the turns have put everyone.
@@ -999,7 +1007,9 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 u.place.rot = form.rot;
             }
             if form.tinted && !entering {
-                u.color = Some([f32::from(form.colour) / 128.0; 3]);
+                if !b.playground.colors(i) {
+                    u.color = Some([f32::from(form.colour) / 128.0; 3]);
+                }
                 u.transparency = (form.alpha < 128).then_some(f32::from(form.alpha) / 128.0);
             }
         }
@@ -1101,6 +1111,7 @@ fn prepare<C: EventHost>(ctx: &mut C, b: &mut Battle) {
         Prepare::Start => {
             b.stage = Stage::Asked;
             b.tint.start(b.call.stage());
+            b.playground.lights_on();
             b.prepare = Prepare::EventPacksFirst;
         }
         Prepare::EventPacksFirst => {
@@ -1322,6 +1333,7 @@ fn intro<C: EventHost>(ctx: &mut C, b: &mut Battle) {
     match step {
         Intro::Enemies => {
             b.tint.start(b.call.stage());
+            b.playground.lights_on();
             ask_models(b, true, true, false);
             b.intro = Some(Intro::WaitEnemies);
         }
@@ -1381,6 +1393,7 @@ fn intro<C: EventHost>(ctx: &mut C, b: &mut Battle) {
                 .all(|f| f.unit.is_some() && !f.fading.is_some_and(battle_units::alpha_fading));
             if all && b.camera.start_done() {
                 b.tint.end();
+                b.playground.lights_off();
                 b.intro = None;
             }
         }

@@ -1,7 +1,8 @@
-//! The stage's tint while a battle starts: the scene light turned and dimmed toward a colour of the stage's own, and
+//! The stage's tint while a battle starts and while a skill plays: the scene light turned and dimmed toward a colour of the stage's own, and
 //! the sky filter faded down; both brought back once the enemies are in.
 
 use crate::scene::SceneState;
+use crate::skill_tints::SKILL_TINTS;
 
 /// The light's direction while tinted, the share of the stage's colour it takes, and the sky filter's alpha while
 /// tinted and after.
@@ -80,7 +81,16 @@ impl Tint {
         self.step = if self.step == 0 { 1 } else { 2 };
     }
 
-    /// The enemies are in: bring the light back.
+    /// Skill `skill` starts: tint toward its share of the stage's colour, if it has one.
+    pub fn start_skill(&mut self, stage: (i32, i32), skill: usize) {
+        if let Some((_, share)) = SKILL_TINTS.iter().find(|t| usize::from(t.0) == skill) {
+            let c = stage_color(stage);
+            self.color = std::array::from_fn(|i| c[i] * share[i]);
+            self.step = if self.step == 0 { 1 } else { 2 };
+        }
+    }
+
+    /// The enemies are in, or the skill is over: bring the light back.
     pub fn end(&mut self) {
         if self.step != 0 {
             self.step = 4;

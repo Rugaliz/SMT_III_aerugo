@@ -88,6 +88,7 @@ pub mod script_process;
 pub mod sequence;
 pub mod settings;
 mod skill_shot_tables;
+pub mod skill_tints;
 pub mod sky;
 mod sky_tables;
 pub mod sound;
@@ -102,6 +103,7 @@ pub mod treasure;
 pub mod unit_models;
 mod unit_visuals;
 pub mod walk;
+pub mod whirl;
 pub mod word_wrap;
 
 pub use fade::{Fade, FadeHost};

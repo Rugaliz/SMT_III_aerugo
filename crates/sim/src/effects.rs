@@ -12,6 +12,7 @@ use crate::effect_screens::{Eye, Overlay, ScreenPart, is_screen};
 use crate::flash::{self, Fades, FlashShape, fade_rate};
 use crate::particles::{FrameBillboard, ParticleEffect, Picture, SpriteBatch};
 use crate::rng::Rng;
+use crate::whirl::{GROWING_WHIRLWIND, OPENING_RING, OpeningRing, WHIRL_SPHERE, WHIRLWIND, Whirl};
 
 /// Kinds of parts that hold a procedure, and the procedure of lightning spheres.
 const PROCEDURE_PARTS: [u16; 2] = [4, 6];
@@ -74,6 +75,9 @@ pub struct EffectMesh {
     pub positions: Vec<[f32; 3]>,
     pub colors: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
+    /// A picture laid over it, and where (from its lower left).
+    pub picture: Option<Picture>,
+    pub uvs: Vec<[f32; 2]>,
 }
 
 /// The original's sine and cosine (a polynomial over a quarter turn).
@@ -163,7 +167,7 @@ pub fn turn_about(angle: f32, axis: V3, v: V3) -> V3 {
 }
 
 /// Turn `v` about x, then y, then z.
-fn turn_xyz(a: V3, v: V3) -> V3 {
+pub(crate) fn turn_xyz(a: V3, v: V3) -> V3 {
     let (sx, cx, sy, cy, sz, cz) = (sin(a[0]), cos(a[0]), sin(a[1]), cos(a[1]), sin(a[2]), cos(a[2]));
     let mx = [[1.0, 0.0, 0.0], [0.0, cx, sx], [0.0, -sx, cx]];
     let my = [[cy, 0.0, -sy], [0.0, 1.0, 0.0], [sy, 0.0, cy]];
@@ -172,7 +176,7 @@ fn turn_xyz(a: V3, v: V3) -> V3 {
 }
 
 /// Turn `v` the opposite way of the rotation `q`.
-fn turn_back(q: [f32; 4], v: V3) -> V3 {
+pub(crate) fn turn_back(q: [f32; 4], v: V3) -> V3 {
     let (u, w) = ([-q[0], -q[1], -q[2]], q[3]);
     let t = scaled(cross(u, v), 2.0);
     add(add(v, scaled(t, w)), cross(u, t))
@@ -781,7 +785,7 @@ fn eighth(n: u8, depth: f32) -> V3 {
 
 impl Stand {
     /// Where a part goes, and how it is turned.
-    fn place(&self, p: PartPlace) -> (V3, [f32; 4]) {
+    pub fn place(&self, p: PartPlace) -> (V3, [f32; 4]) {
         let (own, turned) = ([0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0]);
         let side = |s: &Side| if s.player { own } else { turned };
         let at = match p.target {
@@ -910,6 +914,8 @@ enum Shape {
     Ring(Band3),
     Picture(FrameBillboard),
     Model(ModelPart),
+    Whirl(Box<Whirl>),
+    Opening(OpeningRing),
 }
 
 /// A model an effect shows: which of the effect's, its file once known, and its size.
@@ -1040,6 +1046,8 @@ impl Effect {
                 Some(Shape::Ring(x)) => x.scale = s,
                 Some(Shape::Picture(x)) => x.scale = s,
                 Some(Shape::Model(x)) => x.scale = s,
+                Some(Shape::Whirl(x)) => x.scale = s,
+                Some(Shape::Opening(x)) => x.scale = s,
                 _ => {}
             }
         }
@@ -1053,6 +1061,11 @@ impl Effect {
                 Some(Shape::Particles(e)) => {
                     if let Some(n) = e.own_picture() {
                         e.set_picture(file(n));
+                    }
+                }
+                Some(Shape::Whirl(w)) => {
+                    if let Some(n) = w.own_picture() {
+                        w.set_picture(file(n));
                     }
                 }
                 Some(Shape::Picture(b)) => b.set_pictures((0..b.picture_count()).map(&file).collect()),
@@ -1132,6 +1145,14 @@ impl Effect {
                     color,
                 })),
                 Some(Shape::Screen(s)) => s.draw(color, at, eye, screen),
+                Some(Shape::Whirl(w)) => {
+                    (w.pos, w.rot, w.color) = (at, turned, color);
+                    out.extend(w.draw(rng));
+                }
+                Some(Shape::Opening(r)) => {
+                    (r.pos, r.rot, r.color) = (at, turned, color);
+                    out.extend(r.draw());
+                }
                 Some(Shape::Ring(r)) => {
                     (r.pos, r.color) = (at, color);
                     out.extend(r.draw(view));
@@ -1196,6 +1217,11 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
     }
     match proc.kind {
         k if is_screen(k) => return ScreenPart::parse(k, d, params).map(Shape::Screen),
+        WHIRLWIND | WHIRL_SPHERE | GROWING_WHIRLWIND => {
+            let picture = at + proc.records.get(1).map_or(0, |r| r[1] as usize);
+            return Whirl::parse(proc.kind, d, params, picture, rng).map(|w| Shape::Whirl(Box::new(w)));
+        }
+        OPENING_RING => return OpeningRing::parse(d, params).map(Shape::Opening),
         BANDED_RING => return Band3::parse(d, params).map(Shape::Ring),
         _ => {}
     }

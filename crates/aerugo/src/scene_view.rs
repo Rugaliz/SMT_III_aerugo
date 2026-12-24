@@ -443,7 +443,7 @@ impl SceneScreen {
             self.add_model(gfx, &mut b, &mut m, l, look, None);
             self.effect_models.insert(e.key, Some(m));
         }
-        add_effects(&mut b, scene);
+        self.add_effects(gfx, &mut b, scene);
         self.add_sprites(gfx, &mut b, scene);
         // Opaque surfaces, then blended ones from far to near; equal ones in order.
         b.order.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)).then(x.2.cmp(&y.2)));
@@ -803,6 +803,61 @@ impl SceneScreen {
     }
 
     /// The particles' sprites: quads facing the camera, turned by each sprite's turn, in their picture's size.
+    /// The effects' meshes of this tick.
+    fn add_effects(&mut self, gfx: &mut Gfx, b: &mut Builder, scene: &SceneState) {
+        for m in &scene.effect_meshes {
+            let Some(&(src, dst, op, depth_write, queue)) = EFFECT_MATERIALS.get(usize::from(m.material))
+            else {
+                log::warn!("effect material {} is not ported", m.material);
+                continue;
+            };
+            let texture = match &m.picture {
+                None => None,
+                Some(p) => match self.picture(gfx, p) {
+                    Some((t, _)) => Some(t),
+                    None => continue,
+                },
+            };
+            let base = b.frame.vertices.len() as u32;
+            let mut centre = [0.0; 3];
+            for (n, (p, c)) in m.positions.iter().zip(&m.colors).enumerate() {
+                let uv = m.uvs.get(n).copied().unwrap_or_default();
+                let pos = place(*p);
+                (0..3).for_each(|i| centre[i] += pos[i] / m.positions.len() as f32);
+                b.frame.vertices.push(SceneVertex {
+                    pos,
+                    normal: [0.0, 1.0, 0.0],
+                    uv0: uv,
+                    uv1: uv,
+                    color: *c,
+                });
+            }
+            let distance = (0..3).map(|i| (centre[i] - b.camera[i]).powi(2)).sum::<f32>();
+            let state = SurfaceState { cull: 0, mirrored: false, src, dst, op, depth_write, shadowed: false };
+            let params = SurfaceParams {
+                view_proj: b.view_proj.c,
+                mode: [
+                    if texture.is_some() { TEXTURED_COLOR_MODE } else { VERTEX_COLOR_MODE },
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+                main_st: [1.0, 1.0, 0.0, 0.0],
+                ..Default::default()
+            };
+            let key = if queue <= OPAQUE_LIMIT { 0.0 } else { -distance };
+            b.order.push((queue, key, b.frame.draws.len()));
+            b.frame.draws.push(SurfaceDraw {
+                base_vertex: base,
+                indices: m.indices.clone(),
+                params,
+                state,
+                textures: [texture, None, None],
+                caster: None,
+            });
+        }
+    }
+
     fn add_sprites(&mut self, gfx: &mut Gfx, b: &mut Builder, scene: &SceneState) {
         for batch in &scene.sprite_batches {
             let Some((texture, [w, h])) = self.picture(gfx, &batch.picture) else { continue };
@@ -877,46 +932,6 @@ impl SceneScreen {
                 caster: None,
             });
         }
-    }
-}
-
-/// The effects' meshes of this tick.
-fn add_effects(b: &mut Builder, scene: &SceneState) {
-    for m in &scene.effect_meshes {
-        let Some(&(src, dst, op, depth_write, queue)) = EFFECT_MATERIALS.get(usize::from(m.material)) else {
-            log::warn!("effect material {} is not ported", m.material);
-            continue;
-        };
-        let base = b.frame.vertices.len() as u32;
-        let mut centre = [0.0; 3];
-        for (p, c) in m.positions.iter().zip(&m.colors) {
-            let pos = place(*p);
-            (0..3).for_each(|i| centre[i] += pos[i] / m.positions.len() as f32);
-            b.frame.vertices.push(SceneVertex {
-                pos,
-                normal: [0.0, 1.0, 0.0],
-                uv0: [0.0; 2],
-                uv1: [0.0; 2],
-                color: *c,
-            });
-        }
-        let distance = (0..3).map(|i| (centre[i] - b.camera[i]).powi(2)).sum::<f32>();
-        let state = SurfaceState { cull: 0, mirrored: false, src, dst, op, depth_write, shadowed: false };
-        let params = SurfaceParams {
-            view_proj: b.view_proj.c,
-            mode: [VERTEX_COLOR_MODE, 0.0, 0.0, 0.0],
-            ..Default::default()
-        };
-        let key = if queue <= OPAQUE_LIMIT { 0.0 } else { -distance };
-        b.order.push((queue, key, b.frame.draws.len()));
-        b.frame.draws.push(SurfaceDraw {
-            base_vertex: base,
-            indices: m.indices.clone(),
-            params,
-            state,
-            textures: [None, None, None],
-            caster: None,
-        });
     }
 }
 

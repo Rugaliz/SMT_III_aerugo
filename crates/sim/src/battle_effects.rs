@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use crate::battle_flow::{self, Effect as What};
 use crate::battle_units::Form;
-use crate::effect_files::{CutTimes, PartPlace, number_blocks};
-use crate::effects::{Effect, LooseEffect, Side, Stand, unit_scale};
+use crate::effect_files::{CutLook, CutTimes, PartPlace, Turn, number_blocks};
+use crate::effects::{Effect, LooseEffect, Side, Stand, normalized, unit_scale};
 use crate::event::EventHost;
 use crate::particles::Picture;
 
@@ -62,14 +62,66 @@ struct Playing {
     user: usize,
     on_enemies: bool,
     left: i32,
+    /// The screen's shake it starts, and the ticks until it does.
+    shake: Option<(i32, [u16; 3])>,
 }
 
 /// The effects playing, and the files read so far.
 #[derive(Clone, Debug, Default)]
 pub struct Playground {
     playing: Vec<Playing>,
+    glows: Vec<Glow>,
     files: HashMap<String, Option<Rc<Vec<u8>>>>,
     reported: std::collections::HashSet<u32>,
+    lights: Lights,
+}
+
+/// Whether effects light the units.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Lights {
+    #[default]
+    Off,
+    Starting,
+    On,
+    Ending,
+}
+
+/// What an effect does to the light and the colour of one unit: the look, where its light comes from, and the ticks of
+/// both since it began.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Glow {
+    look: CutLook,
+    way: [f32; 3],
+    light: Option<i32>,
+    color: Option<i32>,
+}
+
+/// Ticks a unit takes to get its own light and colour back once a skill is over.
+const LIGHT_LETS_GO: i32 = 12;
+/// The brightest a thrown light's strongest colour is.
+const LIGHT_LIMIT: f32 = 135.0;
+/// Demons that take a set light and keep their colour.
+const STEADY: [u16; 2] = [0x108, 0x125];
+const STEADY_LIGHT: (u32, u32) = (0x80FF_B996, 0x8050_3214);
+/// Light for a side or for all, by the light's target.
+const LIT_USERS: u8 = 1;
+const LIT_TARGETS: u8 = 2;
+const LIT_ALL: u8 = 3;
+/// A shake's range for each step of its strength, and the most.
+const SHAKE_STEP: i32 = 10;
+const SHAKE_LIMIT: u16 = 0x1F;
+const SHAKE_MOST: i32 = 300;
+
+fn color(c: u32) -> [f32; 3] {
+    std::array::from_fn(|i| (c >> (8 * i) & 0xFF) as f32 / 128.0)
+}
+
+/// A light's colour, held below the limit.
+fn limited(c: u32) -> [f32; 3] {
+    let v: [f32; 3] = std::array::from_fn(|i| (c >> (8 * i) & 0xFF) as f32);
+    let most = v[0].max(v[1]).max(v[2]);
+    let v = if LIGHT_LIMIT < most { v.map(|v| (v / most * LIGHT_LIMIT).trunc()) } else { v };
+    v.map(|v| v / 128.0)
 }
 
 /// Models of skills not named after the skill and their number: skill, number, file.
@@ -156,7 +208,7 @@ impl Playground {
         (place, ticks): (usize, i32),
         (user, on_enemies): (usize, bool),
     ) {
-        let mut p = Playing { id: 0, place, user, on_enemies, left: ticks + 1 };
+        let mut p = Playing { id: 0, place, user, on_enemies, left: ticks + 1, shake: None };
         let Some(stand) = stand(ctx, forms, &p) else { return };
         let mut unported = std::collections::HashSet::new();
         let effect = match what {
@@ -164,6 +216,7 @@ impl Playground {
                 let key = format!("dds3data/sobed/so{skill:03x}");
                 let Some(d) = self.file(ctx, SKILLS, format!("{key}.bed.bytes")) else { return };
                 let cut = if on_target { SECOND } else { 0 };
+                p.shake = self.look(forms, &d, usize::from(on_target), &stand, &p);
                 let rng = ctx.scene().effect_random();
                 let mut e = Effect::on_unit(&key, &d, cut, stand, rng, &mut unported);
                 e.set_pictures(|n| Picture::File { bundle: SKILLS.into(), path: format!("{key}_{n}") });
@@ -177,6 +230,7 @@ impl Playground {
                     if ticks == 0 {
                         p.left = CutTimes::parse(&d).map_or(0, |t| t.length[1]) + 1;
                     }
+                    p.shake = self.look(forms, &d, 1, &stand, &p);
                     let rng = ctx.scene().effect_random();
                     let mut e = Effect::on_unit(name, &d, SECOND, stand, rng, &mut unported);
                     e.set_pictures(|n| Picture::File { bundle: OWN.into(), path: format!("{key}_{n}") });
@@ -242,10 +296,121 @@ impl Playground {
         Some(e)
     }
 
+    /// Whether an effect has the unit at `place` in its colour.
+    pub fn colors(&self, place: usize) -> bool {
+        self.glows.get(place).is_some_and(|g| g.color.is_some_and(|t| t > 0))
+    }
+
+    /// A skill, or the enemies' coming, starts: effects light the units.
+    pub fn lights_on(&mut self) {
+        self.lights = if self.lights == Lights::Off { Lights::Starting } else { Lights::On };
+    }
+
+    /// It is over: the units get their light and colour back.
+    pub fn lights_off(&mut self) {
+        if self.lights != Lights::Off {
+            self.lights = Lights::Ending;
+        }
+    }
+
+    /// Cut `cut` of file `d` begins on a unit: what it does to the units' light and colour. Returns its shake.
+    fn look(
+        &mut self,
+        forms: &[Form],
+        d: &[u8],
+        cut: usize,
+        stand: &Stand,
+        p: &Playing,
+    ) -> Option<(i32, [u16; 3])> {
+        let look = CutLook::parse(d, cut).ok()?;
+        self.glows.resize(self.glows.len().max(forms.len()), Glow::default());
+        let from = stand.place(look.light_from).0;
+        if look.light_change != Default::default() && look.light_change.runs() {
+            let party = p.user < battle_flow::FIRST_ENEMY;
+            for (i, f) in forms.iter().enumerate().filter(|(_, f)| f.used && !f.gone) {
+                let lit = match look.light_from.target {
+                    0 => i == p.place,
+                    LIT_USERS => f.enemy != party,
+                    LIT_TARGETS => f.enemy == p.on_enemies,
+                    LIT_ALL => true,
+                    _ => false,
+                };
+                if lit {
+                    let m = middle(f);
+                    let g = &mut self.glows[i];
+                    (g.look.light, g.look.ambient) = (look.light, look.ambient);
+                    if STEADY.contains(&f.demon) {
+                        (g.look.light, g.look.ambient) = STEADY_LIGHT;
+                    }
+                    g.look.light_change = look.light_change;
+                    (g.way, g.light) = (std::array::from_fn(|k| m[k] - from[k]), Some(0));
+                }
+            }
+        }
+        if look.color_change.runs() && !forms.get(p.place).is_some_and(|f| STEADY.contains(&f.demon)) {
+            let g = &mut self.glows[p.place];
+            (g.look.color, g.look.color_change, g.color) = (look.color, look.color_change, Some(0));
+        }
+        (look.shake[0] != 0).then_some((i32::from(look.shake[1]), look.shake))
+    }
+
+    /// One tick of the units' light and colour.
+    fn light<C: EventHost>(&mut self, ctx: &mut C, forms: &[Form]) {
+        match self.lights {
+            Lights::Off => {}
+            Lights::Starting => {
+                (self.lights, self.glows) = (Lights::On, vec![Glow::default(); forms.len()]);
+            }
+            Lights::On => {
+                let scene = ctx.scene().scene_light();
+                for (g, f) in self.glows.iter_mut().zip(forms).filter(|(_, f)| f.used && !f.gone) {
+                    let Some(unit) = f.unit else { continue };
+                    if let Some(t) = &mut g.light {
+                        match g.look.light_change.at(*t) {
+                            Some(Turn::Come(n)) => {
+                                let to = (limited(g.look.light), color(g.look.ambient), normalized(g.way));
+                                ctx.scene().throw_light(unit, n, to);
+                            }
+                            Some(Turn::Back(n)) => ctx.scene().throw_light(unit, n, scene),
+                            None => {}
+                        }
+                        *t += 1;
+                    }
+                    if let Some(t) = &mut g.color {
+                        match g.look.color_change.at(*t) {
+                            Some(Turn::Come(n)) => ctx.scene().color_unit(unit, n, color(g.look.color)),
+                            Some(Turn::Back(n)) => ctx.scene().color_unit(unit, n, [1.0; 3]),
+                            None => {}
+                        }
+                        *t += 1;
+                    }
+                }
+            }
+            Lights::Ending => {
+                for (g, f) in self.glows.iter().zip(forms).filter(|(_, f)| f.used && !f.gone) {
+                    let Some(unit) = f.unit else { continue };
+                    ctx.scene().end_thrown_light(unit, LIGHT_LETS_GO);
+                    if g.color.is_some() {
+                        ctx.scene().color_unit(unit, LIGHT_LETS_GO, [1.0; 3]);
+                    }
+                }
+                (self.lights, self.glows) = (Lights::Off, Vec::new());
+            }
+        }
+    }
+
     /// One tick: effects follow their units, and those done go.
     pub fn tick<C: EventHost>(&mut self, ctx: &mut C, forms: &[Form]) {
         let mut playing = std::mem::take(&mut self.playing);
         playing.retain_mut(|p| {
+            if let Some((wait, [strength, _, ticks])) = &mut p.shake {
+                if *wait == 0 {
+                    let range =
+                        if *strength < SHAKE_LIMIT { i32::from(*strength) * SHAKE_STEP } else { SHAKE_MOST };
+                    ctx.scene().quake.set((*ticks).into(), range);
+                }
+                *wait -= 1;
+            }
             p.left -= 1;
             if p.left < 0 {
                 ctx.scene().remove_effect(p.id);
@@ -259,6 +424,7 @@ impl Playground {
             true
         });
         self.playing = playing;
+        self.light(ctx, forms);
     }
 
     pub fn clear<C: EventHost>(&mut self, ctx: &mut C) {

@@ -620,7 +620,7 @@ pub(crate) fn strip_mesh(
         })
         .collect();
     let indices = (0..faces as u32).flat_map(|f| RIBBON_FACE.map(|i| i + 2 * f)).collect();
-    Some(EffectMesh { material: mode, positions: points.to_vec(), colors, indices })
+    Some(EffectMesh { material: mode, positions: points.to_vec(), colors, indices, ..EffectMesh::default() })
 }
 
 /// Colour bytes as fractions (128 is one).

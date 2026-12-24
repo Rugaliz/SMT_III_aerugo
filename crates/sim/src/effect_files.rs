@@ -114,6 +114,85 @@ impl CutTimes {
     }
 }
 
+/// A colour that comes and goes: from tick `from` over one time, back again so as to be done by tick `to`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Change {
+    from: i32,
+    rise: i32,
+    to: i32,
+    fall: i32,
+}
+
+/// The times a change can take, by number.
+const CHANGE_TIMES: [i32; 4] = [0, 5, 15, 30];
+
+/// What a change does at a tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// The colour comes, over these ticks.
+    Come(i32),
+    /// The old one comes back.
+    Back(i32),
+}
+
+impl Change {
+    fn parse(d: &[u8], at: usize) -> Result<Self> {
+        let time = |o| Ok::<_, anyhow::Error>(CHANGE_TIMES.get(u32_at(d, o)? as usize).copied().unwrap_or(0));
+        let tick = |o| Ok::<_, anyhow::Error>(u32_at(d, o)? as i32);
+        Ok(Self { from: tick(at)?, rise: time(at + 4)?, to: tick(at + 8)?, fall: time(at + 12)? })
+    }
+
+    /// Whether it happens at all.
+    pub fn runs(&self) -> bool {
+        self.fall <= self.to && self.from < self.to - self.fall
+    }
+
+    pub fn at(&self, tick: i32) -> Option<Turn> {
+        if tick == self.from {
+            Some(Turn::Come(self.rise))
+        } else {
+            (tick == self.to - self.fall).then_some(Turn::Back(self.fall))
+        }
+    }
+}
+
+/// What a cut does besides its parts: it shakes the screen (how hard, when, how long), lights units from a place, and
+/// colours the one it plays on. Colours are bytes red, green, blue in a little-endian word.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CutLook {
+    pub shake: [u16; 3],
+    pub light_from: PartPlace,
+    pub light: u32,
+    pub ambient: u32,
+    pub light_change: Change,
+    pub color: u32,
+    pub color_change: Change,
+}
+
+impl CutLook {
+    pub fn parse(d: &[u8], cut: usize) -> Result<Self> {
+        ensure!(d.get(..3) == Some(b"BED".as_slice()), "not an effect file");
+        let o = CUTS + cut * (CUT_HEADER + PARTS_HEADER + PART_ENTRIES * PART);
+        // After the cut's length: the camera, the light, the model.
+        let (camera, light, model) = (o + 4, o + 12, o + 48);
+        let byte = |at: usize| d.get(at).copied().context("effect data too short");
+        Ok(Self {
+            shake: [u16_at(d, camera + 2)?, u16_at(d, camera + 4)?, u16_at(d, camera + 6)?],
+            light_from: PartPlace {
+                target: byte(light)?,
+                height: byte(light + 1)?,
+                direction: byte(light + 2)?,
+                radius: u32_at(d, light + 4)?,
+            },
+            light: u32_at(d, light + 8)?,
+            ambient: u32_at(d, light + 12)?,
+            light_change: Change::parse(d, light + 16)?,
+            color: u32_at(d, model)?,
+            color_change: Change::parse(d, model + 4)?,
+        })
+    }
+}
+
 /// An effect file: two cuts of parts.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EffectFile {
@@ -265,6 +344,16 @@ impl SphereParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_come_and_are_back_by_their_end() {
+        let c = Change { from: 1, rise: 5, to: 55, fall: 30 };
+        assert!(c.runs() && !Change { from: 3, to: 3, ..c }.runs());
+        assert_eq!(
+            [0, 1, 2, 25, 55].map(|t| c.at(t)),
+            [None, Some(Turn::Come(5)), None, Some(Turn::Back(30)), None]
+        );
+    }
 
     #[test]
     fn pictures_and_models_are_numbered_apart_in_their_order() {

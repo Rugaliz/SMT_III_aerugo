@@ -483,7 +483,11 @@ pub enum Event {
     /// Play sound effect `n`.
     Se(i32),
     /// Start a motion of a place's unit (mode 0 once then waiting, 1 looping, 3 held).
-    Motion { place: usize, motion: i32, mode: i32 },
+    Motion {
+        place: usize,
+        motion: i32,
+        mode: i32,
+    },
     /// A place's unit stands still where its motion is.
     Stop(usize),
     /// A place's held motion is let go of.
@@ -497,7 +501,10 @@ pub enum Event {
     /// The screen fades back in over these ticks.
     FadeIn(u16),
     /// The camera looks at a point along a direction.
-    Look { target: [f32; 3], direction: [f32; 3] },
+    Look {
+        target: [f32; 3],
+        direction: [f32; 3],
+    },
     /// Only this place's unit is shown.
     ShowOnly(usize),
     /// From where it is, the camera moves in on a place's unit.
@@ -507,18 +514,37 @@ pub enum Event {
     /// The camera leaves the view a script gave it.
     ViewBack,
     /// The camera shows a place's unit, or does not.
-    Show { place: usize, shown: bool },
+    Show {
+        place: usize,
+        shown: bool,
+    },
+    /// Skill `0` (0: an attack) starts to play, and lights the stage; the one playing is over.
+    SkillStart(usize),
+    SkillEnd,
     /// The encounter counts start over.
     EncounterReset,
     /// Demon `demon` joins the enemies at `place`, or the party when it is a unit of its stock.
-    Call { place: usize, demon: u16, stock: Option<usize> },
+    Call {
+        place: usize,
+        demon: u16,
+        stock: Option<usize>,
+    },
     /// A unit of the party's stock is out of the battle, as it is now.
-    Stored { stock: usize, unit: Unit },
+    Stored {
+        stock: usize,
+        unit: Unit,
+    },
     /// The battle is won: the results screen comes.
     Results,
     /// An effect plays on a place's unit for these ticks (none: as long as its file says): a cut of a skill's file or one
     /// of the battle's own; `user` acts, and the targets stand on the enemies' side or the party's.
-    Effect { what: Effect, place: usize, ticks: i32, user: usize, on_enemies: bool },
+    Effect {
+        what: Effect,
+        place: usize,
+        ticks: i32,
+        user: usize,
+        on_enemies: bool,
+    },
     /// The demon `0` talked to joins the party's stock.
     Joins(u16),
     /// The music plays quietly under a talk, or as loud as before.
@@ -2789,6 +2815,7 @@ impl Fight {
         // The skill's shot: the last one ends, the attack's starts.
         self.shot(SHOT_SKILL_END);
         self.shot(if skill == 0 { SHOT_ATTACK } else { SHOT_SKILL_START });
+        ev.extend([Event::SkillEnd, Event::SkillStart(skill)]);
         match move_kind(skill, m.move_kind) {
             1 => self.aim(id, actor, select),
             2 if select.count_ones() > 1
@@ -3989,7 +4016,10 @@ impl Fight {
                     self.forms[d].turn = Some((p.v, p.a as f32 / 100.0));
                 }
             }
-            K_SKILL_COLOUR_OFF => self.shot(SHOT_SKILL_END),
+            K_SKILL_COLOUR_OFF => {
+                self.shot(SHOT_SKILL_END);
+                ev.push(Event::SkillEnd);
+            }
             K_MOTION => {
                 let mode = if p.b == 0 { 0 } else { 3 };
                 ev.push(Event::Motion { place: d, motion: p.a, mode });
