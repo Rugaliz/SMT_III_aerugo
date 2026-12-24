@@ -299,6 +299,20 @@ impl Banner {
     }
 }
 
+/// What Analyze shows of a demon (None: unknown).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Analysis {
+    pub level: Option<i32>,
+    pub race: String,
+    pub name: String,
+    /// Now and at most.
+    pub life: Option<(i32, i32)>,
+    pub magic: Option<(i32, i32)>,
+    pub skills: Vec<String>,
+    /// What it withstands and what it is weak to.
+    pub feature: String,
+}
+
 /// All of it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BattleScreen {
@@ -309,6 +323,8 @@ pub struct BattleScreen {
     pub party: Vec<Member>,
     /// None while they are put away.
     pub icons: Option<Icons>,
+    /// Auto battle is on.
+    pub auto: bool,
     /// Where the target cursors stand (canvas, from its middle), by place.
     pub cursors: Vec<(usize, [f32; 2])>,
 }
@@ -317,6 +333,8 @@ pub struct BattleScreen {
 pub trait BattleView {
     /// Show the battle's interface as it is this tick, or hide it.
     fn show_battle(&mut self, screen: Option<&BattleScreen>);
+    /// Show what Analyze tells, or put it away.
+    fn show_analysis(&mut self, screen: Option<&Analysis>);
     /// Show the results screen as it is this tick, or put it away.
     fn show_results(&mut self, screen: Option<&ResultsScreen>);
     /// Show the level ups' screen as it is this tick, or put it away.

@@ -28,6 +28,7 @@ use crate::battle_turns::{Outcome, Press, Waiting, order};
 use crate::devil_ai_tables::{DEVIL_AI, ENEMY_FORMATS};
 use crate::effect_files::CutTimes;
 use crate::encounter_tables::{ENCOUNTERS, PACKS};
+use crate::global::LastCommand;
 use crate::global::Unit;
 use crate::item_tables::ITEMS;
 use crate::party;
@@ -286,6 +287,8 @@ const K_TARGET_EFFECT: u8 = 0x15;
 const K_LET_GO: u8 = 0x21;
 /// Packets of the port's own numbering: magic paid, and a skill's named sound (its value: 0 start, 1 target).
 const K_MP: u8 = 0xF0;
+/// Analyze's panel comes.
+const K_ANALYZE: u8 = 0x22;
 /// Another enemy joins at a place (its value: the demon).
 const K_CALL: u8 = 0xC;
 const K_SKILL_SE: u8 = 0xF1;
@@ -422,6 +425,22 @@ const EFFECT_END_PERCENT: u32 = 70;
 /// The escape's step ticks and its white fade.
 const ESCAPE_STEP: u32 = 15;
 const ESCAPE_FADE: u16 = 0x14;
+/// Attacks in auto battle: how much faster the motion and the move are, and the demon whose motion is not.
+const FAST_MOTION: f32 = 3.0;
+const FAST_MOVE: f32 = 1.5;
+const UNHURRIED: u16 = 0xC0;
+/// Skills whose use clears what a unit did last, and those that leave it as it was.
+const FORGOTTEN: [i32; 2] = [0x31, 0x32];
+const UNREMEMBERED: [i32; 4] = [0xA4, 0xA5, 0xA6, 0xF7];
+/// Analyze: its handler, when its panel comes after it lands, and the ticks after the panel goes.
+const R_ANALYZE: u8 = 7;
+const ANALYZE: u8 = 1;
+const ANALYZE_AT: i32 = 2;
+const ANALYZE_AFTER: u32 = 0x15;
+/// The pad's button for auto battle (in the menus' context).
+const PAD_AUTO: (u32, i32) = (2, 2);
+const PAD_CONFIRM: u32 = 1;
+const PAD_CANCEL: u32 = 3;
 /// The move toward a target: its speed per tick and growth, the least step, the turn speed.
 const MOVE_SPEED: f32 = 0.2;
 const MOVE_GROWS: f32 = 0.02;
@@ -487,6 +506,8 @@ pub enum Event {
         place: usize,
         motion: i32,
         mode: i32,
+        /// How fast it plays.
+        speed: f32,
     },
     /// A place's unit stands still where its motion is.
     Stop(usize),
@@ -601,6 +622,12 @@ struct Action {
     talk_result: u8,
     /// Whether a panic or a curse was checked for.
     minded: bool,
+    /// Auto battle chose for it; its attack plays faster; Analyze's panel waits to be closed.
+    auto: bool,
+    fast: bool,
+    analyzing: bool,
+    /// The side (own, other) and the place its target was chosen on.
+    aimed: Option<(usize, usize)>,
     timer: u32,
     times: [Times; PLACES],
     packettime: u32,
@@ -718,6 +745,8 @@ pub struct Setup {
     pub state: u32,
     /// The battle is part of the boss rush.
     pub boss_rush: bool,
+    /// Units start from what they did last: when the player chooses, and in auto battle.
+    pub remembers: [bool; 2],
 }
 
 /// A unit's skills for talking, each with the reason it is refused; and that reason for the plain talk.
@@ -744,11 +773,16 @@ pub struct Panel<'a> {
     pub members: Vec<(Option<&'a Unit>, i32, Option<usize>)>,
     pub icons: Option<Icons>,
     pub aimed: Vec<usize>,
+    pub auto: bool,
 }
 
 /// The battle from its first turn on.
 #[derive(Clone, Debug, Default)]
 pub struct Fight {
+    /// Auto battle is on; the place Analyze shows; confirm or cancel was pressed this tick.
+    pub auto: bool,
+    pub analyzed: Option<usize>,
+    pressed: bool,
     pub places: Vec<Place>,
     pub forms: Vec<Form>,
     setup: Setup,
@@ -1127,7 +1161,9 @@ impl Fight {
         if self.done || self.held {
             return;
         }
+        self.pressed = [PAD_CONFIRM, PAD_CANCEL].iter().any(|&b| pad(b, 0, crate::input::Check::Trigger));
         self.actions_tick(rng, ev);
+        self.auto_tick(pad, ev);
         // Processes started this tick first run the next one.
         if let Some(t) = self.targets.as_mut().filter(|_| !std::mem::take(&mut self.targets_new)) {
             let mut se = Vec::new();
@@ -1325,11 +1361,11 @@ impl Fight {
 
     /// Units with held motions go back to their waiting motion.
     fn restart_motions(&mut self, ev: &mut Vec<Event>) {
-        let waiting: Vec<i32> = (0..self.forms.len()).map(|i| self.waiting(i)).collect();
+        let waiting: Vec<Event> = (0..self.forms.len()).map(|i| self.wait(i)).collect();
         for (i, f) in self.forms.iter_mut().enumerate() {
             if f.stat & (F_USED | F_MODEL) == F_USED | F_MODEL && f.stat & F_STAY != 0 {
                 f.stat &= !F_STAY;
-                ev.push(Event::Motion { place: i, motion: waiting[i], mode: 1 });
+                ev.push(waiting[i].clone());
             }
         }
     }
@@ -1566,7 +1602,7 @@ impl Fight {
                 let f = &mut self.forms[0];
                 let own = Fade { base: OWN_COLOUR as u8, target: OWN_COLOUR as u8, ..Fade::default() };
                 (f.rgb, f.a, f.tinted) = (own, own, true);
-                ev.push(Event::Motion { place: 0, motion: HERO_FALLS, mode: 2 });
+                ev.push(Event::Motion { place: 0, motion: HERO_FALLS, mode: 2, speed: 1.0 });
                 self.shot(SHOT_MOVE_IN);
                 ev.push(Event::MoveIn(0));
                 ev.push(Event::ShowOnly(0));
@@ -1717,10 +1753,17 @@ impl Fight {
     }
 
     /// The motion a place's unit waits in.
-    fn waiting(&self, d: usize) -> i32 {
+    fn waiting(&self, d: usize) -> (i32, f32) {
         let v = self.forms[d].visual.unwrap_or(crate::unit_visuals::HERO);
         let ill = self.forms[d].fallen_wait || self.places[d].unit.bad_status & STATUS & ILL_WAIT != 0;
-        i32::from(if ill { v.ill_motion } else { v.wait_motion })
+        let (motion, speed) = if ill { (v.ill_motion, v.ill_speed) } else { (v.wait_motion, v.wait_speed) };
+        (motion.into(), speed)
+    }
+
+    /// The place's unit goes into the motion it waits in.
+    fn wait(&self, place: usize) -> Event {
+        let (motion, speed) = self.waiting(place);
+        Event::Motion { place, motion, mode: 1, speed }
     }
 
     // ---- Actions.
@@ -1754,6 +1797,56 @@ impl Fight {
                 self.set(k, rng, ev);
             }
         }
+    }
+
+    /// Auto battle is turned on and off while the interface shows it; cancel turns it off as well.
+    fn auto_tick(&mut self, pad: Pad, ev: &mut Vec<Event>) {
+        if !self.panels || self.talk.is_some() {
+            return;
+        }
+        let trig = |b, context| pad(b, context, crate::input::Check::Trigger);
+        let button = trig(PAD_AUTO.0, PAD_AUTO.1);
+        if !self.auto && button {
+            self.auto = true;
+            ev.push(Event::SeNamed("COMSE_SE0E"));
+        } else if self.auto && (button || trig(PAD_CANCEL, 0)) {
+            self.auto = false;
+            ev.push(Event::SeNamed("COMSE_SE0B"));
+        } else {
+            return;
+        }
+        log::debug!("battle: auto {}", if self.auto { "on" } else { "off" });
+    }
+
+    /// What auto battle would do is not ported: the player chooses.
+    fn auto_gives_up(&mut self, k: usize) {
+        if self.actions[k].auto {
+            (self.auto, self.actions[k].auto) = (false, false);
+        }
+    }
+
+    /// The menu goes to what the acting unit did last, if that is remembered.
+    fn recall(&mut self, k: usize) {
+        let a = &self.actions[k];
+        let last = self.places[a.actor].unit.last;
+        let last = if self.setup.remembers[usize::from(a.auto)] { last } else { LastCommand::default() };
+        if let Some(m) = &mut self.menu {
+            m.recall(last.command, last.index);
+        }
+    }
+
+    /// What the acting unit did is remembered (or forgotten: talks, items, calls and the like).
+    fn remember(&mut self, a: &Action) {
+        let u = &mut self.places[a.actor].unit;
+        let plain = a.item.is_none() && a.stock.is_none();
+        u.last = match a.command {
+            C_ATTACK | C_PASS => LastCommand { command: a.command, index: 0, target: a.aimed },
+            C_SKILL if plain && UNREMEMBERED.contains(&a.index) => return,
+            C_SKILL if plain && !FORGOTTEN.contains(&a.index) => {
+                LastCommand { command: C_SKILL, index: a.index, target: a.aimed }
+            }
+            _ => LastCommand::default(),
+        };
     }
 
     fn go(&mut self, k: usize, next: u8) -> bool {
@@ -1822,7 +1915,13 @@ impl Fight {
                 a.seqtime >= ticks && self.go(k, READY)
             }
             COMM => {
+                if self.auto && !a.auto {
+                    self.actions[k].auto = true;
+                    self.recall(k);
+                }
+                let auto = self.actions[k].auto;
                 let Some(m) = &mut self.menu else { return false };
+                m.auto = auto;
                 if m.stat != battle_menu::CHOSEN {
                     return false;
                 }
@@ -1860,17 +1959,20 @@ impl Fight {
                     {
                         log::warn!("skill {index:#x} ({why}) is not ported: it is refused");
                         ev.push(Event::Se(battle_menu::SE_REFUSED));
+                        self.auto_gives_up(k);
                         if let Some(m) = &mut self.menu {
                             m.stat = battle_menu::CHOOSING;
                         }
                         false
                     }
                     C_ATTACK | C_SKILL | C_TALK => {
-                        ev.push(Event::Se(battle_menu::SE_CHOSEN));
+                        if !auto {
+                            ev.push(Event::Se(battle_menu::SE_CHOSEN));
+                        }
                         self.go(k, TARSEL)
                     }
                     C_ESCAPE | C_PASS | C_LEAVE => {
-                        if !quiet {
+                        if !quiet && !auto {
                             ev.push(Event::Se(battle_menu::SE_CHOSEN));
                         }
                         if let Some(m) = &mut self.menu {
@@ -1893,6 +1995,17 @@ impl Fight {
             }
             GIVE_UP => self.go(k, CHECK1),
             AI | AISCR => self.running.is_none() && self.go(k, READY),
+            TARSEL if self.auto && !a.auto => {
+                // Turned on over the targets: the menu chooses again.
+                self.targets = None;
+                self.actions[k].auto = true;
+                if let Some(m) = &mut self.menu {
+                    m.stat = battle_menu::CHOOSING;
+                }
+                self.recall(k);
+                self.actions[k].seq = COMM;
+                false
+            }
             TARSEL => {
                 let Some(t) = &self.targets else { return false };
                 match t.stat {
@@ -1908,14 +2021,18 @@ impl Fight {
                         let select = t.chosen();
                         if a.command == C_SKILL && a.stock.is_none() && !self.worth(&a, select) {
                             ev.push(Event::Se(battle_menu::SE_REFUSED));
+                            self.auto_gives_up(k);
                             if let Some(t) = &mut self.targets {
                                 t.stat = battle_menu::TARGET_CHOOSING;
                             }
                             return false;
                         }
+                        self.actions[k].aimed = t.at();
                         self.targets = None;
                         self.actions[k].select = select;
-                        ev.push(Event::Se(battle_menu::SE_CHOSEN));
+                        if !a.auto {
+                            ev.push(Event::Se(battle_menu::SE_CHOSEN));
+                        }
                         if let Some(m) = &mut self.menu {
                             m.close();
                         }
@@ -1982,6 +2099,14 @@ impl Fight {
                 tl_set(&mut self.actions[k].times[a.actor], 0, FALL_TICKS, FALL_TICKS);
                 self.go(k, CHECK1)
             }
+            CHECK1 if a.analyzing => {
+                if self.pressed {
+                    let b = &mut self.actions[k];
+                    (b.analyzing, b.packettime) = (false, ANALYZE_AFTER);
+                    self.analyzed = None;
+                }
+                false
+            }
             CHECK1 => {
                 if a.packettime > PACKET_WAIT {
                     self.actions[k].packettime -= 1;
@@ -1993,6 +2118,7 @@ impl Fight {
                         self.order[i] = -1;
                     }
                 }
+                self.remember(&a);
                 if !std::mem::replace(&mut self.talk_checks_logged, true) {
                     log::warn!(
                         "enemies begging for their life or asking to join after an action (and their draws) are not ported"
@@ -2057,6 +2183,8 @@ impl Fight {
                     can,
                     mute(&p.unit),
                 ));
+                self.actions[k].auto = self.auto;
+                self.recall(k);
             }
             TARSEL => {
                 self.actions[k].select = 0;
@@ -2073,7 +2201,13 @@ impl Fight {
                 let (own, others): (Vec<_>, Vec<_>) = valid.into_iter().partition(|&i| i < 4);
                 let others = others.into_iter().map(|i| (i, self.forms[i].home[0])).collect();
                 self.targets_new = true;
-                self.targets = Some(Targets::new(kind, own, others));
+                let mut targets = Targets::new(kind, own, others);
+                let auto = self.actions[k].auto;
+                if auto || self.setup.remembers[0] {
+                    targets.recall(self.places[actor].unit.last.target);
+                }
+                targets.auto = auto;
+                self.targets = Some(targets);
             }
             AI | AISCR => {
                 if let Some(c) = self.enemy_choice(actor, rng) {
@@ -2089,7 +2223,7 @@ impl Fight {
                 self.add(0, 0, K_OLD_PRESS, id, actor, 0, 0);
                 // Every icon goes, as when an action is sent back.
                 self.add_press(id, actor, Outcome::Repel);
-                ev.push(Event::Motion { place: actor, motion: self.waiting(actor), mode: 1 });
+                ev.push(self.wait(actor));
             }
             FALL_SCRIPT => {
                 self.actions[k].times = self.fresh_times();
@@ -2338,7 +2472,7 @@ impl Fight {
             self.pop_positions(None);
             self.turn_home();
             ev.push(Event::ShowOnly(place));
-            ev.push(Event::Motion { place, motion: APART_MOTION, mode: 2 });
+            ev.push(Event::Motion { place, motion: APART_MOTION, mode: 2, speed: 1.0 });
             if let Some(white) = s.white_at {
                 self.add(white, 0, K_FADE_OUT, 0, place, battle_events::WHITE_TICKS, 0);
             }
@@ -2477,7 +2611,7 @@ impl Fight {
         self.menu = None;
         ev.push(Event::MusicQuiet(true));
         if !TALK_STILL.contains(&(self.places[demon].unit.bad_status & STATUS)) {
-            ev.push(Event::Motion { place: demon, motion: self.talk_motion(demon, 0), mode: 1 });
+            ev.push(Event::Motion { place: demon, motion: self.talk_motion(demon, 0), mode: 1, speed: 1.0 });
         }
     }
 
@@ -2689,7 +2823,7 @@ impl Fight {
             self.add_press(a.id, a.actor, o);
         }
         if matches!(a.talk_result, battle_talk::NOTHING | battle_talk::ANGER) && self.alive(demon) {
-            ev.push(Event::Motion { place: demon, motion: self.waiting(demon), mode: 1 });
+            ev.push(self.wait(demon));
         }
         if !ENEMY.clone().any(|i| self.places[i].flag & (IN | LEAVING) == IN) {
             self.end = TALKED_AWAY;
@@ -2768,8 +2902,12 @@ impl Fight {
         self.forms[actor].motion_end = m.end_kind;
         self.forms[actor].reach = m.reach * self.forms[actor].visual.map_or(1.0, |v| v.scale);
         let p = self.add(0, 0, K_MOTION, id, actor, i32::from(m.no), i32::from(m.end_kind));
-        self.packets[p].f = 1.0;
-        let speed = m.speed;
+        // In auto battle attacks play faster (but for one demon's motion).
+        let fast = self.actions[k].auto && command == C_ATTACK;
+        self.actions[k].fast = fast;
+        let speed =
+            if fast && self.places[actor].unit.id != UNHURRIED { m.speed * FAST_MOTION } else { m.speed };
+        self.packets[p].f = speed;
         self.actions[k].timer = (f32::from(m.act_frame) / speed) as u32;
         log::debug!(
             "battle: place {actor} uses skill {skill:#x}, blow after {} ticks",
@@ -2824,6 +2962,11 @@ impl Fight {
                 self.move_before_side(id, actor, select);
             }
             n => self.move_to(id, actor, select, n, m.reach),
+        }
+        if fast {
+            for p in self.packets.iter_mut().filter(|p| p.id == id && p.kind == K_MOVE) {
+                p.f *= FAST_MOVE;
+            }
         }
         let other = if actor < 4 { ENEMY } else { PLAYER };
         for i in other {
@@ -2883,7 +3026,9 @@ impl Fight {
         let cut = if look.effect && select != 0 { self.cuts.get(&skill).copied() } else { None };
         // The base frame: the end of the effect on the user.
         let mut base = cut.map_or(0, |c| c.length[0]);
-        let own = cut.map_or(ATTACKER_TICKS, |c| c.length[0]);
+        let fast = self.actions[k].fast;
+        let hurried = |n: i32| if fast { (n as f32 / FAST_MOTION) as i32 } else { n };
+        let own = cut.map_or(hurried(ATTACKER_TICKS), |c| c.length[0]);
         tl_set(&mut self.actions[k].times[actor], 0, own, own);
         let hero = self.hero(actor);
         let fmt = ENEMY_FORMATS.get(usize::from(self.places[actor].unit.id)).copied();
@@ -3000,6 +3145,11 @@ impl Fight {
                 more_icons = i32::from(about.support_steps);
                 continue;
             }
+            if r.hit == Hit::Special(R_ANALYZE) {
+                self.add(frame + ANALYZE_AT, 0, K_ANALYZE, id, d, 0, 0);
+                self.actions[k].analyzing = true;
+                continue;
+            }
             if r.hit == Hit::Special(R_CALL) {
                 self.call(k, d, frame);
                 continue;
@@ -3097,7 +3247,7 @@ impl Fight {
                 if r.hit == Hit::Repel || (!look.effect && r.hit != Hit::Drain) {
                     self.add_se(f, id, taker, se);
                 }
-                let l = if dead { FALL_TICKS } else { HIT_LEAST.max(gap) };
+                let l = if dead { FALL_TICKS } else { HIT_LEAST.max(hurried(gap)) };
                 tl_set(&mut self.actions[k].times[taker], f, l, l);
                 if dead {
                     self.actions[k].times[taker].hp = 0;
@@ -3320,7 +3470,7 @@ impl Fight {
         let healing = matches!(r.hp_kind, 2 | 5 | 11 | 15) && r.kind == 1;
         let calls = battle_ai::SUMMONS.contains(&c.index);
         // Another is called, or macca scattered: nobody is struck.
-        let plain = calls || s == SCATTER;
+        let plain = calls || s == SCATTER || r.program == ANALYZE;
         if plain && SKILL_LOOKS[s].effect && !self.cuts.contains_key(&s) {
             return Err("no effect timing");
         }
@@ -3790,7 +3940,8 @@ impl Fight {
             && self.forms[actor].stat & F_MOVED != 0
         {
             let e = self.actions[k].times.iter().map(|t| t.end).max().unwrap_or(0);
-            tl_set(&mut self.actions[k].times[actor], e, BACK_TICKS, BACK_TICKS);
+            let back = if self.actions[k].fast { 1 } else { BACK_TICKS };
+            tl_set(&mut self.actions[k].times[actor], e, back, back);
         }
         let pt = self.actions[k].times.iter().map(|t| t.end).max().unwrap_or(0).max(0) as u32;
         self.actions[k].packettime = pt;
@@ -3879,6 +4030,11 @@ impl Fight {
         let mut i = 0;
         while i < self.packets.len() {
             let p = self.packets[i];
+            // The skill's colour stays while Analyze's panel is read.
+            if p.kind == K_SKILL_COLOUR_OFF && self.actions.iter().any(|a| a.id == p.id && a.analyzing) {
+                i += 1;
+                continue;
+            }
             if p.start > 0 {
                 self.packets[i].start -= 1;
                 i += 1;
@@ -3900,6 +4056,13 @@ impl Fight {
         let d = p.place;
         match p.kind {
             K_HP => battle_rules::add_hp(&mut self.places[d].unit, p.a),
+            K_ANALYZE => {
+                // (Not if it was closed before it came.)
+                if self.actions.iter().any(|a| a.id == p.id && a.analyzing) {
+                    self.analyzed = Some(d);
+                }
+                self.panels = false;
+            }
             K_PRESS => {
                 if self.state & KEEP_ICONS == 0 {
                     self.press.full = (self.press.full + p.a).max(0);
@@ -3955,14 +4118,14 @@ impl Fight {
             K_ILL_END_MOTION => {
                 self.forms[d].shake = None;
                 self.forms[d].shake_x = 0.0;
-                ev.push(Event::Motion { place: d, motion: self.waiting(d), mode: 1 });
+                ev.push(self.wait(d));
             }
             K_FALL => {
                 let hero = self.hero(d);
                 self.hurt(d, !hero, ev);
             }
-            K_TALK_MOTION => ev.push(Event::Motion { place: d, motion: p.a, mode: 0 }),
-            K_APART => ev.push(Event::Motion { place: d, motion: APART_MOTION, mode: 2 }),
+            K_TALK_MOTION => ev.push(Event::Motion { place: d, motion: p.a, mode: 0, speed: 1.0 }),
+            K_APART => ev.push(Event::Motion { place: d, motion: APART_MOTION, mode: 2, speed: 1.0 }),
             K_FADE_OUT => ev.push(Event::WhiteOut(p.a as u16)),
             K_FADE_IN => ev.push(Event::FadeIn(p.a as u16)),
             K_SCRIPTED_FALL => {
@@ -3970,7 +4133,12 @@ impl Fight {
                 self.forms[d].fallen_wait = true;
                 self.forms[d].shake =
                     Some(Shake { falling: false, time: 0, until: HURT_TICKS, range: SCRIPTED_SHAKE });
-                ev.push(Event::Motion { place: d, motion: i32::from(v.ill_motion), mode: 0 });
+                ev.push(Event::Motion {
+                    place: d,
+                    motion: i32::from(v.ill_motion),
+                    mode: 0,
+                    speed: v.ill_speed,
+                });
             }
             K_COLOUR => {
                 let f = &mut self.forms[d];
@@ -4022,7 +4190,7 @@ impl Fight {
             }
             K_MOTION => {
                 let mode = if p.b == 0 { 0 } else { 3 };
-                ev.push(Event::Motion { place: d, motion: p.a, mode });
+                ev.push(Event::Motion { place: d, motion: p.a, mode, speed: p.f });
             }
             K_NUMBER if p.time == 0 => {
                 let what = match p.a {
@@ -4051,7 +4219,12 @@ impl Fight {
         let until = if falling { u32::from(v.bad_frame) } else { HURT_TICKS };
         self.forms[d].shake = Some(Shake { falling, time: 0, until, range: SHAKE });
         if self.forms[d].stat & F_SHOWN != 0 {
-            ev.push(Event::Motion { place: d, motion: i32::from(v.hurt_motion), mode: 0 });
+            ev.push(Event::Motion {
+                place: d,
+                motion: i32::from(v.hurt_motion),
+                mode: 0,
+                speed: v.hurt_speed,
+            });
         }
     }
 
@@ -4090,7 +4263,7 @@ impl Fight {
     // ---- Units.
 
     fn units_tick(&mut self, rng: &mut Rng, ev: &mut Vec<Event>) {
-        let waiting: Vec<i32> = (0..self.forms.len()).map(|i| self.waiting(i)).collect();
+        let waiting: Vec<Event> = (0..self.forms.len()).map(|i| self.wait(i)).collect();
         for (i, f) in self.forms.iter_mut().enumerate() {
             if let Some(m) = &mut f.mv {
                 let step = (1.0 - m.t) * m.add;
@@ -4105,7 +4278,7 @@ impl Fight {
                 if s.time >= s.until {
                     f.shake_x = 0.0;
                     if !s.falling {
-                        ev.push(Event::Motion { place: i, motion: waiting[i], mode: 1 });
+                        ev.push(waiting[i].clone());
                     } else if ILL_STILL.contains(&(self.places[i].unit.bad_status & STATUS)) {
                         ev.push(Event::Stop(i));
                     }
@@ -4149,12 +4322,19 @@ impl Fight {
                 let there = self.talk_rows && self.forms[i].stat & F_USED != 0;
                 (there.then_some(&self.places[i].unit), if there { 0 } else { 4 }, None)
             });
-            return Some(Panel { menu: None, members: rows.collect(), icons: None, aimed: Vec::new() });
+            return Some(Panel {
+                menu: None,
+                members: rows.collect(),
+                icons: None,
+                aimed: Vec::new(),
+                auto: self.auto,
+            });
         }
         if !self.panels {
             return None;
         }
-        let aimed = self.targets.as_ref().map_or(0, Targets::chosen);
+        // (Auto battle shows neither the menu nor the marks on its targets.)
+        let aimed = self.targets.as_ref().filter(|t| !t.auto).map_or(0, Targets::chosen);
         let players = self.state & ENEMY_TURN == 0;
         let at = usize::try_from(self.order_index).unwrap_or(0);
         let members = PLAYER.map(|i| {
@@ -4177,9 +4357,11 @@ impl Fight {
             (Some(&self.places[i].unit), window, order)
         });
         let actor = self.actions.last().map_or(0, |a| a.actor);
-        let open =
-            |m: &&Menu| self.targets.is_none() && (m.stat != battle_menu::CLOSING || self.menu_stays > 0);
+        let open = |m: &&Menu| {
+            !m.auto && self.targets.is_none() && (m.stat != battle_menu::CLOSING || self.menu_stays > 0)
+        };
         Some(Panel {
+            auto: self.auto,
             menu: self.menu.as_ref().filter(open).map(|m| (m, &self.places[actor].unit)),
             members: members.collect(),
             icons: Some(Icons {
@@ -4947,5 +5129,67 @@ mod tests {
         let c = f.act_out(0, Whim::Talk, &mut Rng::seeded(1)).unwrap();
         assert_eq!((c.command, c.select), (C_TALK, 1 << 4));
         assert!(f.act_out(4, Whim::Talk, &mut Rng::seeded(1)).is_none());
+    }
+
+    /// Runs a battle in auto from its start, for some ticks.
+    fn auto(f: &mut Fight, ticks: u32) -> Vec<Event> {
+        let (mut rng, mut ev) = (Rng::seeded(2), Vec::new());
+        let button = |tick| move |b: u32, c: i32, _: Check| tick == 8 && (b, c) == PAD_AUTO;
+        for tick in 0..ticks {
+            f.tick(&button(tick), &mut rng, &mut ev);
+        }
+        ev
+    }
+
+    #[test]
+    fn auto_battle_attacks_faster_without_a_choice() {
+        let mut f = fight(100, 40);
+        let ev = auto(&mut f, 60);
+        assert!(f.auto && ev.contains(&Event::SeNamed("COMSE_SE0E")));
+        let m = crate::unit_visuals::HERO.attack;
+        let fast = ev.iter().any(|e| {
+            matches!(e, Event::Motion { place: 0, motion, speed, .. }
+                if *motion == i32::from(m.no) && (speed - m.speed * FAST_MOTION).abs() < 1e-4)
+        });
+        assert!(fast, "{ev:?}");
+        assert!(!ev.contains(&Event::Se(battle_menu::SE_CHOSEN)));
+        assert_eq!(f.places[0].unit.last, LastCommand { command: C_ATTACK, index: 0, target: Some((1, 4)) });
+    }
+
+    #[test]
+    fn auto_battle_repeats_the_last_command_if_it_remembers() {
+        for (remembers, passes) in [([false, true], true), ([true, false], false)] {
+            let mut f = fight(100, 40);
+            f.setup.remembers = remembers;
+            f.places[0].unit.last = LastCommand { command: C_PASS, index: 0, target: None };
+            let ev = auto(&mut f, 60);
+            let struck = f.places[4].unit.hp < 40;
+            assert_eq!(struck, !passes, "{ev:?}");
+        }
+    }
+
+    #[test]
+    fn analyze_waits_until_its_panel_is_closed() {
+        let mut f = fight(100, 40);
+        f.places[0].unit.skills = vec![0x47];
+        f.set_cut(0x47, CutTimes { length: [87, 86], react: [0, 12] });
+        f.places[0].unit.mp = 50;
+        f.places[0].unit.max_mp = 50;
+        let (mut rng, mut ev) = (Rng::seeded(2), Vec::new());
+        let script =
+            [(8, battle_menu::PAD_DOWN), (10, battle_menu::PAD_CONFIRM), (15, battle_menu::PAD_CONFIRM)];
+        for tick in 0..400 {
+            f.tick(&keys(&script, tick), &mut rng, &mut ev);
+        }
+        // Still up long after it came.
+        assert_eq!(f.analyzed, Some(4));
+        assert!(f.panel().is_none());
+        assert_eq!(f.places[4].unit.hp, 40);
+        f.tick(&keys(&[(0, PAD_CANCEL)], 0), &mut rng, &mut ev);
+        assert_eq!(f.analyzed, None);
+        for _ in 0..200 {
+            f.tick(&keys(&[], 0), &mut rng, &mut ev);
+        }
+        assert!(f.actions.iter().all(|a| !a.analyzing) && f.places[0].unit.last.index == 0x47);
     }
 }

@@ -669,6 +669,8 @@ pub struct Unit {
     scripted: bool,
     /// Its motion stands still (a unit shocked, frozen or bound).
     stopped: bool,
+    /// How fast its motion plays, and the one it waits in.
+    speeds: [f32; 2],
     /// While the player controls it.
     pub controlled: Option<Controlled>,
     /// Its own light, in place of the scene's.
@@ -816,6 +818,8 @@ pub trait SceneView {
     fn hold_motion(&mut self, id: i32, held: bool);
     /// Start motion `motion` of a unit, blending over `blend` seconds.
     fn play_motion(&mut self, id: i32, motion: i32, blend: f32);
+    /// How fast a unit's motions play from now on.
+    fn motion_speed(&mut self, _id: i32, _speed: f32) {}
     /// Change to motion `motion` of a unit over `blend` seconds, once a change under way is over.
     fn change_motion(&mut self, id: i32, motion: i32, blend: f32);
     /// Whether the unit's motion has played to its end.
@@ -1572,6 +1576,13 @@ impl SceneState {
             u.scripted = true;
             u.stopped = false;
             u.doing = Doing::Motion(0);
+        }
+    }
+
+    /// How fast a unit's motion plays (as it was made: 1), and the one it waits in after.
+    pub fn motion_speed(&mut self, unit: i32, speed: f32, waiting: f32) {
+        if let Some(u) = self.unit_mut(unit) {
+            u.speeds = [speed, waiting];
         }
     }
 
@@ -2406,6 +2417,7 @@ impl Unit {
         }
         if let Some(s) = self.start.take() {
             self.motion = s.motion;
+            view.motion_speed(self.id, self.speeds[0]);
             view.play_motion(self.id, s.motion, s.blend as f32 / crate::GAME_TICK_HZ as f32);
         } else if view.motion_ended(self.id) {
             let (next, blend) = match self.mode {
@@ -2413,6 +2425,9 @@ impl Unit {
                 MotionMode::Single if self.motion != self.wait_motion => (self.wait_motion, self.wait_blend),
                 _ => (self.motion, 0),
             };
+            if next != self.motion {
+                view.motion_speed(self.id, self.speeds[1]);
+            }
             self.motion = next;
             view.play_motion(self.id, next, blend as f32 / crate::GAME_TICK_HZ as f32);
         }
@@ -2787,6 +2802,7 @@ fn place_model(
         doing: Doing::Rest,
         scripted: false,
         stopped: false,
+        speeds: [1.0; 2],
         controlled: None,
         light: None,
         own_colors: false,
@@ -2980,6 +2996,7 @@ mod tests {
             doing: Doing::Rest,
             scripted: false,
             stopped: false,
+            speeds: [1.0; 2],
             controlled: None,
             light: None,
             own_colors: false,

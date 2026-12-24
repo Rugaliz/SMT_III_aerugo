@@ -339,6 +339,8 @@ const PANEL_TEXTS: [(&str, &str); 4] = [
     ("common", "DATSKILLHELP"),
     ("common", "DATITEMHELP"),
 ];
+/// The settings that keep the menu where it was: for the player, and in auto battle.
+const REMEMBER_SETTINGS: [u32; 2] = [11, 12];
 /// Where a skill's help text ends.
 const HELP_END: &str = "<AF_DEL>";
 /// Ticks the arrows of a longer list blink over, and those they are shown for.
@@ -349,11 +351,14 @@ const ARROW_SHOWN: u32 = 13;
 fn show_panels<C: EventHost>(ctx: &mut C, b: &Battle) {
     let results = b.results.as_ref().filter(|r| r.shown()).map(|r| results_screen(ctx, r));
     ctx.battle_view().show_results(results.as_ref());
+    let analyzed = b.fight.as_ref().and_then(|f| f.analyzed.map(|i| f.places[i].unit.clone()));
+    let analysis = analyzed.map(|u| analysis(ctx, &u));
+    ctx.battle_view().show_analysis(analysis.as_ref());
     let Some(p) = b.fight.as_ref().filter(|_| b.phase >= 3).and_then(Fight::panel) else {
         return ctx.battle_view().show_battle(None);
     };
     let mut rising = Vec::new();
-    let mut screen = battle_panel::BattleScreen { icons: p.icons, ..Default::default() };
+    let mut screen = battle_panel::BattleScreen { icons: p.icons, auto: p.auto, ..Default::default() };
     for (unit, window, order) in p.members {
         let Some(u) = unit else {
             screen.party.push(battle_panel::Member { window, ..Default::default() });
@@ -391,6 +396,38 @@ fn show_panels<C: EventHost>(ctx: &mut C, b: &Battle) {
     screen.hits = battle_panel::hit_marks(&rising);
     screen.banner = b.fight.as_ref().and_then(|f| f.banner.shown).map(|l| label(ctx, l));
     ctx.battle_view().show_battle(Some(&screen));
+}
+
+/// What Analyze tells of a unit; bosses keep all but their name and race to themselves.
+fn analysis<C: EventHost>(ctx: &mut C, u: &crate::global::Unit) -> battle_panel::Analysis {
+    const NONE: &str = "\u{ff1f}";
+    const NO_FEATURE: i32 = 448;
+    let id = usize::from(u.id);
+    let kept = (0x100..0x190).contains(&id);
+    let plain = ctx.global().flag(crate::name_tags::EDITION_FLAG);
+    let race = crate::devil_ai_tables::ENEMY_FORMATS.get(id).map_or(0, |f| f.race);
+    let feature = if kept { NO_FEATURE } else { crate::battle_rules::affinity_row(u) };
+    let mut skills: Vec<String> = Vec::new();
+    for s in crate::party_tables::DEMONS.get(id).map_or([0; 8], |d| d.skills) {
+        skills.push(if kept || s == 0 {
+            String::new()
+        } else {
+            ctx.localized(&crate::name_tags::skill_tag(s.into(), plain))
+        });
+    }
+    if kept {
+        skills[0] = NONE.to_owned();
+    }
+    battle_panel::Analysis {
+        level: (!kept).then(|| u.level.into()),
+        race: crate::field::variable_text(ctx, crate::field::VARIABLE_RACE, race.into()).unwrap_or_default(),
+        name: crate::field::variable_text(ctx, crate::field::VARIABLE_DEMON, i32::from(u.id))
+            .unwrap_or_default(),
+        life: (!kept).then(|| (u.hp.into(), u.max_hp.into())),
+        magic: (!kept).then(|| (u.mp.into(), u.max_mp.into())),
+        skills,
+        feature: ctx.localized(&format!("<AISYO_L{feature:04}>")),
+    }
 }
 
 /// Points on demons' bodies: the middle, the top, and one more for numbers.
@@ -783,6 +820,7 @@ fn prepare_enemies<C: EventHost>(ctx: &mut C, fight: &mut Fight) {
 fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
     if b.phase == 3 && b.fight.is_none() {
         let difficulty = ctx.config_value(crate::script_process::CONFIG_DIFFICULTY);
+        let remembers = REMEMBER_SETTINGS.map(|n| ctx.config_value(n) != 0);
         let g = ctx.global();
         let units = b
             .forms
@@ -812,6 +850,7 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
             extra_icon: g.flag(EXTRA_ICON_FLAG),
             state: b.start_state,
             boss_rush: battle_rewards::in_boss_rush(g, b.call.parts().0),
+            remembers,
         };
         // The flags the enemies' scripts keep for one battle.
         for n in SCRIPT_FLAGS {
@@ -874,8 +913,11 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 let (sounds, backend) = ctx.sounds();
                 sounds.play_effect(backend, n);
             }
-            Event::Motion { place, motion, mode } => {
-                if let Some(id) = b.forms.get(place).and_then(|f| f.unit) {
+            Event::Motion { place, motion, mode, speed } => {
+                if let Some(form) = b.forms.get(place)
+                    && let Some(id) = form.unit
+                {
+                    ctx.scene().motion_speed(id, speed, form.visual.map_or(1.0, |v| v.wait_speed));
                     ctx.scene().start_motion(id, motion, 0, 0, mode);
                 }
             }

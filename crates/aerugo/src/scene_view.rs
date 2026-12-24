@@ -78,6 +78,8 @@ struct UnitModel {
     held: bool,
     /// Its motion stands still.
     stopped: bool,
+    /// How fast its motions play.
+    speed: f32,
 }
 
 /// The scene's models and textures.
@@ -228,7 +230,7 @@ impl SceneScreen {
             f.advance(dt);
         }
         for u in self.units.values_mut().filter(|u| !u.held && !u.stopped) {
-            u.instance.advance(dt);
+            u.instance.advance(dt * u.speed);
         }
     }
 
@@ -1255,7 +1257,7 @@ impl SceneView for SceneScreen {
                 let prefab = unit.prefab.clone();
                 self.units.insert(
                     unit.id,
-                    UnitModel { prefab, instance, flip_ticks: 0, held: false, stopped: false },
+                    UnitModel { prefab, instance, flip_ticks: 0, held: false, stopped: false, speed: 1.0 },
                 );
             }
             Err(e) => log::error!("unit {}: {e:#}", unit.prefab),
@@ -1292,6 +1294,12 @@ impl SceneView for SceneScreen {
             if a.has_state(0, &name) {
                 a.cross_fade(0, &name, blend);
             }
+        }
+    }
+
+    fn motion_speed(&mut self, id: i32, speed: f32) {
+        if let Some(u) = self.units.get_mut(&id) {
+            u.speed = speed;
         }
     }
 

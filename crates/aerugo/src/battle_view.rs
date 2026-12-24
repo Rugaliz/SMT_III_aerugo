@@ -2,8 +2,8 @@
 //! the game's own screens.
 
 use aerugo_sim::battle_panel::{
-    BattleScreen, BattleView, Cost, Gauge, HitMark, Icons, Look, Member, MenuScreen, ROWS, ResultsScreen,
-    SIGNS, StockRow,
+    Analysis, BattleScreen, BattleView, Cost, Gauge, HitMark, Icons, Look, Member, MenuScreen, ROWS,
+    ResultsScreen, SIGNS, StockRow,
 };
 use aerugo_ui::localize::LANGUAGE_TAGS;
 use aerugo_ui::tex_switch::language_texture;
@@ -54,6 +54,9 @@ const ICON_THERE: i32 = 1;
 const ICON_BLINKS: i32 = 2;
 const ICON_USED: i32 = 3;
 const ICON_LOST: i32 = 4;
+/// Analyze's panel, and its window's animation (a number: 1 comes in).
+const ANALYSIS: &str = "banalyze";
+const ANALYSIS_WINDOW: &str = "banalyze_window";
 const BLINKING: &str = "bpressturn_charge";
 const PARAM_BANNER: &str = "bturn";
 const BANNER_THERE: i32 = 1;
@@ -595,6 +598,8 @@ impl BattleView for TitleScreens {
             for (i, m) in s.party.iter().enumerate().take(MEMBERS) {
                 self.draw_member(&nodes, i, m);
             }
+            self.turn_on(self.below(nodes.turns, "bauto/auto_off"), !s.auto);
+            self.turn_on(self.below(nodes.turns, "bauto/auto_on"), s.auto);
             let mut gauge = nodes.gauge;
             if let Some(icons) = s.icons {
                 self.draw_icons(nodes.turns, &mut gauge, icons);
@@ -605,6 +610,56 @@ impl BattleView for TitleScreens {
         self.draw_hits(&mut nodes, screen.map_or(&[], |s| s.hits.as_slice()));
         self.draw_cursors(&mut nodes, screen.map_or(&[], |s| s.cursors.as_slice()));
         self.battle = Some(nodes);
+    }
+
+    fn show_analysis(&mut self, screen: Option<&Analysis>) {
+        let Some(s) = screen else {
+            if let Some((root, _)) = self.analysis.take()
+                && let Some(n) = root
+            {
+                self.ui.destroy(n);
+            }
+            return;
+        };
+        if self.analysis.is_none() {
+            // European languages have a panel of their own.
+            let western = !matches!(LANGUAGE_TAGS[self.language()], "jp" | "cht" | "chs" | "kr");
+            let name = if western { format!("{ANALYSIS}_oubei") } else { ANALYSIS.to_owned() };
+            let root = self.instantiate(BUNDLE, DIR, &name);
+            if let Some(n) = root {
+                self.ui.move_first(n);
+            }
+            self.animate(self.below(root, ANALYSIS_WINDOW), ANALYSIS_WINDOW, 1);
+            self.analysis = Some((root, self.load_digits(DIGITS)));
+        }
+        let Some((root, digits)) = self.analysis.take() else { return };
+        let title = self.below(root, "banalyze_name");
+        self.turn_on(self.below(title, "banalyze_lv_known"), s.level.is_some());
+        self.turn_on(self.below(title, "banalyze_lv_unknown"), s.level.is_none());
+        self.counter(&digits, title.filter(|_| s.level.is_some()), s.level.unwrap_or(0).into());
+        let names = self.below(title, "banalyze_devil_name").or(title);
+        self.write(self.below(names, "banalyze_race_textTM"), &s.race);
+        self.write(self.below(names, "banalyze_name_textTM"), &s.name);
+        for (kind, value) in [("hp", s.life), ("mp", s.magic)] {
+            let part = self.below(root, &format!("banalyze_{kind}"));
+            let known = self.below(part, &format!("banalyze_{kind}_known"));
+            self.turn_on(known, value.is_some());
+            self.turn_on(self.below(part, &format!("banalyze_{kind}_unknown")), value.is_none());
+            let Some((now, most)) = value else { continue };
+            self.counter(&digits, self.below(known, &format!("num_{kind}01")), now.into());
+            self.counter(&digits, self.below(known, &format!("num_{kind}full01")), most.into());
+            if let Some(n) = self.below(known, &format!("banalyze_{kind}base/banalyze_{kind}bar"))
+                && let Some(i) = self.ui.node_mut(n).image.as_mut()
+            {
+                i.fill_amount = Gauge::new(now, most).full;
+            }
+        }
+        for i in 0..9 {
+            let node = self.below(root, &format!("banalyze_skill/banalyze_skill0{}/banalyze_textTM", i + 1));
+            self.write(node, s.skills.get(i).map_or("", String::as_str));
+        }
+        self.write(self.below(root, "banalyze_attribute/banalyze_attribute_textTM"), &s.feature);
+        self.analysis = Some((root, digits));
     }
 
     fn show_results(&mut self, screen: Option<&ResultsScreen>) {
@@ -632,6 +687,7 @@ impl BattleView for TitleScreens {
 
     fn end_battle(&mut self) {
         self.show_results(None);
+        self.show_analysis(None);
         let Some(n) = self.battle.take() else { return };
         let more = n.cursors.into_iter().map(|c| c.1).chain(n.hits.into_iter().map(|h| h.1));
         for id in [n.menu, n.party, n.turns, n.banner].into_iter().flatten().chain(more) {

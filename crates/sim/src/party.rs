@@ -51,6 +51,7 @@ const HERO: Unit = Unit {
     inherited_kinds: [0; 24],
     before: 0,
     before_exp: 0,
+    last: crate::global::LastCommand { command: 0, index: 0, target: None },
 };
 
 /// Stats: magic and vitality (what magic and life grow with), luck; their range.

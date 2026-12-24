@@ -106,6 +106,12 @@ mod unit {
     pub const SKILL_COUNT: usize = 48;
     pub const SKILLS: usize = 52;
     pub const SKILL_SLOTS: usize = 24;
+    /// What it did last in battle: the command, its value, the side its target was on (1 its own, 2 the other) and
+    /// the target's place.
+    pub const LAST_COMMAND: usize = 156;
+    pub const LAST_INDEX: usize = 158;
+    pub const LAST_SIDE: usize = 160;
+    pub const LAST_PLACE: usize = 162;
     pub const SPIRIT_STATS: usize = 164;
     pub const LEVEL_STATS: usize = 170;
     pub const INHERITED: usize = 176;
@@ -428,6 +434,14 @@ impl Slot {
                     inherited_kinds: std::array::from_fn(|i| d[u + unit::INHERITED_KINDS + i]),
                     before: h(unit::BEFORE),
                     before_exp: u32_at(d, u + unit::BEFORE_EXP),
+                    last: crate::global::LastCommand {
+                        command: h(unit::LAST_COMMAND).into(),
+                        index: h(unit::LAST_INDEX).into(),
+                        target: match (h(unit::LAST_SIDE), usize::from(h(unit::LAST_PLACE))) {
+                            (side @ 1..=2, place) => Some((usize::from(side) - 1, place)),
+                            _ => None,
+                        },
+                    },
                 }
             })
             .collect();
@@ -529,6 +543,7 @@ mod tests {
         put(s + at::FLAGS, &[2]);
         put(s + at::INTS + 4, &7i32.to_le_bytes());
         put(s + at::ITEMS + 15, &[3]);
+        put(s + at::UNITS + unit::LAST_COMMAND, &[1, 0, 71, 0, 2, 0, 4, 0]);
         put(s + at::SAVED_KIND, &[1, 0, 40, 0]);
         put(EXTRAS + EXTRA_BYTES + SAVE_TIME, &638_175_152_865_377_687i64.to_le_bytes());
         put(EXTRAS + EXTRA_BYTES + NAME_LANGUAGE, &[1]);
@@ -547,6 +562,8 @@ mod tests {
         let mut g = GlobalWork::default();
         s.restore(&mut g);
         assert!(g.stored_flag(1));
+        let last = crate::global::LastCommand { command: 1, index: 71, target: Some((1, 4)) };
+        assert_eq!(g.party[0].last, last);
         assert_eq!((g.ints[1], g.items[15], g.names.language), (7, 3, 1));
         let text = |id: &str| id.to_string();
         assert_eq!(g.names.text(crate::names::NameKind::Last, 0, 1, &text), "Ay");

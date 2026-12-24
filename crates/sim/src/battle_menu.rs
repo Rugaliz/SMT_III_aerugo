@@ -32,7 +32,7 @@ pub const PAD_CANCEL: u32 = 3;
 const PAD_LEFT: u32 = 4;
 const PAD_RIGHT: u32 = 5;
 const PAD_UP: u32 = 6;
-const PAD_DOWN: u32 = 7;
+pub const PAD_DOWN: u32 = 7;
 const PAD_PASS: u32 = 0;
 const PAD_HELP: u32 = 13;
 const MENU_CONTEXT: i32 = 2;
@@ -68,6 +68,8 @@ pub struct Menu {
     pub grown: bool,
     growing: u8,
     pub look: i32,
+    /// Auto battle chooses.
+    pub auto: bool,
     shown: String,
 }
 
@@ -106,6 +108,7 @@ impl Menu {
             grown: false,
             growing: 0,
             look: 0,
+            auto: false,
             shown: String::new(),
         }
     }
@@ -130,6 +133,29 @@ impl Menu {
         }
     }
 
+    /// Move to the entry of a command (its value a skill, for one); where it is refused, back to the first entry.
+    pub fn recall(&mut self, command: i32, index: i32) {
+        for t in 0..TABS {
+            for i in 0..self.lists[t].len() {
+                let (e, refused) = self.lists[t][i];
+                let same = match e {
+                    ATTACK => command == 0,
+                    PASS => command == 3,
+                    ESCAPE | DISMISS | TALK => false,
+                    skill => t == 0 && command == 1 && index == i32::from(skill),
+                };
+                if !same {
+                    continue;
+                }
+                (self.tab, self.cursor[t]) = (t, i);
+                self.top[t] = i.min(self.lists[t].len().saturating_sub(self.rows(t)));
+                if refused != 0 {
+                    (self.tab, self.cursor[t], self.top[t]) = (0, 0, 0);
+                }
+            }
+        }
+    }
+
     /// Whether the entry under the cursor is refused (or the tab is empty).
     fn refused(&self) -> bool {
         self.lists[self.tab].get(self.cursor[self.tab]).is_none_or(|e| e.1 >= 1)
@@ -150,6 +176,11 @@ impl Menu {
         }
         match self.stat {
             OPENING => self.stat = CHOOSING,
+            CHOOSING if self.auto => {
+                if !self.refused() {
+                    self.stat = CHOSEN;
+                }
+            }
             CHOOSING => self.choose(pad, se),
             _ => {}
         }
@@ -313,6 +344,8 @@ pub struct Targets {
     side: usize,
     no: usize,
     pub stat: u8,
+    /// Auto battle chooses.
+    pub auto: bool,
 }
 
 impl Targets {
@@ -323,7 +356,19 @@ impl Targets {
         others.sort_by(|a, b| a.1.total_cmp(&b.1));
         let side = usize::from(own.is_empty());
         let sides = [own, others.into_iter().map(|p| p.0).collect()];
-        Self { kind, sides, side, no: 0, stat: TARGET_CHOOSING }
+        Self { kind, sides, side, no: 0, stat: TARGET_CHOOSING, auto: false }
+    }
+
+    /// The side and the place under the cursor.
+    pub fn at(&self) -> Option<(usize, usize)> {
+        self.sides[self.side].get(self.no).map(|&i| (self.side, i))
+    }
+
+    /// Start from a place chosen before, if it may be chosen: else from its side's first.
+    pub fn recall(&mut self, last: Option<(usize, usize)>) {
+        let Some((side, place)) = last.filter(|l| !self.sides[l.0].is_empty()) else { return };
+        self.side = side;
+        self.no = self.sides[side].iter().position(|&i| i == place).unwrap_or(0);
     }
 
     /// Every place that may be chosen, a bit each.
@@ -350,6 +395,10 @@ impl Targets {
     /// choose from, down and up change sides; with one, they move too.
     pub fn tick(&mut self, pad: Pad, se: &mut Vec<i32>) {
         if self.stat != TARGET_CHOOSING {
+            return;
+        }
+        if self.auto {
+            self.stat = TARGET_CHOSEN;
             return;
         }
         let trig = |b| pad(b, 0, Check::Trigger);
@@ -476,5 +525,33 @@ mod tests {
         let m = Menu::new(true, vec![(1, 0), (0x24, 3)], Vec::new(), vec![(2, 0)], Vec::new(), true, 0);
         assert_eq!(m.lists[0], vec![(ATTACK, 0), (1, 0), (0x24, 3), (PASS, 0)]);
         assert_eq!(Menu { tab: 2, ..m }.command(), (5, 2));
+    }
+
+    #[test]
+    fn the_menu_goes_to_what_was_done_last() {
+        let mut m = Menu::new(true, Vec::new(), Vec::new(), Vec::new(), Vec::new(), true, 0);
+        m.recall(3, 0);
+        assert_eq!((m.tab, m.cursor[0]), (0, 1));
+        // Retreats are never gone back to, nor skills it no longer has.
+        m.recall(2, 0);
+        m.recall(1, 0x1B);
+        assert_eq!((m.tab, m.cursor[0]), (0, 1));
+        // Auto battle chooses it without a key.
+        m.auto = true;
+        let mut se = Vec::new();
+        (0..2).for_each(|_| m.tick(&press(&[]), &mut se));
+        assert_eq!((m.stat, m.command(), se.len()), (CHOSEN, (3, 0), 0));
+    }
+
+    #[test]
+    fn targets_start_from_the_last_one() {
+        let mut t = Targets::new(0, Vec::new(), vec![(5, 0.0), (4, 1.0), (6, 2.0)]);
+        t.recall(Some((1, 6)));
+        assert_eq!(t.at(), Some((1, 6)));
+        // Gone: the first of its side. A side without targets: no change.
+        t.recall(Some((1, 7)));
+        assert_eq!(t.at(), Some((1, 5)));
+        t.recall(Some((0, 2)));
+        assert_eq!(t.at(), Some((1, 5)));
     }
 }

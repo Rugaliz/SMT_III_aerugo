@@ -118,6 +118,16 @@ pub struct Unit {
     pub inherited_kinds: [u8; 24],
     pub before: u16,
     pub before_exp: u32,
+    /// What it did last in battle.
+    pub last: LastCommand,
+}
+
+/// A command a unit chose in battle: its number and value, and the side (own, other) and place it was aimed at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LastCommand {
+    pub command: i32,
+    pub index: i32,
+    pub target: Option<(usize, usize)>,
 }
 
 /// What talks with demons leave behind: loans taken from each race, questions asked of each kind, and how far answers

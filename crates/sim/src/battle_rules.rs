@@ -333,6 +333,11 @@ pub fn table_affinity(row: usize, attr: usize, unit_flag: u32, difficulty: i32) 
     v
 }
 
+/// The number of a unit's affinity row (and of the text that tells of it).
+pub fn affinity_row(u: &Unit) -> i32 {
+    demon(u).1.into()
+}
+
 /// A unit's own affinity: its demon's row (the hero: row 0), the petrified row when petrified.
 fn unit_affinity(u: &Unit, attr: usize, difficulty: i32) -> u32 {
     let row = if u.flag & HERO != 0 { 0 } else { usize::try_from(demon(u).1).unwrap_or(0) };
