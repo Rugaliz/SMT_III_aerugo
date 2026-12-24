@@ -138,6 +138,10 @@ pub struct ScreenBlur {
     pub haze_alpha: f32,
     pub haze_color: [f32; 3],
     pub haze_size: f32,
+    pub round_blend: i32,
+    pub round_area: f32,
+    pub round_color: [f32; 4],
+    pub round_center: [f32; 2],
     pub filter_blend: i32,
     pub filter_color: [f32; 4],
     /// The image is held: under the blur the previous frames show instead of the screen.
@@ -156,7 +160,9 @@ pub struct HoldFilter {
 impl ScreenBlur {
     /// Whether anything is on.
     pub fn active(&self) -> bool {
-        [self.blur_blend, self.multi_blend, self.distortion_blend, self.filter_blend].iter().any(|&b| b != 0)
+        [self.blur_blend, self.multi_blend, self.distortion_blend, self.filter_blend, self.round_blend]
+            .iter()
+            .any(|&b| b != 0)
     }
 }
 
@@ -1709,6 +1715,9 @@ fn blur_params(b: &ScreenBlur) -> [[f32; 4]; 18] {
     p[10] = [b.haze_color[0], b.haze_color[1], b.haze_color[2], b.haze_size];
     p[11] = [b.filter_blend as f32, 0.0, 0.0, 0.0];
     p[12] = b.filter_color;
+    p[13] = [b.round_blend as f32, b.round_area, 0.0, 0.0];
+    p[14] = b.round_color;
+    p[15] = [b.round_center[0], b.round_center[1], 0.0, 0.0];
     p[16] = [1.0; 4];
     p
 }

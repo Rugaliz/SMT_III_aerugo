@@ -33,6 +33,7 @@ pub mod cut_files;
 pub mod demon_search;
 pub mod devil_ai_tables;
 pub mod effect_files;
+pub mod effect_screens;
 pub mod effects;
 pub mod encounter;
 mod encounter_tables;

@@ -188,16 +188,10 @@ impl Mesh {
                 color: opt(get(COLOR), [1.0; 4])?,
             });
         }
-        let mut influences = Vec::new();
-        if let (Some(w), Some(b)) = (get(BONE_WEIGHTS), get(BONE_INDICES)) {
-            for i in 0..count {
-                let mut bones = [0; 4];
-                for (k, bone) in bones.iter_mut().enumerate().take(b.dimension) {
-                    *bone = b.integer(data, i, k)?;
-                }
-                influences.push(Influence { weights: w.floats(data, i, [0.0; 4])?, bones });
-            }
-        }
+        let influences = match get(BONE_INDICES) {
+            Some(b) => influences(data, count, get(BONE_WEIGHTS), b)?,
+            None => Vec::new(),
+        };
         let index_bytes = blob(raw, &v["m_IndexBuffer"])?;
         let wide = int(v, "m_IndexFormat")? != 0;
         let indices: Vec<u32> = if wide {
@@ -333,6 +327,19 @@ impl Mesh {
     }
 }
 
+/// Which bones each vertex follows. Vertices that follow one bone each come without weights.
+fn influences(data: &[u8], count: usize, weights: Option<Channel>, bones: Channel) -> Result<Vec<Influence>> {
+    let one = |i| {
+        let mut of = [0; 4];
+        for (k, bone) in of.iter_mut().enumerate().take(bones.dimension) {
+            *bone = bones.integer(data, i, k)?;
+        }
+        let weights = weights.map_or(Ok([1.0, 0.0, 0.0, 0.0]), |w| w.floats(data, i, [0.0; 4]))?;
+        Ok(Influence { weights, bones: of })
+    };
+    (0..count).map(one).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,6 +361,19 @@ mod tests {
         // Stream 0 is 5 * 24 = 120 bytes; stream 1 starts at 128.
         assert_eq!((uv.base, uv.stride), (128, 8));
         assert_eq!(c[1].unwrap().base, 12);
+    }
+
+    #[test]
+    fn vertices_of_one_bone_follow_it_wholly() {
+        let vd =
+            serde_json::json!({"m_Channels": [{"stream": 0, "offset": 0, "format": 10, "dimension": 1}]});
+        let bones = Mesh::channels(&vd, 2).unwrap()[0].unwrap();
+        let data = [3u32, 1].map(u32::to_le_bytes).concat();
+        let i = influences(&data, 2, None, bones).unwrap();
+        assert_eq!(
+            i.iter().map(|i| (i.bones[0], i.weights)).collect::<Vec<_>>(),
+            [(3, [1.0, 0.0, 0.0, 0.0]), (1, [1.0, 0.0, 0.0, 0.0])]
+        );
     }
 
     #[test]

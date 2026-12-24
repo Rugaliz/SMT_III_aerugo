@@ -53,6 +53,45 @@ pub struct EffectPart {
     pub timing: u32,
 }
 
+/// Blocks of a file that are numbered once it is loaded: pictures and models, by their code and the mark of a numbered
+/// one. The code is at 8 in a block's first 16 bytes, its size at 4, the mark and the number at the end.
+pub const PICTURES: &[u8; 4] = b"TMX0";
+pub const MODELS: &[u8; 4] = b"PIB0";
+const NUMBERED: [(&[u8; 4], u8); 2] = [(PICTURES, 0x24), (MODELS, 0x25)];
+const BLOCK_STEP: usize = 16;
+const BLOCK_ALIGN: usize = 64;
+
+/// The first block of a kind from `from` on.
+fn find_block(d: &[u8], from: usize, code: &[u8; 4]) -> Option<usize> {
+    let mut at = (from.next_multiple_of(BLOCK_STEP)..d.len()).step_by(BLOCK_STEP);
+    at.find(|&at| d.get(at + 8..at + 12) == Some(code))
+}
+
+/// The number of the first block of a kind from `from` on (0 if there is none).
+pub fn block_number(d: &[u8], from: usize, code: &[u8; 4]) -> u32 {
+    find_block(d, from, code).and_then(|at| d.get(at + 15)).map_or(0, |&n| n.into())
+}
+
+/// Number the pictures and the models of an effect file in the order they come.
+pub fn number_blocks(d: &mut [u8]) {
+    for (code, mark) in NUMBERED {
+        let (mut from, mut n) = (0usize, 0u8);
+        while let Some(at) = find_block(d, from, code).filter(|at| at + BLOCK_STEP <= d.len()) {
+            if d[at + 14] == mark {
+                break;
+            }
+            (d[at + 14], d[at + 15]) = (mark, n);
+            n = n.wrapping_add(1);
+            let size = u32::from_le_bytes([d[at + 4], d[at + 5], d[at + 6], d[at + 7]]) as usize;
+            // The next is looked for past its size, in steps that keep where it lies among 64 bytes.
+            let end = (at - at % BLOCK_ALIGN).saturating_add(size);
+            from = end
+                .checked_next_multiple_of(BLOCK_ALIGN)
+                .map_or(d.len(), |e| e.saturating_add(at % BLOCK_ALIGN));
+        }
+    }
+}
+
 /// How long an effect file's two cuts last, and the tick of each at which the units react.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CutTimes {
@@ -226,6 +265,22 @@ impl SphereParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_and_models_are_numbered_apart_in_their_order() {
+        let mut d = vec![0u8; 512];
+        for (at, code) in [(16, b"TMX0"), (144, b"PIB0"), (208, b"TMX0"), (400, b"PIB0")] {
+            d[at + 4] = 48;
+            d[at + 8..at + 12].copy_from_slice(code);
+        }
+        // Inside the first picture's own bytes: passed over.
+        d[48 + 8..48 + 12].copy_from_slice(b"TMX0");
+        number_blocks(&mut d);
+        assert_eq!([31, 159, 223, 415, 63].map(|i| d[i]), [0, 0, 1, 1, 0]);
+        let once = d.clone();
+        number_blocks(&mut d);
+        assert_eq!(d, once);
+    }
 
     #[test]
     fn effect_files_resolve_copies_and_skip_entries() {

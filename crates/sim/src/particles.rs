@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::effect_files::{PICTURES, block_number};
 use crate::effects::{EffectMesh, color_multiply, cos, cross, normalized_xyz, sin, turn_about};
 use crate::rng::Rng;
 
@@ -29,9 +30,6 @@ const ANIMATION_SECOND: u32 = 0x80;
 const MODE_SEVERAL: u32 = 0x1000_0000;
 const MODE_COLORS: u32 = 1;
 const MODE_STOP: u32 = 0x10;
-/// A picture block: its code (at 8 in a 16-byte block) and where its index is.
-const PICTURE_CODE: &[u8; 4] = b"TMX0";
-const PICTURE_INDEX: usize = 15;
 /// Where the particle block starts (plain particles have no sprite header), and offsets in it.
 const SPRITE_HEADER: usize = 16;
 const COLOR_ANIM: usize = 72;
@@ -334,14 +332,7 @@ pub enum Picture {
 
 /// The index of the first picture block from `from` (16-byte blocks; none: 0).
 fn picture_index(d: &[u8], from: usize) -> u32 {
-    let mut at = from.next_multiple_of(16) + 8;
-    while at + 4 <= d.len() {
-        if &d[at..at + 4] == PICTURE_CODE {
-            return d.get(at - 8 + PICTURE_INDEX).copied().map_or(0, u32::from);
-        }
-        at += 16;
-    }
-    0
+    block_number(d, from, PICTURES)
 }
 
 /// A sprite to draw: position (original units), size, turn and colour.

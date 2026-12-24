@@ -12,9 +12,10 @@ use aerugo_gfx::{
 use aerugo_scene::generated::{
     DISTORTION_SIZE, RIPPLE_WAVE_WIDTH, TOON_SIZE, distortion_texture, ripple_wave_texture, toon_texture,
 };
-use aerugo_scene::math::{Mat4, quat_euler, quat_mul, quat_y};
+use aerugo_scene::math::{Mat4, quat_conj, quat_euler, quat_mul, quat_y};
 use aerugo_scene::model::TextureRef;
 use aerugo_scene::{Material, Model, ModelInstance};
+use aerugo_sim::GAME_TICK_HZ;
 use aerugo_sim::particles::{Picture, SpriteFrame};
 use aerugo_sim::scene::{self, FieldModel, SceneState, SceneView, Shadow, Unit};
 use aerugo_sim::sky::{self, FilterColors};
@@ -94,6 +95,8 @@ pub struct SceneScreen {
     /// The sky filter rows loaded last.
     /// The sky filters' colours, read once.
     sky: Option<Vec<FilterColors>>,
+    /// The models of effects, by effect and part (None: not to be had).
+    effect_models: HashMap<(u32, usize), Option<ModelInstance>>,
     /// Field of view of the last two ticks, and the camera they are of.
     fovy: [f32; 2],
     fovy_camera: String,
@@ -126,6 +129,8 @@ struct Lighting {
     start: f32,
     /// Black fog counts as nearly black.
     field: bool,
+    /// Lights an effect's model: other rules, no fog, no shadow.
+    effect: bool,
 }
 
 /// How the settings want the picture.
@@ -149,13 +154,15 @@ impl SceneScreen {
             ripple_wave: None,
             pictures: HashMap::new(),
             sky: None,
+            effect_models: HashMap::new(),
             fovy: [0.0; 2],
             fovy_camera: String::new(),
         }
     }
 
     fn load(&self, bundle: &str, dir: &str, prefab: &str) -> Result<ModelInstance> {
-        let path = format!("Assets/AssetBundle/AssetData/{dir}/{prefab}.prefab");
+        let slash = if dir.is_empty() { "" } else { "/" };
+        let path = format!("Assets/AssetBundle/AssetData/{dir}{slash}{prefab}.prefab");
         let mut assets = self.assets.borrow_mut();
         let ar = assets.shared_bundle(bundle)?;
         let mut others = |file: &str| {
@@ -168,6 +175,7 @@ impl SceneScreen {
 
     /// After each tick.
     pub fn tick(&mut self, scene: &SceneState) {
+        self.step_effect_models(scene);
         if !scene.active() {
             self.field = None;
             self.units.clear();
@@ -184,6 +192,28 @@ impl SceneScreen {
             let last = if c.name == self.fovy_camera { self.fovy[1] } else { c.fovy };
             self.fovy = [last, c.fovy];
             self.fovy_camera = c.name;
+        }
+    }
+
+    /// Effects' models move by a tick each time they are drawn, and go with their effect.
+    fn step_effect_models(&mut self, scene: &SceneState) {
+        self.effect_models.retain(|k, _| scene.effect_models.iter().any(|m| m.key == *k));
+        for e in &scene.effect_models {
+            if !self.effect_models.contains_key(&e.key) {
+                let m = self
+                    .load(EFFECT_MODELS, "", &e.prefab)
+                    .inspect_err(|err| log::error!("effect model {}: {err:#}", e.prefab))
+                    .ok();
+                let other = |m: &ModelInstance| m.materials.iter().any(|m| m.float("_ModeOp").is_none());
+                if m.as_ref().is_some_and(other) {
+                    log::warn!("effect model {}: a surface's shader is not ported", e.prefab);
+                }
+                self.effect_models.insert(e.key, m);
+            }
+            if let Some(Some(m)) = self.effect_models.get_mut(&e.key) {
+                m.advance(1.0 / GAME_TICK_HZ as f32);
+                m.root = Some((place(e.pos), effect_turn(e.rot), [e.scale; 3]));
+            }
         }
     }
 
@@ -318,8 +348,10 @@ impl SceneScreen {
                 let size = (RIPPLE_WAVE_WIDTH, 1);
                 self.ripple_wave = Self::generated(gfx, "ripple wave", size, ripple_wave_texture(), clamp);
             }
-            frame.ripple =
-                self.ripple_wave.map(|wave| RipplePass { drops: ripple.drops, power: ripple.power, wave });
+            let (w, h) = gfx.extent();
+            let aside = ripple.aside * h as f32 / w as f32;
+            let drops = ripple.drops.map(|d| [d[0] + aside, d[1], d[2], d[3]]);
+            frame.ripple = self.ripple_wave.map(|wave| RipplePass { drops, power: ripple.power, wave });
         }
         let (w, h) = gfx.extent();
         let fovy = self.fovy[0] + (self.fovy[1] - self.fovy[0]) * alpha;
@@ -358,7 +390,7 @@ impl SceneScreen {
             && let Some(mut f) = self.field.take()
         {
             let color = light.map(|v| v * scene::field_light(scene.event).0);
-            let l = Lighting { color, dir, ambient, ramp: 0.0, start: 0.0, field: true };
+            let l = Lighting { color, dir, ambient, ramp: 0.0, start: 0.0, field: true, effect: false };
             move_parts(&mut f, scene, alpha);
             self.add_model(gfx, &mut b, &mut f, l, UnitLook::default(), None);
             self.field = Some(f);
@@ -390,14 +422,26 @@ impl SceneScreen {
                     ramp: t.ramp + o.ramp,
                     start: t.start + o.start,
                     field: false,
+                    effect: false,
                 };
                 if let Some(o) = u.light {
                     (l.color, l.dir, l.ambient, l.ramp) = (o.color, o.dir, o.ambient, o.ramp);
                 }
-                let look = UnitLook { transparency: u.transparency, color: u.color };
+                let look = UnitLook { transparency: u.transparency, color: u.color, tint: None };
                 self.add_model(gfx, &mut b, &mut m.instance, l, look, Some(m.flip_ticks));
             }
             self.units.insert(u.id, m);
+        }
+        for e in &scene.effect_models {
+            let Some(Some(mut m)) = self.effect_models.remove(&e.key) else { continue };
+            let l =
+                Lighting { color: light, dir, ambient, ramp: 0.0, start: 0.0, field: false, effect: true };
+            let [r, g, blue, a] = e.color.to_le_bytes().map(|c| f32::from(c) / BYTE_ONE);
+            let a = Some(a).filter(|&a| a < 1.0);
+            let tint = Some([r, g, blue]).filter(|&t| t != [1.0; 3]);
+            let look = UnitLook { transparency: a, tint, ..UnitLook::default() };
+            self.add_model(gfx, &mut b, &mut m, l, look, None);
+            self.effect_models.insert(e.key, Some(m));
         }
         add_effects(&mut b, scene);
         self.add_sprites(gfx, &mut b, scene);
@@ -517,6 +561,10 @@ impl SceneScreen {
             let Some(indices) = mesh.indices.get(range) else { continue };
             let material = &m.materials[s.material];
             let float = |n: &str, d: f32| material.float(n).unwrap_or(d);
+            // Effects' models: surfaces of other shaders are not ported (told when it loads).
+            if light.effect && material.float("_ModeOp").is_none() {
+                continue;
+            }
             let mut state = SurfaceState {
                 cull: float("_Cull", 2.0) as i32,
                 mirrored: mesh.influences.is_empty() && world[s.node].det3() < 0.0,
@@ -527,7 +575,17 @@ impl SceneScreen {
                 shadowed: light.field && b.shadow.is_some(),
             };
             let mut queue = material.queue;
+            if light.effect && queue / 1000 == BLENDED_QUEUE / 1000 {
+                queue = match float("_ModeOp", 0.0) {
+                    4.0 => ADDED_QUEUE,
+                    5.0 => TAKEN_QUEUE,
+                    _ => BLENDED_QUEUE,
+                };
+            }
             let mut params = params(material, light, b);
+            if let Some(tint) = look.tint {
+                params.adjust[1..].copy_from_slice(&tint);
+            }
             if let Some(m) = b.over.filter(|_| over) {
                 params.view_proj = m.c;
                 queue += OVER_QUEUE;
@@ -575,7 +633,7 @@ impl SceneScreen {
                 params,
                 state,
                 textures: [main, self.toon, ramp],
-                caster: (!light.field)
+                caster: (!light.field && !light.effect)
                     .then_some(Caster { see_through: material.see_through, front_only: material.cut_out }),
             });
         }
@@ -664,6 +722,12 @@ impl SceneScreen {
         }
     }
 }
+
+/// The bundle with the models of effects, the shader's mode for them, and the queues of those that add and take away.
+const EFFECT_MODELS: &str = "sobed_pb";
+const EFFECT_MODEL: f32 = 6.0;
+const ADDED_QUEUE: i32 = 3100;
+const TAKEN_QUEUE: i32 = 3200;
 
 /// The particle shaders drawn: name, the shader's mode for them (doubled tint times colour and picture; a doubled
 /// product around grey), and their blend source and destination.
@@ -882,6 +946,11 @@ fn turn(r: [f32; 4]) -> [f32; 4] {
     [r[0], -r[1], r[2], r[3]]
 }
 
+/// An effect model's rotation: half a turn after the scene rotation undone.
+fn effect_turn(r: [f32; 4]) -> [f32; 4] {
+    quat_mul(quat_y(180.0), quat_conj(r))
+}
+
 /// A unit's model placed at `p`, turned by `r`.
 fn unit_root(u: &Unit, p: [f32; 3], r: [f32; 4]) -> ([f32; 3], [f32; 4], [f32; 3]) {
     let r = if u.half_turn { quat_mul(turn(r), quat_y(180.0)) } else { turn(r) };
@@ -916,7 +985,7 @@ fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
     let f = |n: &str, d: f32| m.float(n).unwrap_or(d);
     let color = |n: &str, d: [f32; 4]| m.color(n).unwrap_or(d);
     let flag = |k: &str| f32::from(u8::from(m.has_keyword(k)));
-    let character = m.float("_ToonType").is_some();
+    let character = !light.effect && m.float("_ToonType").is_some();
     let scene = b.scene;
     let dir = light.dir;
     let mut fog_color = scene.fog_color.now.map(|v| v * 255.0 / BYTE_ONE);
@@ -927,14 +996,19 @@ fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
         fog_color = fog_color.map(|v| v * scene::field_light(scene.event).1);
     }
     let [_, fog_min, fog_near, _] = scene.fog.now;
-    let fog = [0.0, fog_near.max(FOG_NEAR_LIMIT) / 10.0, (256.0 - fog_min) / BYTE_ONE, f("_Use_FogOff", 0.0)];
+    let no_fog = if light.effect { 1.0 } else { f("_Use_FogOff", 0.0) };
+    let fog = [0.0, fog_near.max(FOG_NEAR_LIMIT) / 10.0, (256.0 - fog_min) / BYTE_ONE, no_fog];
     let main = color("_MainColor", [0.5, 0.5, 0.5, 0.0]);
     let st = m.textures.get("_MainTex").map_or([1.0, 1.0, 0.0, 0.0], |t| t.1);
     SurfaceParams {
         view_proj: b.view_proj.c,
         view_z: [b.view.c[0][2], b.view.c[1][2], b.view.c[2][2], b.view.c[3][2]],
         camera_pos: vec4(b.camera, 1.0),
-        light_vector: [dir[0], -dir[1], dir[2], 0.0],
+        light_vector: if light.effect {
+            [-dir[0], dir[1], -dir[2], 0.0]
+        } else {
+            [dir[0], -dir[1], dir[2], 0.0]
+        },
         light_color: vec4(light.color, 1.0),
         ambient: vec4(light.ambient, 1.0),
         ambient_light: color("_AmbientLight", [0.5, 0.5, 0.5, 1.0]),
@@ -950,7 +1024,7 @@ fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
             flag("ENABLE_VERTEXCOLOR"),
         ],
         mode: [
-            f32::from(u8::from(character)),
+            if light.effect && m.has_keyword("EFFECT_MODE") { EFFECT_MODEL } else { character.into() },
             flag("LIGHTOFF_USE"),
             flag("MAINIMGALF_USE"),
             f("_ModeOp", 0.0),
@@ -963,7 +1037,11 @@ fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
             f("_MainUse_ImgVal", 0.0),
         ],
         emission: [f("_EmiPower", 0.0), f("_Ura_Bright", 1.0), f("_Use_pMesh", 0.0), 0.0],
-        toon: [light.ramp, light.start, f("_ToonTypeDiv", 1.0), RIM_RAMP],
+        toon: if light.effect {
+            [f("_Gloss", 0.0), 0.0, 0.0, 0.0]
+        } else {
+            [light.ramp, light.start, f("_ToonTypeDiv", 1.0), RIM_RAMP]
+        },
         ramp_color: {
             let c = color("_Ramp1Color", [0.5, 0.5, 0.5, 0.0]);
             [c[0], c[1], c[2], flag("ENABLE_RAMP1")]
@@ -975,7 +1053,12 @@ fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
             f("_Ramp1Blend", 0.0),
             f("_Ramp1BlendPower", 100.0),
         ],
-        all: [f("_all_r", 1.0), f("_all_g", 1.0), f("_all_b", 1.0), 1.0],
+        all: if light.effect {
+            let [r, g, b, _] = color("_Specular", [0.0; 4]);
+            [r, g, b, f("_SpecularLevel", 0.0)]
+        } else {
+            [f("_all_r", 1.0), f("_all_g", 1.0), f("_all_b", 1.0), 1.0]
+        },
         shadow_view_proj: b.shadow.map_or([[0.0; 4]; 4], |s| s.1.c),
         shadow: b.shadow.map_or([0.0; 4], |(s, _)| {
             [s.strength, s.fades, f32::from(u8::from(s.in_front)), s.ground / -UNIT + GROUND]
@@ -992,6 +1075,8 @@ fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
 struct UnitLook {
     transparency: Option<f32>,
     color: Option<[f32; 3]>,
+    /// What its materials' colors are multiplied by, in place of their own.
+    tint: Option<[f32; 3]>,
 }
 
 /// Where a shadow is cast from.
@@ -1008,19 +1093,23 @@ fn screen_blur(scene: &SceneState, (w, h): (u32, u32)) -> ScreenBlur {
     let e = scene.effects.drawn();
     let o = e.blur.offset;
     let center = [e.blur.center[0] + o[0] / w as f32, e.blur.center[1] - o[1] / h as f32];
-    let off = center.iter().any(|c| *c < BLUR_REACH[0] || *c > BLUR_REACH[1]);
+    let far = |c: [f32; 2]| c.iter().any(|c| *c < BLUR_REACH[0] || *c > BLUR_REACH[1]);
+    let off = far(center);
+    let tall = h as f32 / w as f32;
+    let multi = [e.multi.center[0] + e.multi.aside * tall, e.multi.center[1]];
+    let round = [e.round.center[0] + e.round.aside * tall, e.round.center[1]];
     ScreenBlur {
         blur_blend: if off { 0 } else { e.blur.blend as i32 },
         blur_rotation: e.blur.rotation,
         blur_scale: e.blur.scale,
         blur_color: e.blur.color,
         blur_center: center,
-        multi_blend: e.multi.blend as i32,
+        multi_blend: if far(multi) { 0 } else { e.multi.blend as i32 },
         multi_rotation: e.multi.rotation,
         multi_scale: e.multi.scale,
         multi_area: e.multi.area,
         multi_color: e.multi.color,
-        multi_center: e.multi.center,
+        multi_center: multi,
         distortion_blend: e.distortion.blend as i32,
         distortion_time: e.distortion.time,
         distortion: e.distortion.strength,
@@ -1028,12 +1117,16 @@ fn screen_blur(scene: &SceneState, (w, h): (u32, u32)) -> ScreenBlur {
         distortion_area: e.distortion.area,
         distortion_center: {
             let (c, o) = (e.distortion.center, e.distortion.offset);
-            [c[0] + o[0] / w as f32, c[1] - o[1] / h as f32]
+            [c[0] + o[0] / w as f32 + e.distortion.aside * tall, c[1] - o[1] / h as f32]
         },
         haze_rotation: e.distortion.haze_rotation,
         haze_alpha: e.distortion.haze_alpha,
         haze_color: e.distortion.haze_color,
         haze_size: e.distortion.haze_size,
+        round_blend: if far(round) { 0 } else { e.round.blend },
+        round_area: e.round.area,
+        round_color: e.round.color,
+        round_center: round,
         filter_blend: e.filter.blend as i32,
         filter_color: e.filter.color,
         held: e.held,

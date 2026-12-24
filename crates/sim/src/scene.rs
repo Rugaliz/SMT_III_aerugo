@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::effects::{Effect, EffectMesh, normalized_xyz};
+use crate::effects::{Effect, EffectMesh, EffectModel, normalized_xyz};
 use crate::event_models::event_model;
 use crate::flash::FlashShape;
 use crate::lips::{LipEvent, Lips, Mouth, Speech, parse_times};
@@ -883,8 +883,6 @@ pub struct SceneState {
     pub lips: Lips,
     /// Effects at points of the stage, their random numbers and the meshes they draw this tick.
     effects_placed: Vec<(u32, Effect)>,
-    /// An effect's colour is over the screen.
-    tinted: bool,
     effect_count: u32,
     /// Particle effects by number, the random numbers that time their particles, and their sprites this tick.
     particles: Vec<(i32, ParticleEffect)>,
@@ -901,6 +899,7 @@ pub struct SceneState {
     pub sprite_batches: Vec<SpriteBatch>,
     effect_rng: Rng,
     pub effect_meshes: Vec<EffectMesh>,
+    pub effect_models: Vec<EffectModel>,
     /// The game's default random numbers (seeded from the clock at start) and the screen shake they move.
     pub random: Rng,
     pub quake: Quake,
@@ -2106,6 +2105,7 @@ impl SceneState {
     fn draw_effects(&mut self) {
         self.sprite_batches.clear();
         self.effect_meshes.clear();
+        self.effect_models.clear();
         // From the camera to what it looks at: its forward way as drawn (the view turns by (x, -y, z, w), `turned`
         // by the inverse of its rotation), back in the original's axes (y down).
         let way = self.camera().map_or([0.0, 0.0, 1.0], |c| {
@@ -2153,18 +2153,22 @@ impl SceneState {
             }
         }
         if self.effects_placed.is_empty() && self.script_effects.is_empty() {
-            return self.tint_screen(&[]);
+            return;
         }
-        let mut screen = Vec::new();
+        let mut screen = crate::effect_screens::Overlay::default();
+        let (pos, look) = self.view_from();
+        let eye = crate::effect_screens::Eye { pos, look, fovy: self.camera().map_or(0.0, |c| c.fovy) };
         let rngs = (&mut self.effect_rng, &mut self.particle_rng);
-        for (_, e) in &mut self.effects_placed {
+        for (id, e) in &mut self.effects_placed {
+            let from = self.effect_models.len();
             e.draw(
                 (&mut *rngs.0, &mut *rngs.1),
                 way,
                 &mut self.effect_meshes,
                 &mut self.sprite_batches,
-                &mut screen,
+                (&eye, &mut screen, &mut self.effect_models),
             );
+            self.effect_models[from..].iter_mut().for_each(|m| m.key.0 = *id);
         }
         // A script effect follows its place each tick.
         for (_, s) in &mut self.script_effects {
@@ -2175,22 +2179,11 @@ impl SceneState {
                     way,
                     &mut self.effect_meshes,
                     &mut self.sprite_batches,
-                    &mut screen,
+                    (&eye, &mut screen, &mut self.effect_models),
                 );
             }
         }
-        self.tint_screen(&screen);
-    }
-
-    /// The colour effects put over the screen (the last one asked for), taken off once none does.
-    fn tint_screen(&mut self, asked: &[crate::effects::ScreenTint]) {
-        if let Some(&(blend, color)) = asked.last() {
-            let blend = crate::screen_effects::Blend::from_filter_code(blend);
-            self.effects.show_filter(blend, color.to_le_bytes(), true);
-            self.tinted = true;
-        } else if std::mem::take(&mut self.tinted) {
-            self.effects.show_filter(crate::screen_effects::Blend::Add, [0; 4], false);
-        }
+        self.effects.overlay(&screen);
     }
 }
 
@@ -2642,6 +2635,7 @@ pub fn clear_field<C: SceneHost + ?Sized>(ctx: &mut C) {
     // Effects are objects of the stage too.
     scene.effects_placed.clear();
     scene.effect_meshes.clear();
+    scene.effect_models.clear();
     scene.particles.clear();
     scene.area_particles.clear();
     scene.area_pictures.clear();

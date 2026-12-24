@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use crate::battle_flow::{self, Effect as What};
 use crate::battle_units::Form;
-use crate::effect_files::{CutTimes, PartPlace};
+use crate::effect_files::{CutTimes, PartPlace, number_blocks};
 use crate::effects::{Effect, LooseEffect, Side, Stand, unit_scale};
 use crate::event::EventHost;
 use crate::particles::Picture;
@@ -72,6 +72,25 @@ pub struct Playground {
     reported: std::collections::HashSet<u32>,
 }
 
+/// Models of skills not named after the skill and their number: skill, number, file.
+const OTHER_MODELS: [(usize, u32, &str); 9] = [
+    (0x1D, 0, "dds3data/sobed_pb/so01d/so01d_0_anim"),
+    (0xF4, 0, "dds3data/sobed_pb/so0f4/so0f4"),
+    (0x107, 3, "charactor/b/devil_046/devil_0x46"),
+    (0x108, 3, "charactor/b/devil_035/devil_035"),
+    (0x109, 0, "charactor/b/devil_gouto/devil_gouto"),
+    (0x10B, 2, "charactor/b/devil_019/devil_019"),
+    (0x10C, 1, "charactor/b/devil_007/devil_007"),
+    (0x10D, 0, "charactor/b/devil_016/devil_016"),
+    (0x112, 0, "charactor/b/devil_01c/devil_01c"),
+];
+
+/// The file of a skill's model `n`.
+fn skill_model(skill: usize, n: u32) -> Option<String> {
+    let other = OTHER_MODELS.iter().find(|m| (m.0, m.1) == (skill, n)).map(|m| m.2.to_owned());
+    Some(other.unwrap_or_else(|| format!("dds3data/sobed_pb/so{skill:03x}/so{skill:03x}_{n}")))
+}
+
 /// The middle of a unit's body.
 fn middle(f: &Form) -> [f32; 3] {
     crate::battle::middle(f.pos, f.rot, f.visual.map_or([0.0; 4], |v| v.center.map(|c| c * v.scale)))
@@ -120,7 +139,10 @@ impl Playground {
         if let Some(f) = self.files.get(&path) {
             return f.clone();
         }
-        let f = ctx.event_file(bundle, &path).map(Rc::new);
+        let f = ctx.event_file(bundle, &path).map(|mut d| {
+            number_blocks(&mut d);
+            Rc::new(d)
+        });
         self.files.insert(path, f.clone());
         f
     }
@@ -145,6 +167,7 @@ impl Playground {
                 let rng = ctx.scene().effect_random();
                 let mut e = Effect::on_unit(&key, &d, cut, stand, rng, &mut unported);
                 e.set_pictures(|n| Picture::File { bundle: SKILLS.into(), path: format!("{key}_{n}") });
+                e.set_models(|n| skill_model(skill, n), &mut unported);
                 e
             }
             What::Own(n) => {

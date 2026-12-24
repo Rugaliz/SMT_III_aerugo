@@ -44,7 +44,13 @@ fn demon_appearance_effect_draws_all_its_parts() {
     let (mut materials, mut pictures, mut bolt) = (HashSet::new(), HashSet::new(), false);
     for _ in 0..40 {
         let (mut out, mut sprites): (Vec<EffectMesh>, Vec<SpriteBatch>) = (Vec::new(), Vec::new());
-        e.draw((&mut rng, &mut order), [0.0, 0.0, 1.0], &mut out, &mut sprites, &mut Vec::new());
+        e.draw(
+            (&mut rng, &mut order),
+            [0.0, 0.0, 1.0],
+            &mut out,
+            &mut sprites,
+            (&Default::default(), &mut Default::default(), &mut Vec::new()),
+        );
         materials.extend(out.iter().map(|m| m.material));
         pictures.extend(sprites.iter().filter(|b| !b.sprites.is_empty()).map(|b| b.picture.clone()));
         for m in &out {

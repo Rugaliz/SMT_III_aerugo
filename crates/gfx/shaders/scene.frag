@@ -34,6 +34,18 @@ vec3 fogged(vec3 c) {
     return s.fog.w == 0.0 ? f : c;
 }
 
+// A model of an effect: the scene's light and ambient added, less the more it glows of its own; shiny ones only by how
+// they face the light.
+const float EFFECT_MODEL = 6.0;
+vec3 effect_light() {
+    float glow = s.emission.x * 0.01;
+    if (s.mode.y == 0.0 && s.all.w != 0.0) {
+        float facing = max(dot(normalize(v_normal), normalize(s.light_vector.xyz)), 0.0) * s.all.w * 0.01;
+        return ((s.all.rgb + 1.0) * facing + s.light_color.rgb) * (1.0 + s.toon.x * 0.01);
+    }
+    return (s.light_color.rgb + s.ambient.rgb) * (1.0 - glow) + glow;
+}
+
 vec4 field() {
     vec4 c = s.uv.z != 0.0 ? texture(t_main, v_uv) : vec4(1.0);
     c.rgb *= s.main_color.w == 0.0 ? s.main_color.rgb + 0.5 : s.main_color.rgb;
@@ -49,7 +61,10 @@ vec4 field() {
         else if (s.ramp.z == 2.0) c.rgb += l.rgb * l.a * k;
         else if (s.ramp.z == 3.0) c.rgb -= 1.0 - l.rgb * l.a * k;
     }
-    if (s.uv.w != 0.0) {
+    bool effect = s.mode.x == EFFECT_MODEL;
+    if (effect) {
+        if (s.uv.w != 0.0) c *= v_color;
+    } else if (s.uv.w != 0.0) {
         if (s.mode.y != 0.0) {
             // Lights off: the scene light still tints the baked colors.
             vec3 lit = (s.ambient.rgb + 1.0) * s.light_color.rgb * v_color.rgb;
@@ -66,6 +81,7 @@ vec4 field() {
         vec2 at = v_shadow.xy / v_shadow.w;
         c.rgb *= 1.0 - texture(t_shadow, vec2(0.5 + 0.5 * at.x, 0.5 - 0.5 * at.y)).r * min(v_shade, 1.0);
     }
+    if (effect) c.rgb *= effect_light();
     vec3 rgb = c.rgb * (s.ambient_light.rgb + 0.5);
     float a = c.a * s.alpha.x * 0.01;
     vec3 f = fogged(rgb);
@@ -153,5 +169,5 @@ void main() {
         o_color = clamp(v_color, 0.0, 1.0);
         return;
     }
-    o_color = s.mode.x != 0.0 ? character() : clamp(field(), 0.0, 1.0);
+    o_color = s.mode.x == 1.0 ? character() : clamp(field(), 0.0, 1.0);
 }

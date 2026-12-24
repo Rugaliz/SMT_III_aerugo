@@ -5,8 +5,10 @@ use std::collections::HashSet;
 
 use crate::bolt_table::BOLTS;
 use crate::effect_files::{
-    ArcParams, EffectFile, EffectPart, PARTICLE_PART, PartPlace, Procedure, SphereParams, empty_file,
+    ArcParams, EffectFile, EffectPart, MODELS, PARTICLE_PART, PartPlace, Procedure, SphereParams,
+    block_number, empty_file,
 };
+use crate::effect_screens::{Eye, Overlay, ScreenPart, is_screen};
 use crate::flash::{self, Fades, FlashShape, fade_rate};
 use crate::particles::{FrameBillboard, ParticleEffect, Picture, SpriteBatch};
 use crate::rng::Rng;
@@ -16,10 +18,11 @@ const PROCEDURE_PARTS: [u16; 2] = [4, 6];
 const SPHERE: u32 = 57;
 /// Parts that are a frame-animated picture.
 const PICTURE_PART: u16 = 1;
+/// Parts that show a model (its number is its first block's).
+const MODEL_PART: u16 = 3;
 /// Lightning bolts, whose settings come from a built-in table.
 const BOLT: u32 = 1;
-/// A colour over the screen, and a ring of three bands.
-const SCREEN_COLOR: u32 = 30;
+/// A ring of three bands.
 const BANDED_RING: u32 = 70;
 /// The effect's reach, height and colour (scale 1 changes nothing).
 const REACH: f32 = 100.0;
@@ -630,37 +633,6 @@ impl Sphere {
     }
 }
 
-/// A colour over the whole screen for a while: it fades in, stays and fades out.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct ScreenColor {
-    life: i32,
-    fades: Fades,
-    color: u32,
-    blend: i32,
-    frame: i32,
-}
-
-/// The colour over the screen an effect asks for this tick (its blend as effect files number them).
-pub type ScreenTint = (i32, u32);
-
-impl ScreenColor {
-    fn parse(d: &[u8], at: usize) -> Option<Self> {
-        let f = |k: usize| Some(u32::from_le_bytes(d.get(at + 4 * k..at + 4 * k + 4)?.try_into().ok()?));
-        let fades = Fades { fade_in: f(1)? as i32, fade_out: f(2)? as i32 };
-        Some(Self { life: f(0)? as i32, fades, color: f(3)?, blend: f(4)? as i32, frame: 0 })
-    }
-
-    fn draw(&mut self, color: u32) -> Option<ScreenTint> {
-        if self.life < self.frame {
-            return None;
-        }
-        let rate = fade_rate(self.frame, self.life, self.fades);
-        self.frame += 1;
-        let c = color_multiply(color_blend(self.color & 0xFF_FFFF, self.color, rate), color);
-        Some((self.blend, c))
-    }
-}
-
 /// A ring of three bands (edge, middle, edge) growing by itself, across the view or lying at an angle and turning.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Band3 {
@@ -934,9 +906,31 @@ enum Shape {
     Flash(FlashShape),
     Bolts(Bolts),
     Particles(ParticleEffect),
-    Color(ScreenColor),
+    Screen(ScreenPart),
     Ring(Band3),
     Picture(FrameBillboard),
+    Model(ModelPart),
+}
+
+/// A model an effect shows: which of the effect's, its file once known, and its size.
+#[derive(Clone, Debug, PartialEq)]
+struct ModelPart {
+    number: u32,
+    prefab: Option<String>,
+    scale: f32,
+}
+
+/// A model an effect draws this tick.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectModel {
+    /// The effect's number in the scene and the part's in the effect.
+    pub key: (u32, usize),
+    pub prefab: String,
+    pub pos: V3,
+    pub rot: [f32; 4],
+    pub scale: f32,
+    /// Red, green, blue, alpha in a little-endian word; 128 leaves the model as it is.
+    pub color: u32,
 }
 
 /// One part of an effect.
@@ -1045,6 +1039,7 @@ impl Effect {
                 Some(Shape::Particles(x)) => x.scale_by(s),
                 Some(Shape::Ring(x)) => x.scale = s,
                 Some(Shape::Picture(x)) => x.scale = s,
+                Some(Shape::Model(x)) => x.scale = s,
                 _ => {}
             }
         }
@@ -1066,6 +1061,16 @@ impl Effect {
         }
     }
 
+    /// Give the parts that show a model their files, by number (none: nothing is shown).
+    pub fn set_models(&mut self, file: impl Fn(u32) -> Option<String>, unported: &mut HashSet<u32>) {
+        for p in &mut self.parts {
+            if let Some(Shape::Model(m)) = &mut p.shape {
+                m.prefab = file(m.number);
+            }
+        }
+        unported.remove(&part_kind(MODEL_PART));
+    }
+
     /// Move the effect's centre and turn it.
     pub fn place_at(&mut self, centre: V3, rot: [f32; 4]) {
         (self.centre, self.rot) = (centre, rot);
@@ -1078,11 +1083,11 @@ impl Effect {
         view: V3,
         out: &mut Vec<EffectMesh>,
         sprites: &mut Vec<SpriteBatch>,
-        screen: &mut Vec<ScreenTint>,
+        (eye, screen, models): (&Eye, &mut Overlay, &mut Vec<EffectModel>),
     ) {
         // Parts are turned as the effect, half a turn about y.
         let color = if self.end > 0 { cut_color(self.frame as i32, self.end) } else { COLOR };
-        for part in &mut self.parts {
+        for (n, part) in self.parts.iter_mut().enumerate() {
             if part.timing >= i64::from(self.frame) {
                 continue;
             }
@@ -1118,7 +1123,15 @@ impl Effect {
                     b.color = color;
                     sprites.extend(b.draw(at));
                 }
-                Some(Shape::Color(c)) => screen.extend(c.draw(color)),
+                Some(Shape::Model(m)) => models.extend(m.prefab.clone().map(|prefab| EffectModel {
+                    key: (0, n),
+                    prefab,
+                    pos: at,
+                    rot: turned,
+                    scale: m.scale,
+                    color,
+                })),
+                Some(Shape::Screen(s)) => s.draw(color, at, eye, screen),
                 Some(Shape::Ring(r)) => {
                     (r.pos, r.color) = (at, color);
                     out.extend(r.draw(view));
@@ -1133,6 +1146,11 @@ impl Effect {
 /// `q` times half a turn about y (x, y, z, w).
 fn half_turn_y(q: [f32; 4]) -> [f32; 4] {
     [-q[2], q[3], q[0], -q[1]]
+}
+
+/// How an unported kind of part is told from an unported procedure.
+fn part_kind(kind: u16) -> u32 {
+    (u32::from(kind) + 1) << 16
 }
 
 fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut HashSet<u32>) -> Option<Shape> {
@@ -1150,8 +1168,14 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
         let b = FrameBillboard::parse(d.get(p.offset as usize..).unwrap_or_default());
         return b.inspect_err(|e| log::warn!("effect part: {e:#}")).ok().map(Shape::Picture);
     }
+    if p.kind == MODEL_PART {
+        // (Unported until the effect says which files its models are.)
+        unported.insert(part_kind(MODEL_PART));
+        let number = block_number(d, p.offset as usize, MODELS);
+        return Some(Shape::Model(ModelPart { number, prefab: None, scale: 1.0 }));
+    }
     if !PROCEDURE_PARTS.contains(&p.kind) {
-        unported.insert((u32::from(p.kind) + 1) << 16);
+        unported.insert(part_kind(p.kind));
         return None;
     }
     let at = p.offset as usize;
@@ -1171,7 +1195,7 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
         return SphereParams::parse(d, params).map(|s| Shape::Sphere(Sphere::new(s, alpha))).ok();
     }
     match proc.kind {
-        SCREEN_COLOR => return ScreenColor::parse(d, params).map(Shape::Color),
+        k if is_screen(k) => return ScreenPart::parse(k, d, params).map(Shape::Screen),
         BANDED_RING => return Band3::parse(d, params).map(Shape::Ring),
         _ => {}
     }
@@ -1266,14 +1290,6 @@ mod tests {
         assert_eq!(unit_scale(0x102, 10.0, 10.0, 1.0), 3.0);
         assert_eq!((unit_scale(1, 1.0, 1.0, 1.0), unit_scale(1, 900.0, 900.0, 1.0)), (0.8, 2.0));
         assert_eq!((cut_color(0, 40), cut_color(37, 40), cut_color(40, 40)), (COLOR, 0x4080_8080, 0x80_8080));
-    }
-
-    #[test]
-    fn a_screen_colour_fades_in_and_out() {
-        let fades = Fades { fade_in: 4, fade_out: 4 };
-        let mut c = ScreenColor { life: 10, fades, color: 0x8011_2233, blend: 0x44, frame: 0 };
-        let alphas: Vec<u32> = std::iter::from_fn(|| c.draw(COLOR)).map(|t| t.1 >> 24).collect();
-        assert_eq!(alphas, [0, 32, 64, 96, 128, 128, 128, 96, 64, 32, 0]);
     }
 
     #[test]

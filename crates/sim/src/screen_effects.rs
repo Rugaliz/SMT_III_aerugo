@@ -182,6 +182,8 @@ pub struct Layer {
     pub area: f32,
     /// Moves the centre by so many screen pixels (y up).
     pub offset: [f32; 2],
+    /// Moves the centre to the right by so many heights of the screen.
+    pub aside: f32,
 }
 
 /// The heat distortion, ready to draw.
@@ -195,6 +197,7 @@ pub struct Distortion {
     pub center: [f32; 2],
     /// Moves the centre by screen pixels (y up).
     pub offset: [f32; 2],
+    pub aside: f32,
     pub haze_rotation: f32,
     pub haze_alpha: f32,
     pub haze_color: [f32; 3],
@@ -213,6 +216,17 @@ pub struct Filter {
 pub struct Ripple {
     pub drops: [[f32; 4]; RIPPLE_DROPS],
     pub power: f32,
+    pub aside: f32,
+}
+
+/// A coloured disc (blend as the shader numbers it).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RoundFilter {
+    pub blend: i32,
+    pub color: [f32; 4],
+    pub center: [f32; 2],
+    pub aside: f32,
+    pub area: f32,
 }
 
 /// What the effects draw this tick.
@@ -222,6 +236,7 @@ pub struct Drawn {
     pub multi: Layer,
     pub distortion: Distortion,
     pub filter: Filter,
+    pub round: RoundFilter,
     pub ripple: Ripple,
     /// The blur looks only at the held image (the screen is not shown under it).
     pub held: bool,
@@ -664,6 +679,17 @@ impl ScreenEffects {
         &self.drawn
     }
 
+    /// What effects on the stage ask of the picture, over what scripts have it do.
+    pub fn overlay(&mut self, o: &crate::effect_screens::Overlay) {
+        let d = &mut self.drawn;
+        d.blur = o.blur.unwrap_or(d.blur);
+        d.multi = o.round_blur.unwrap_or(d.multi);
+        d.distortion = o.haze.unwrap_or(d.distortion);
+        d.filter = o.tint.unwrap_or(d.filter);
+        d.round = o.round_color.unwrap_or(d.round);
+        d.ripple = o.ripple.unwrap_or(d.ripple);
+    }
+
     /// One tick in `event`, seen from `camera`.
     pub fn tick(&mut self, event: i32, camera: Option<&str>) {
         self.screen_blur.step();
@@ -714,7 +740,7 @@ impl ScreenEffects {
             self.blur_center = Some(blur.center);
         }
         let Drawn { held, .. } = self.drawn;
-        self.drawn = Drawn { blur, multi, distortion, filter, ripple, held, hold_filter: false };
+        self.drawn = Drawn { blur, multi, distortion, filter, ripple, held, ..Drawn::default() };
     }
 
     /// One tick of the encounter blur (every tick, with a scene or not), over what the other effects drew.
@@ -747,6 +773,7 @@ impl ScreenEffects {
                     center: [0.5, 0.5],
                     area: ENCOUNTER_DISC_AREA,
                     offset: [0.0; 2],
+                    aside: 0.0,
                 };
                 d.filter = Filter { blend: Blend::Alpha, color: [0.0, 0.0, 0.0, ENCOUNTER_DARK_ALPHA] };
             }
@@ -773,6 +800,7 @@ impl ScreenEffects {
             center: centre(p.pos),
             area: p.area as f32 / AREA_UNIT,
             offset: [0.0; 2],
+            aside: 0.0,
         };
         if !opening {
             return l;
@@ -813,6 +841,7 @@ impl ScreenEffects {
             area: [area; 2],
             center: centre(p.pos),
             offset: [0.0; 2],
+            aside: 0.0,
             haze_rotation: 0.0,
             haze_alpha: 0.0,
             haze_color: [1.0; 3],
@@ -863,6 +892,7 @@ impl ScreenEffects {
             area: p.area,
             center: [0.5; 2],
             offset: p.center.map(|v| v as f32),
+            aside: 0.0,
             haze_rotation: 0.0,
             haze_alpha: p.haze_alpha,
             haze_color: [1.0; 3],
@@ -914,6 +944,7 @@ impl ScreenEffects {
             center: [0.5, 0.5],
             area: 0.0,
             offset: p.center.map(|v| v as f32),
+            aside: 0.0,
         }
     }
 
@@ -956,6 +987,7 @@ impl ScreenEffects {
             center: [0.5, 0.53],
             area: 0.0,
             offset: [0.0; 2],
+            aside: 0.0,
         }
     }
 
