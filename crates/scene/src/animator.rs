@@ -54,6 +54,8 @@ pub struct LayerDef {
     pub weight: f32,
     pub default_state: usize,
     pub states: Vec<StateDef>,
+    /// Transitions by the motion parameter from whatever state it is in.
+    pub from_any: Vec<Transition>,
 }
 
 /// A controller: its layers and clips.
@@ -91,6 +93,7 @@ impl Controller {
                 weight: if i == 0 { 1.0 } else { l["m_DefaultWeight"].as_f64().unwrap_or(0.0) as f32 },
                 default_state: sm["m_DefaultState"].as_u64().unwrap_or(0) as usize,
                 states,
+                from_any: transitions(&sm["m_AnyStateTransitionConstantArray"]),
             });
         }
         Ok(Self { layers, clips })
@@ -170,12 +173,28 @@ impl Animator {
 
     /// Fade to a state over `duration` seconds.
     pub fn cross_fade(&mut self, layer: usize, name: &str, duration: f32) {
-        if duration <= 0.0 {
-            return self.play(layer, name);
-        }
         if let Some(state) = self.state(layer, name) {
-            self.layers[layer].next = Some((Playing { state, time: 0.0 }, 0.0, duration));
-            self.layers[layer].wanted = None;
+            self.fade_to(layer, state, duration);
+        }
+    }
+
+    /// Fade to the state the controller itself leads to for a motion, whatever its name. Whether there is one.
+    pub fn enter_motion(&mut self, layer: usize, motion: i32, duration: f32) -> bool {
+        let to = self.def.layers.get(layer).and_then(|l| l.from_any.iter().find(|t| t.value == motion));
+        let to = to.map(|t| t.to).filter(|&s| s < self.def.layers[layer].states.len());
+        if let Some(state) = to {
+            self.fade_to(layer, state, duration);
+        }
+        to.is_some()
+    }
+
+    fn fade_to(&mut self, layer: usize, state: usize, duration: f32) {
+        let p = Playing { state, time: 0.0 };
+        let l = &mut self.layers[layer];
+        if duration <= 0.0 {
+            *l = LayerState { current: p, next: None, wanted: None };
+        } else {
+            (l.next, l.wanted) = (Some((p, 0.0, duration)), None);
         }
     }
 
@@ -355,5 +374,30 @@ fn fade_missing(target: &mut impl Target, old: &Clip, new: &Clip, k: f32) {
             Property::Other => continue,
         }
         target.set_local(o, (p, r, s));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_motion_enters_the_state_its_controller_names() {
+        let state =
+            |name: &str| StateDef { name: crc32(name.as_bytes()), clip: None, speed: 1.0, next: Vec::new() };
+        // Motion 13 is state "b0d" here, although there is a "b13" as well (motion 19).
+        let layer = LayerDef {
+            weight: 1.0,
+            default_state: 0,
+            states: ["b00", "b13", "b0d"].map(state).to_vec(),
+            from_any: vec![
+                Transition { to: 1, value: 19, duration: 0.1 },
+                Transition { to: 2, value: 13, duration: 0.1 },
+            ],
+        };
+        let mut a = Animator::new(Rc::new(Controller { layers: vec![layer], clips: Vec::new() }));
+        assert!(a.enter_motion(0, 13, 0.0));
+        assert_eq!(a.layers[0].current.state, 2);
+        assert!(!a.enter_motion(0, 40, 0.0) && !a.enter_motion(3, 13, 0.0));
     }
 }

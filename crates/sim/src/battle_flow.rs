@@ -113,7 +113,7 @@ const COUNT_MOST: i16 = 0x7F;
 pub const WON: u8 = 1;
 pub const HERO_FELL: u8 = 2;
 pub const ESCAPED: u8 = 3;
-const ALL_UNABLE: u8 = 6;
+pub const ALL_UNABLE: u8 = 6;
 const CHAIN: u8 = 5;
 
 /// Action steps.
@@ -138,6 +138,25 @@ const GIVE_UP: u8 = 10;
 /// How the battle stands while a fall leads to its scene.
 const SCENE_NEXT: u8 = 7;
 const KIND_FALL: u8 = 5;
+/// A blow struck back at an attacker, the skills that let a unit do so (the strongest first), and the blows.
+const KIND_COUNTER: u8 = 4;
+const COUNTERS: [(i32, usize); 3] = [(0x133, 0xA6), (0x132, 0xA5), (0x131, 0xA4)];
+/// Skills that take on the user's own attack: its hits, their gap and its attribute.
+const BY_ATTACK: std::ops::RangeInclusive<usize> = 0xA4..=0xA7;
+/// The first of the skills with a special value.
+const SPECIAL_SKILLS: usize = 0x120;
+/// Statuses that keep a unit from striking back.
+const NO_COUNTER: [u16; 7] = [1, 2, 4, 0x10, 0x80, 0x100, 0x400];
+/// The hero falls: his motion, and the ticks until the screen goes white and until the end. Every unit turned to stone:
+/// the ticks of the view of the party, the white screen and the end.
+const HERO_FALLS: i32 = 0x17;
+const HERO_WHITE_AT: u32 = 0x32;
+const HERO_ENDS_AT: u32 = 0x50;
+const STONE_VIEW_AT: u32 = 10;
+const STONE_MESSAGE_AT: u32 = 0x1E;
+const STONE_WHITE_AT: u32 = 0x46;
+const STONE_ENDS_AT: u32 = 100;
+const END_WHITE: u16 = 0x1E;
 const ATO: u8 = 21;
 const END: u8 = 22;
 /// The last step before which the next action waits to get ready.
@@ -397,6 +416,8 @@ const SHOT_NEGO_END: u8 = 0x11;
 const SHOT_ENEMY_SIDE: u8 = 0x15;
 const SHOT_SCENE: u8 = 0x17;
 const SHOT_ENEMY_BAD: u8 = 0x19;
+/// The view moving in on a fallen hero.
+const SHOT_MOVE_IN: u8 = 13;
 const SHOT_CLOSE_UP: u8 = 26;
 const SHOT_SIDE: u8 = 27;
 const SHOT_SCRIPT: u8 = 28;
@@ -450,6 +471,8 @@ pub enum Event {
     Look { target: [f32; 3], direction: [f32; 3] },
     /// Only this place's unit is shown.
     ShowOnly(usize),
+    /// From where it is, the camera moves in on a place's unit.
+    MoveIn(usize),
     /// The battle's music fades out.
     MusicFade,
     /// The camera leaves the view a script gave it.
@@ -495,8 +518,9 @@ struct Action {
     select: u16,
     /// The demon an enemy calls.
     summon: u16,
-    /// The script a fallen enemy runs.
+    /// The script a fallen enemy runs, or the skill of a forced blow, and the place it goes to.
     script: u16,
+    target: usize,
     /// Its script ended the side's turn.
     gives_up: bool,
     /// The item it uses: its skill then costs nothing and cannot be sealed.
@@ -663,7 +687,8 @@ pub struct Fight {
     camera: PressCamera,
     players: i32,
     enemies: i32,
-    after: Option<u8>,
+    /// Ticks the ending still runs.
+    after: Option<u32>,
     /// The battle is over (the field may come back); it holds on something not ported.
     pub done: bool,
     pub held: bool,
@@ -1318,7 +1343,10 @@ impl Fight {
             11 => {
                 // The ending's process runs one tick and is gone the tick after.
                 match self.after {
-                    Some(n) if n > 1 => self.after = Some(n - 1),
+                    Some(n) if n > 1 => {
+                        self.ending_tick(self.ending_length() - n, ev);
+                        self.after = Some(n - 1);
+                    }
                     Some(_) => self.after = None,
                     None if self.actions.is_empty() => next = Some(12),
                     None => {}
@@ -1388,6 +1416,7 @@ impl Fight {
                     kind: w.kind,
                     actor: w.from,
                     script: w.data as u16,
+                    target: w.to,
                     ..Action::default()
                 });
                 if self.actions.len() > 4 {
@@ -1398,8 +1427,12 @@ impl Fight {
             10 => return Some(self.turn_checks(rng)),
             11 => {
                 log::debug!("battle: over ({})", self.end);
-                // The ending's own process runs one tick.
-                self.after = Some(2);
+                // The ending's own process runs one tick, or as long as a defeat takes.
+                self.after = Some(self.ending_length());
+                if matches!(self.end, HERO_FELL | ALL_UNABLE) {
+                    self.panels = false;
+                    ev.push(Event::MusicFade);
+                }
             }
             12 => {
                 self.panels = false;
@@ -1415,14 +1448,40 @@ impl Fight {
             }
             13 => {
                 ev.push(Event::EncounterReset);
-                if matches!(self.end, HERO_FELL | ALL_UNABLE) {
-                    log::warn!("game over is not ported: the battle holds");
-                    self.phase = 0;
-                }
             }
             _ => {}
         }
         None
+    }
+
+    /// How many ticks the ending's process takes.
+    fn ending_length(&self) -> u32 {
+        1 + match self.end {
+            HERO_FELL => HERO_ENDS_AT,
+            ALL_UNABLE => STONE_ENDS_AT,
+            _ => 1,
+        }
+    }
+
+    /// Tick `t` of a defeat: the hero alone sinks down, or the party stands in stone, and the screen goes white.
+    fn ending_tick(&mut self, t: u32, ev: &mut Vec<Event>) {
+        match (self.end, t) {
+            (HERO_FELL, 1) => {
+                let f = &mut self.forms[0];
+                let own = Fade { base: OWN_COLOUR as u8, target: OWN_COLOUR as u8, ..Fade::default() };
+                (f.rgb, f.a, f.tinted) = (own, own, true);
+                ev.push(Event::Motion { place: 0, motion: HERO_FALLS, mode: 2 });
+                self.shot(SHOT_MOVE_IN);
+                ev.push(Event::MoveIn(0));
+                ev.push(Event::ShowOnly(0));
+            }
+            (ALL_UNABLE, STONE_VIEW_AT) => self.shot(battle_shots::PLAYER_SIDE),
+            (ALL_UNABLE, STONE_MESSAGE_AT) => {
+                log::warn!("the message of a party turned to stone is not ported")
+            }
+            (HERO_FELL, HERO_WHITE_AT) | (ALL_UNABLE, STONE_WHITE_AT) => ev.push(Event::WhiteOut(END_WHITE)),
+            _ => {}
+        }
     }
 
     fn side(&self) -> std::ops::Range<usize> {
@@ -1468,7 +1527,9 @@ impl Fight {
     }
 
     fn entry_valid(&self, w: &Waiting) -> bool {
-        self.alive(w.to) && !(self.end != 0 && w.kind != 5)
+        let able =
+            w.kind != KIND_COUNTER || !NO_COUNTER.contains(&(self.places[w.from].unit.bad_status & STATUS));
+        able && self.alive(w.to) && !(self.end != 0 && w.kind != KIND_FALL)
     }
 
     fn stack_valid(&self) -> bool {
@@ -1614,6 +1675,24 @@ impl Fight {
                 p.flag &= !battle_ai::CERTAIN_CRITICAL;
                 if a.kind == KIND_FALL {
                     return self.go(k, FALL_SCRIPT);
+                }
+                if a.kind == KIND_COUNTER {
+                    if p.flag & RETURNED != 0 {
+                        return self.go(k, CHECK1);
+                    }
+                    let c = Choice {
+                        command: C_SKILL,
+                        index: a.script.into(),
+                        select: 1 << a.target,
+                        ..Choice::default()
+                    };
+                    if let Err(why) = self.playable(a.actor, &c, true) {
+                        self.hold(&format!("a blow struck back ({why})"));
+                        return false;
+                    }
+                    let b = &mut self.actions[k];
+                    (b.command, b.index, b.select, b.minded) = (c.command, c.index, c.select, true);
+                    return self.go(k, READY);
                 }
                 for c in [ALL_ACTIONS, PRESS_ACTIONS] {
                     p.counters[c] = (p.counters[c] + 1).min(COUNT_MOST);
@@ -2427,7 +2506,9 @@ impl Fight {
         tl_set(&mut self.actions[k].times[actor], 0, own, own);
         let hero = self.hero(actor);
         let fmt = ENEMY_FORMATS.get(usize::from(self.places[actor].unit.id)).copied();
-        let count = if skill != 0 {
+        // A blow struck back is as many hits, so far apart, as the user's own attack.
+        let own_attack = skill == 0 || BY_ATTACK.contains(&skill);
+        let count = if !own_attack {
             let r = battle_rules::rule(skill).expect("a ported skill");
             let (least, most) = (u32::from(r.hits_min), u32::from(r.hits_max));
             least + if most > least { rng.below(most - least + 1) } else { 0 }
@@ -2436,10 +2517,10 @@ impl Fight {
         } else {
             fmt.map_or(1, |f| u32::from(f.attack_hits))
         };
-        if let Some(attr) = fmt.map(|f| f.attack_attr).filter(|&a| skill == 0 && !hero && a != 0) {
+        if let Some(attr) = fmt.map(|f| f.attack_attr).filter(|&a| own_attack && !hero && a != 0) {
             return self.hold(&format!("an attack of attribute {attr}"));
         }
-        let gap = if skill != 0 {
+        let gap = if !own_attack {
             SKILL_GAP
         } else if hero {
             HERO_GAP
@@ -2459,7 +2540,7 @@ impl Fight {
             })
             .collect();
         // Fog Breath reaches its targets the other way round from the enemies' side.
-        let order = match look.order {
+        let order = match if own_attack { 0 } else { look.order } {
             o @ 4..=7 if skill == FOG_BREATH && self.state & ENEMY_TURN != 0 => o + 4,
             o @ 8..=11 if skill == FOG_BREATH && self.state & ENEMY_TURN != 0 => o - 4,
             o => o,
@@ -2670,6 +2751,9 @@ impl Fight {
                     tl_set(&mut self.actions[k].times[taker], f, SUPPORT_LOCK, SUPPORT_END);
                 }
             }
+            if kind == 0 && about.kind == 0 && r.hit == Hit::Hit && !r.damage.is_empty() {
+                self.strike_back(k, d, rng);
+            }
             let (hp, mp) = r.drained;
             if hp > 0 || mp > 0 {
                 self.gains(after + DRAIN_AT, id, actor, hp, mp);
@@ -2716,6 +2800,27 @@ impl Fight {
         }
         if self.forms[actor].motion_end == 1 {
             self.add(e * LET_GO_PERCENT / 100, 0, K_LET_GO, id, actor, 0, 0);
+        }
+    }
+
+    /// The unit at `d`, struck but still standing, may strike back at the attacker: a chance for each skill it has for
+    /// that, the strongest first.
+    fn strike_back(&mut self, k: usize, d: usize, rng: &mut Rng) {
+        let actor = self.actions[k].actor;
+        let unit = &self.places[d].unit;
+        if self.places[d].flag & 0x20 != 0
+            || self.actions[k].times[actor].hp == 0 && battle_rules::can_fall(0, &self.places[actor].unit)
+            || NO_COUNTER.contains(&(unit.bad_status & STATUS))
+        {
+            return;
+        }
+        for (skill, blow) in COUNTERS {
+            let share = SPECIAL_VALUES[skill as usize - SPECIAL_SKILLS] as u32;
+            if party::has_skill(unit, skill) && rng.below(100) < 100 / share {
+                log::debug!("battle: place {d} strikes back at place {actor}");
+                self.stack.push(Waiting { kind: KIND_COUNTER, from: d, to: actor, data: blow as i32 });
+                return;
+            }
         }
     }
 
@@ -3672,6 +3777,11 @@ impl Fight {
         })
     }
 
+    /// Whether the player's side lost.
+    pub fn defeat(&self) -> bool {
+        matches!(self.end, HERO_FELL | ALL_UNABLE)
+    }
+
     /// The units of the player's side as they leave the battle (by their party unit).
     pub fn party_units(&self) -> Vec<(usize, Unit)> {
         PLAYER.filter_map(|i| self.forms[i].stock.map(|k| (k, self.places[i].unit.clone()))).collect()
@@ -3811,6 +3921,57 @@ mod tests {
         });
         assert_eq!(gone.map(|u| (u.flag, u.hp)), Some((1, 40)));
         assert_eq!(f.players, 3);
+    }
+
+    #[test]
+    fn a_struck_unit_that_stands_strikes_back() {
+        let script = [(8, battle_menu::PAD_CONFIRM), (12, battle_menu::PAD_CONFIRM)];
+        let run = |life: u16, skill: i32, seed: u32| {
+            let mut f = fight(100, life);
+            f.places[4].unit.flag &= !0x20;
+            f.places[4].unit.skills = vec![skill];
+            let (mut rng, mut ev) = (Rng::seeded(seed), Vec::new());
+            for tick in 0..400 {
+                f.tick(&keys(&script, tick), &mut rng, &mut ev);
+                if f.actions.iter().any(|a| a.kind == KIND_COUNTER && a.seq >= CHECK3) {
+                    return Some((f.actions.last().unwrap().index, 100 - f.places[0].unit.hp, f.press));
+                }
+                if f.done || f.held || f.turn > 0 {
+                    break;
+                }
+            }
+            None
+        };
+        let back: Vec<_> = (1..40).filter_map(|s| run(900, 0x131, s)).collect();
+        // About half of the blows are answered, by the skill's own blow, which costs no icon of anyone.
+        assert!((8..32).contains(&back.len()), "{}", back.len());
+        assert!(back.iter().all(|b| b.0 == 0xA4) && back.iter().any(|b| b.1 > 0));
+        // One that falls answers nothing, and neither does one without the skill.
+        assert!((1..40).all(|s| run(1, 0x131, s).is_none() && run(900, 0x121, s).is_none()));
+    }
+
+    #[test]
+    fn a_defeat_whitens_the_screen_and_ends() {
+        for (end, white, ends) in
+            [(HERO_FELL, HERO_WHITE_AT, HERO_ENDS_AT), (ALL_UNABLE, STONE_WHITE_AT, STONE_ENDS_AT)]
+        {
+            let mut f = fight(100, 40);
+            f.end = end;
+            f.enter(11);
+            let (mut rng, mut at) = (Rng::seeded(1), None);
+            let mut t = 0;
+            while !f.done && t < 400 {
+                let mut ev = Vec::new();
+                f.tick(&|_, _, _| false, &mut rng, &mut ev);
+                if ev.contains(&Event::WhiteOut(END_WHITE)) {
+                    at = Some(t);
+                }
+                t += 1;
+            }
+            assert!(f.done && f.defeat());
+            assert_eq!(at, Some(white), "end {end}");
+            assert!((ends..ends + 8).contains(&t), "{t}");
+        }
     }
 
     #[test]

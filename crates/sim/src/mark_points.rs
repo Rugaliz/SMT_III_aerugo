@@ -40,7 +40,11 @@ pub static MARKS: [(u16, &str, [f32; 3]); 31] = [
 /// Points of demons by number and kind: 0 where the target cursor stands, 1 where close-ups look, 2 the top (where numbers rise from), 10 another for
 /// numbers.
 #[rustfmt::skip]
-pub static POINTS: [(u16, u8, &str, [f32; 3]); 1316] = [
+pub static POINTS: [(u16, u8, &str, [f32; 3]); 1320] = [
+    (0, 0, "Bip01 Pelvis", [1.1037616, 0.097770765, -0.36250585]),
+    (0, 1, "Bip01 脊椎2", [10.35242, -0.14241621, 1.4707432]),
+    (0, 2, "Bip01 Head", [31.175638, 0.06603344, -2.4402552]),
+    (0, 10, "Bip01 L Hand", [8.136036, 2.4668756, 1.3286682]),
     (1, 0, "p Pelvis", [1.0439751e-06, -3.1060107e-08, 2.0700927e-06]),
     (1, 1, "b Spine1", [30.004053, 1.980429e-05, 1.3350713]),
     (1, 2, "b Head", [80.66833, -9.274771e-05, -7.2930655]),

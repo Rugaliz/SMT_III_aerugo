@@ -19,7 +19,7 @@ pub struct BattleCamera {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Close {
     One,
-    Side { frame: u32, rate: f32, target: [f32; 3], distance: f32 },
+    Side { frame: u32, wait: u32, rate: f32, target: [f32; 3], distance: f32 },
 }
 
 /// The slope a close-up's distance is reckoned with, and how much wider the one that starts from a side ends.
@@ -33,6 +33,8 @@ const SIDE_LEAST: f32 = 400.0;
 const SIDE_EYE: f32 = -160.0;
 const SIDE_WAIT: u32 = 8;
 const SIDE_SHARE: f32 = 0.835;
+/// The ticks before the view moves in from where it is.
+const MOVE_IN_WAIT: u32 = 15;
 
 /// The view of the whole stage the battle starts with.
 pub(crate) const ALL_TARGET: [f32; 3] = [-195.3, -321.2, -884.7];
@@ -192,9 +194,18 @@ impl BattleCamera {
         // Asked for again while it runs, it goes on from where it was.
         let run = match self.close {
             Some((_, run @ Close::Side { .. })) => run,
-            _ => Close::Side { frame: 0, rate: 1.0, target: self.target, distance: self.distance },
+            _ => self.start_here(SIDE_WAIT),
         };
         self.close = Some((place, run));
+    }
+
+    fn start_here(&self, wait: u32) -> Close {
+        Close::Side { frame: 0, wait, rate: 1.0, target: self.target, distance: self.distance }
+    }
+
+    /// From the view as it is, a while later move in on the unit at `place`.
+    pub fn move_in(&mut self, place: usize) {
+        self.close = Some((place, self.start_here(MOVE_IN_WAIT)));
     }
 
     /// The place a close-up looks at.
@@ -207,8 +218,8 @@ impl BattleCamera {
         match &mut self.close {
             None => {}
             Some((_, Close::One)) => self.target = point,
-            Some((_, Close::Side { frame, rate, target, distance })) => {
-                if *frame >= SIDE_WAIT {
+            Some((_, Close::Side { frame, wait, rate, target, distance })) => {
+                if *frame >= *wait {
                     *rate *= SIDE_SHARE;
                     let (from, far, rate) = (*target, *distance, *rate);
                     let eye = self.eye();

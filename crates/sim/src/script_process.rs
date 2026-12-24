@@ -11,6 +11,7 @@ use crate::effects;
 use crate::fade::FadeHost;
 use crate::field::{self, FieldHost};
 use crate::global::{GlobalHost, MOON_MOVES};
+use crate::input::Check;
 use crate::message::{MessageEnv, MessageHost, MessageManager};
 use crate::movie::{self, MovieHost};
 use crate::name_entry::{self, NameEntryHost};
@@ -227,6 +228,8 @@ mod cmd {
     pub const FLAG_CLEAR: u16 = 9;
     pub const PLAY_MUSIC_NUMBER: u16 = 12;
     pub const RUMBLE: u16 = 26;
+    pub const TO_TITLE: u16 = 70;
+    pub const BUTTON_HELD: u16 = 84;
     pub const LOAD_CUT: u16 = 33;
     pub const RUN_CUT: u16 = 34;
     pub const CLEAR_SCENE: u16 = 35;
@@ -1437,6 +1440,16 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 if let Some(p) = self.s.find_by_unique_id(unique) {
                     self.s.kill(self.ctx, p, 0);
                 }
+                true
+            }
+            cmd::BUTTON_HELD => {
+                let button = work.int_arg(self, 0).max(0) as u32;
+                let on = self.ctx.name_pad(button, 0, Check::Press);
+                work.set_return(i32::from(on));
+                true
+            }
+            cmd::TO_TITLE => {
+                sequence::call(self.s, crate::title::SEQUENCE, None, 0, false);
                 true
             }
             // Controllers' rumbling is not ported.

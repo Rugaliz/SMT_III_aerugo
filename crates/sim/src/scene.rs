@@ -861,6 +861,8 @@ pub struct SceneState {
     pub fog_color: Value<3>,
     /// The scene is shown inside a menu's screen, over what is behind it (or added to that).
     pub in_screen: Option<bool>,
+    /// Until there is a camera again nothing is shown, rather than the last image (kept from scene to scene).
+    pub blank: bool,
     /// Maximum, minimum, near, far.
     pub fog: Value<4>,
     lights: Vec<FieldLight>,
@@ -1807,12 +1809,14 @@ impl SceneState {
             sky_move: self.sky_move,
             sky_drawn,
             map: self.map,
+            blank: self.blank,
             ..Self::default()
         };
     }
 
     /// One tick: what moves by itself.
     pub fn tick(&mut self, view: &mut dyn SceneView) {
+        self.blank &= self.camera().is_none();
         if !self.active() {
             return;
         }

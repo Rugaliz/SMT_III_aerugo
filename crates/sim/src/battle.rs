@@ -183,8 +183,9 @@ struct Battle {
     /// The results screen, and whether the party's units have been handed back already.
     results: Option<Results>,
     stored: bool,
-    /// It is over, and the level ups come next.
+    /// It is over, and the level ups or the game over come next.
     leaving: bool,
+    lost: bool,
     /// The intro (enemies brought in) and its run ticks, the camera (and the scene camera it moves; the start camera
     /// asked for), and the stage's tint.
     intro: Option<Intro>,
@@ -268,7 +269,10 @@ fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
         s.kill(ctx, id, 1);
     }
     ctx.battle_view().end_battle();
+    // (What follows at once may have no map of its own.)
+    ctx.scene_view().1.hide_field();
     ctx.scene().begin(0);
+    ctx.scene().blank = true;
     0
 }
 
@@ -296,12 +300,18 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
     }
     place_numbers(ctx, &mut b);
     show_panels(ctx, &b);
-    b.leaving = over && crate::level_up::waits(ctx.global());
-    let leveling = b.leaving;
+    let leveling = over
+        && !b.lost
+        && !b.fight.as_ref().is_some_and(Fight::defeat)
+        && crate::level_up::waits(ctx.global());
+    let lost = over && b.lost;
+    b.leaving = leveling || lost;
     if let Some(d) = s.data_mut(id).and_then(|d| d.downcast_mut::<Battle>()) {
         *d = b;
     }
-    if leveling {
+    if lost {
+        crate::field::call_event(s, GAME_OVER_EVENT);
+    } else if leveling {
         crate::level_up::call(s);
     } else if over {
         s.request_end(id);
@@ -379,7 +389,7 @@ const POINT_NUMBERS: u8 = 10;
 /// Point `kind` of a unit's body, if its model has it.
 fn point<C: EventHost>(ctx: &mut C, form: &Form, kind: u8) -> Option<[f32; 3]> {
     let &(.., bone, at) = crate::mark_points::POINTS.iter().find(|m| (m.0, m.1) == (form.demon, kind))?;
-    let id = form.unit.filter(|_| form.stock != Some(0))?;
+    let id = form.unit?;
     let (scene, view) = ctx.scene_view();
     let unit = scene.units.iter().find(|u| u.id == id)?;
     view.bone_point(unit, bone, at)
@@ -631,6 +641,11 @@ impl<C: EventHost> battle_script::Stage for ScriptStage<'_, C> {
     }
 }
 
+/// The event of a game over, and the flag that makes the game go on after a defeat.
+const GAME_OVER_EVENT: i32 = 799;
+const GOES_ON_FLAG: i32 = 0xC0C;
+const DEAD: u16 = 0x800;
+const HERO_FLAGS: u32 = 7;
 /// Unit flags: in the stock, in the battle.
 const IN_STOCK: u32 = 1;
 const IN_BATTLE: u32 = 2;
@@ -790,6 +805,10 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 b.old_view = None;
                 b.camera.look(target, direction, 1.0);
             }
+            Event::MoveIn(place) => {
+                b.old_view = None;
+                b.camera.move_in(place);
+            }
             Event::ShowOnly(place) => {
                 for (i, form) in b.forms.iter().enumerate() {
                     if let Some(id) = form.unit.filter(|_| form.used && !form.gone) {
@@ -877,7 +896,15 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
     if !b.stored {
         store_party(ctx.global(), f);
     }
-    log::info!("battle: over, back to the field");
+    // A hero who fell stands up again, whatever comes next.
+    if let Some(hero) = ctx.global().party.first_mut().filter(|u| u.hp == 0 || u.bad_status == DEAD) {
+        (hero.flag, hero.bad_status) = (HERO_FLAGS, 0);
+        (hero.hp, hero.mp) = (hero.max_hp, hero.max_mp);
+    }
+    b.lost =
+        matches!(b.fight.as_ref().map(|f| f.end), Some(battle_flow::HERO_FELL | battle_flow::ALL_UNABLE))
+            && !ctx.global().flag(GOES_ON_FLAG);
+    log::info!("battle: over{}", if b.lost { ": game over" } else { ", back to the field" });
     true
 }
 
@@ -1286,11 +1313,7 @@ fn camera<C: EventHost>(ctx: &mut C, b: &mut Battle) {
         && let Some(v) = form.visual
     {
         // The point on its body, or its middle.
-        let point = mark(form.demon).zip(form.unit).and_then(|((bone, at), id)| {
-            let (scene, view) = ctx.scene_view();
-            let unit = scene.units.iter().find(|u| u.id == id)?;
-            view.bone_point(unit, bone, at)
-        });
+        let point = point(ctx, form, POINT_CLOSE_UP);
         let point = point.unwrap_or_else(|| middle(form.pos, form.rot, v.center.map(|c| c * v.scale)));
         b.camera.close_tick(point, v.one_shot * v.scale);
     }

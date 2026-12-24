@@ -294,7 +294,9 @@ impl SceneScreen {
             frame.blur = screen_blur(scene, gfx.extent());
             return Some(frame);
         }
-        let Some(camera) = scene.camera_at(alpha).filter(|_| !scene.hold) else { return Some(frame) };
+        let Some(camera) = scene.camera_at(alpha).filter(|_| !scene.hold) else {
+            return (!scene.blank).then_some(frame);
+        };
         frame.hold = false;
         if self.toon.is_none() {
             let clamp = Sampling { wrap: [1, 1], point: true };
@@ -1109,6 +1111,10 @@ impl SceneView for SceneScreen {
         for (_, a) in &mut u.instance.animators {
             if demon {
                 a.set_motion(motion);
+                // (Some controllers number their states' names in hexadecimal.)
+                if a.enter_motion(0, motion, blend) {
+                    continue;
+                }
             }
             if a.has_state(0, &name) {
                 a.cross_fade(0, &name, blend);
