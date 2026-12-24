@@ -8,7 +8,8 @@ use aerugo_sim::Rng;
 use aerugo_sim::battle_ai::{self, Choice, Place, Situation};
 use aerugo_sim::battle_script::{self, Around, Progress, Running, Stage};
 use aerugo_sim::devil_ai_tables::DevilAi;
-use aerugo_sim::effects::{Effect, EffectMesh};
+use aerugo_sim::effect_files::number_blocks;
+use aerugo_sim::effects::{Effect, EffectMesh, Stand};
 use aerugo_sim::global::{GlobalWork, Unit};
 use aerugo_sim::particles::{Picture, SpriteBatch};
 use aerugo_sim::script::Script;
@@ -471,4 +472,55 @@ fn an_enemy_script_attacks_the_frozen() {
     });
     assert!((30..70).contains(&used.count()));
     assert!(battle_script::skills(&file, 32).contains(&10));
+}
+
+#[test]
+fn every_skill_effect_plays_through() {
+    let Some(game) = std::env::var_os("AERUGO_GAME_DIR").map(PathBuf::from) else {
+        eprintln!("AERUGO_GAME_DIR not set, skipping");
+        return;
+    };
+    let ar = Archive::open(&game.join("smt3hd_Data/StreamingAssets/PC/sobed")).expect("open bundle");
+    let opts = ReadOpts { max_array: 0, max_bytes: 0, max_string: usize::MAX };
+    let stand = Stand {
+        middle: [0.0, -100.0, 400.0],
+        half: 100.0,
+        reach: 80.0,
+        rot: [0.0, 0.0, 0.0, 1.0],
+        scale: 1.0,
+        eye: [0.0, -200.0, -600.0],
+        look: [0.0, 0.1, 1.0],
+        ..Stand::default()
+    };
+    let (mut files, mut drew) = (0, 0);
+    for (path, r) in ar.container.iter().filter(|(p, _)| p.ends_with(".bed.bytes")) {
+        let (_, v, raw) = ar.read(*r, opts).expect("read text asset");
+        let off = v["m_Script"]["$off"].as_u64().unwrap_or(0) as usize;
+        let len = v["m_Script"]["$bytes"].as_u64().unwrap_or(0) as usize;
+        let mut d = raw[off..off + len].to_vec();
+        number_blocks(&mut d);
+        files += 1;
+        for cut in [0, 2] {
+            let (mut rng, mut order) = (Rng::seeded(files), Rng::seeded(2));
+            let mut e = Effect::on_unit(path, &d, cut, stand.clone(), &mut rng, &mut HashSet::new());
+            let (mut out, mut sprites) = (Vec::new(), Vec::new());
+            for _ in 0..90 {
+                e.draw(
+                    (&mut rng, &mut order),
+                    stand.look,
+                    &mut out,
+                    &mut sprites,
+                    (&Default::default(), &mut Default::default(), &mut Vec::new()),
+                );
+                for m in out.drain(..) {
+                    drew += 1;
+                    assert_eq!(m.positions.len(), m.colors.len(), "{path}");
+                    assert!(m.indices.iter().all(|&i| (i as usize) < m.positions.len()), "{path}");
+                    assert!(m.positions.iter().flatten().all(|v| v.is_finite()), "{path}: {}", m.material);
+                }
+                sprites.clear();
+            }
+        }
+    }
+    assert!(files > 290 && drew > 10_000, "{files} files, {drew} meshes");
 }

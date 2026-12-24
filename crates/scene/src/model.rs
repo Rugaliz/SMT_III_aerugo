@@ -106,6 +106,8 @@ pub struct Model {
     pub animators: Vec<(usize, Rc<Controller>)>,
     /// Objects a glow script keeps turned to the camera.
     pub facing: Vec<usize>,
+    /// Lights that shine one way (along their object's third axis): object, colour times strength.
+    pub suns: Vec<(usize, Vec3)>,
 }
 
 struct Loader<'a> {
@@ -116,7 +118,7 @@ struct Loader<'a> {
     others: &'a mut Others<'a>,
     model: Model,
     /// Asset ids already loaded; materials with their file's name.
-    meshes: HashMap<i64, usize>,
+    meshes: HashMap<(String, i64), usize>,
     materials: HashMap<(String, i64), usize>,
     /// Object index by transform id.
     transforms: HashMap<i64, usize>,
@@ -271,13 +273,12 @@ impl Loader<'_> {
             flip_images: Vec::new(),
             particles: None,
         });
-        let mesh_id = components
-            .iter()
-            .find(|(_, (c, _))| c == "MeshFilter")
-            .and_then(|(_, (_, v))| local(&v["m_Mesh"]));
+        let mesh_id =
+            components.iter().find(|(_, (c, _))| c == "MeshFilter").map(|(_, (_, v))| v["m_Mesh"].clone());
         for (_, (class, v)) in &components {
             match class.as_str() {
-                "MeshRenderer" | "SkinnedMeshRenderer" => self.renderer(at, class, v, mesh_id)?,
+                "MeshRenderer" | "SkinnedMeshRenderer" => self.renderer(at, class, v, mesh_id.as_ref())?,
+                "Light" => self.light(at, v)?,
                 "Animator" => self.animator(at, v)?,
                 "Animation" => self.material_animation(at, v)?,
                 "MonoBehaviour" => {
@@ -305,19 +306,27 @@ impl Loader<'_> {
         Ok(at)
     }
 
-    fn renderer(&mut self, at: usize, class: &str, v: &Value, filter: Option<i64>) -> Result<()> {
+    fn renderer(&mut self, at: usize, class: &str, v: &Value, filter: Option<&Value>) -> Result<()> {
         let enabled = v["m_Enabled"].as_bool().unwrap_or(false) || v["m_Enabled"].as_u64() == Some(1);
         let skinned = class == "SkinnedMeshRenderer";
-        let Some(mesh_id) = (if skinned { local(&v["m_Mesh"]) } else { filter }) else { return Ok(()) };
+        let mesh = if skinned { Some(&v["m_Mesh"]) } else { filter };
+        let Some((file, id)) = mesh.and_then(|m| self.own.refers_to(m)) else { return Ok(()) };
+        let key = (file.to_string(), id);
         if !enabled {
             return Ok(());
         }
-        let mesh = match self.meshes.get(&mesh_id) {
+        let mesh = match self.meshes.get(&key) {
             Some(&m) => m,
             None => {
-                let m = Mesh::load(self.ar, ObjRef { node: self.node, path_id: mesh_id })?;
+                let m = if key.0 == self.own.name {
+                    Mesh::load(self.ar, ObjRef { node: self.node, path_id: id })?
+                } else {
+                    let (ar, node) = (self.others)(&key.0)
+                        .with_context(|| format!("a mesh of file {}, which is not found", key.0))?;
+                    Mesh::load(&ar, ObjRef { node, path_id: id })?
+                };
                 self.model.meshes.push(Rc::new(m));
-                self.meshes.insert(mesh_id, self.model.meshes.len() - 1);
+                self.meshes.insert(key, self.model.meshes.len() - 1);
                 self.model.meshes.len() - 1
             }
         };
@@ -332,6 +341,17 @@ impl Loader<'_> {
         let shape_weights =
             list(&v["m_BlendShapeWeights"]).iter().map(|w| w.as_f64().unwrap_or(0.0) as f32).collect();
         self.model.nodes[at].renderer = Some(Renderer { mesh, materials, bones: Vec::new(), shape_weights });
+        Ok(())
+    }
+
+    fn light(&mut self, at: usize, v: &Value) -> Result<()> {
+        const ONE_WAY: i64 = 1;
+        let on = v["m_Enabled"].as_bool().unwrap_or(false) || v["m_Enabled"].as_u64() == Some(1);
+        if on && v["m_Type"].as_i64() == Some(ONE_WAY) {
+            let [r, g, b, _] = rgba(&v["m_Color"])?;
+            let strength = num(v, "m_Intensity")?;
+            self.model.suns.push((at, [r, g, b].map(|c| c * strength)));
+        }
         Ok(())
     }
 
@@ -650,9 +670,23 @@ impl ModelInstance {
 
     /// The surfaces shown.
     pub fn surfaces(&self) -> Vec<Surface> {
+        self.shown_surfaces().1
+    }
+
+    /// The way to the first light it has shown, and its colour.
+    pub fn sun(&self) -> Option<(Vec3, Vec3)> {
+        let shown = self.shown_surfaces().0;
+        let &(at, color) = self.model.suns.iter().find(|s| shown.get(s.0) == Some(&true))?;
+        let [x, y, z] = self.world()[at].vector([0.0, 0.0, -1.0]);
+        let l = (x * x + y * y + z * z).sqrt();
+        Some(([x / l, y / l, z / l], color))
+    }
+
+    /// Which objects are shown, and the surfaces of those.
+    fn shown_surfaces(&self) -> (Vec<bool>, Vec<Surface>) {
         let mut out = Vec::new();
         if !self.active {
-            return out;
+            return (Vec::new(), out);
         }
         let mut shown = vec![false; self.model.nodes.len()];
         for (i, n) in self.model.nodes.iter().enumerate() {
@@ -663,7 +697,7 @@ impl ModelInstance {
                 out.push(Surface { node: i, mesh: r.mesh, sub_mesh, material });
             }
         }
-        out
+        (shown, out)
     }
 }
 

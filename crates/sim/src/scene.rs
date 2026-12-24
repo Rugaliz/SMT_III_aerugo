@@ -928,6 +928,8 @@ pub struct SceneState {
     effect_rng: Rng,
     pub effect_meshes: Vec<EffectMesh>,
     pub effect_models: Vec<EffectModel>,
+    /// An effect asked for the stage's light to swing round.
+    pub light_swings: bool,
     /// The game's default random numbers (seeded from the clock at start) and the screen shake they move.
     pub random: Rng,
     pub quake: Quake,
@@ -2238,6 +2240,7 @@ impl SceneState {
                 );
             }
         }
+        self.light_swings |= screen.swing;
         self.effects.overlay(&screen);
     }
 }

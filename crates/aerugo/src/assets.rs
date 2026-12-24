@@ -10,6 +10,10 @@ use anyhow::{Context, Result, bail};
 
 /// The game's scene and the files its objects refer to.
 const SCENE: &str = "level1";
+/// The file with the plain shapes the engine brings along.
+const ENGINE_MESHES: &str = "unity default resources";
+/// What surrounds the scene, baked into it, among its objects.
+const SURROUNDINGS: i64 = 1;
 const SCENE_FILES: [&str; 3] = [SCENE, "sharedassets1.assets", "globalgamemanagers.assets"];
 
 #[derive(Debug)]
@@ -51,6 +55,13 @@ impl Assets {
     /// The bundle holding serialized file `file`, and the file's index in it: one that is open, or one that those
     /// refer to.
     pub fn bundle_of(&mut self, file: &str) -> Option<(String, usize)> {
+        if file == ENGINE_MESHES && !self.bundles.contains_key(file) {
+            let dir = self.game.join("smt3hd_Data/Resources");
+            match self.bundle("common").and_then(|trees| Archive::loose(&dir, &[ENGINE_MESHES], trees)) {
+                Ok(ar) => drop(self.bundles.insert(file.to_string(), Rc::new(ar))),
+                Err(e) => log::warn!("{file}: {e:#}"),
+            }
+        }
         let node = |ar: &Archive| ar.bundle.nodes.iter().position(|n| n.path == file);
         if let Some(found) = self.bundles.iter().find_map(|(name, ar)| Some((name.clone(), node(ar)?))) {
             return Some(found);
@@ -112,14 +123,24 @@ impl Assets {
         self.game.join(format!("dlc/{n}")).is_dir()
     }
 
-    /// The object at `path` of the game's scene (its parents' names first, from the canvas on).
-    pub fn scene_prefab(&mut self, path: &[&str]) -> Result<Prefab> {
+    fn scene(&mut self) -> Result<Rc<Archive>> {
         if !self.bundles.contains_key(SCENE) {
             let dir = self.game.join("smt3hd_Data");
             let ar = Archive::loose(&dir, &SCENE_FILES, self.bundle("common")?).context("scene")?;
             self.bundles.insert(SCENE.to_string(), Rc::new(ar));
         }
-        Prefab::load_scene_object(&self.bundles[SCENE], SCENE, 0, path)
+        Ok(self.bundles[SCENE].clone())
+    }
+
+    /// The cube of what surrounds the game's scene.
+    pub fn surroundings(&mut self) -> Result<aerugo_unity::Texture2D> {
+        self.scene()?.texture2d(aerugo_unity::ObjRef { node: 0, path_id: SURROUNDINGS })
+    }
+
+    /// The object at `path` of the game's scene (its parents' names first, from the canvas on).
+    pub fn scene_prefab(&mut self, path: &[&str]) -> Result<Prefab> {
+        let scene = self.scene()?;
+        Prefab::load_scene_object(&scene, SCENE, 0, path)
     }
 
     /// The prefab `name` in folder `dir` of bundle `bundle`.

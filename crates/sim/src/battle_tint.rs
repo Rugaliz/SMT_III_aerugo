@@ -1,6 +1,7 @@
 //! The stage's tint while a battle starts and while a skill plays: the scene light turned and dimmed toward a colour of the stage's own, and
 //! the sky filter faded down; both brought back once the enemies are in.
 
+use crate::effects::turn_about;
 use crate::scene::SceneState;
 use crate::skill_tints::SKILL_TINTS;
 
@@ -10,6 +11,11 @@ const TINT_DIR: [f32; 3] = [-0.73, 1.55, 0.24];
 const TINT_SHARE: [f32; 3] = [0.468_75, 0.468_75, 0.546_875];
 const TINT_SKY: i32 = 0x40;
 const UNTINT_SKY: i32 = 0x80;
+/// The light's swing: the direction it starts from, the axis, and how far it turns in how many ticks.
+const SWING_FROM: [f32; 3] = [1.41, -0.89, 0.48];
+const SWING_AXIS: [f32; 3] = [1.0, 0.0, 0.0];
+const SWING: f32 = 3.926_991;
+const SWING_TICKS: i32 = 14;
 /// Ticks the light colour and the sky alpha take to change.
 const CHANGE: i32 = 12;
 
@@ -71,6 +77,8 @@ pub struct Tint {
     saved: ([f32; 3], [f32; 3], [f32; 3]),
     blend: Option<Blend>,
     sky: Option<Ramp>,
+    /// Ticks the light has swung for.
+    swing: Option<i32>,
 }
 
 impl Tint {
@@ -88,6 +96,7 @@ impl Tint {
             self.color = std::array::from_fn(|i| c[i] * share[i]);
             self.step = if self.step == 0 { 1 } else { 2 };
         }
+        self.swing = None;
     }
 
     /// The enemies are in, or the skill is over: bring the light back.
@@ -103,7 +112,18 @@ impl Tint {
             self.saved = (scene.light_dir.now, scene.light_color.now, scene.ambient.now);
             self.step = 2;
         }
+        if std::mem::take(&mut scene.light_swings) {
+            scene.set_light_dir(0, SWING_FROM);
+            self.swing = Some(0);
+        }
         match self.step {
+            3 => {
+                if let Some(t) = self.swing.filter(|&t| t <= SWING_TICKS) {
+                    let turn = SWING / SWING_TICKS as f32;
+                    scene.set_light_dir(0, turn_about(-turn, SWING_AXIS, scene.light_dir.now));
+                    self.swing = Some(t + 1);
+                }
+            }
             2 => {
                 self.link(scene, self.color, self.color);
                 scene.set_light_dir(0, TINT_DIR);

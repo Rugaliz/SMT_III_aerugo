@@ -95,6 +95,8 @@ pub struct SceneScreen {
     /// The sky filter rows loaded last.
     /// The sky filters' colours, read once.
     sky: Option<Vec<FilterColors>>,
+    /// What surrounds the scene has been given to the renderer.
+    surrounded: bool,
     /// The models of effects, by effect and part (None: not to be had).
     effect_models: HashMap<(u32, usize), Option<ModelInstance>>,
     /// Field of view of the last two ticks, and the camera they are of.
@@ -154,6 +156,7 @@ impl SceneScreen {
             ripple_wave: None,
             pictures: HashMap::new(),
             sky: None,
+            surrounded: false,
             effect_models: HashMap::new(),
             fovy: [0.0; 2],
             fovy_camera: String::new(),
@@ -204,7 +207,9 @@ impl SceneScreen {
                     .load(EFFECT_MODELS, "", &e.prefab)
                     .inspect_err(|err| log::error!("effect model {}: {err:#}", e.prefab))
                     .ok();
-                let other = |m: &ModelInstance| m.materials.iter().any(|m| m.float("_ModeOp").is_none());
+                let other = |m: &ModelInstance| {
+                    m.materials.iter().any(|m| m.float("_ModeOp").is_none() && !is_shiny(m))
+                };
                 if m.as_ref().is_some_and(other) {
                     log::warn!("effect model {}: a surface's shader is not ported", e.prefab);
                 }
@@ -372,6 +377,13 @@ impl SceneScreen {
         frame.shadow_view_proj = shadow.map(|s| s.1.c);
         let view_proj = proj.mul(&view);
         let camera_rot = turn(camera.rot);
+        if !self.surrounded && !scene.effect_models.is_empty() {
+            self.surrounded = true;
+            let cube = self.assets.borrow_mut().surroundings().and_then(|c| gfx.set_surroundings(&c));
+            if let Err(e) = cube {
+                log::warn!("the scene's surroundings: {e:#}");
+            }
+        }
         let mut b = Builder {
             frame,
             order: Vec::new(),
@@ -427,11 +439,13 @@ impl SceneScreen {
                 if let Some(o) = u.light {
                     (l.color, l.dir, l.ambient, l.ramp) = (o.color, o.dir, o.ambient, o.ramp);
                 }
-                let look = UnitLook { transparency: u.transparency, color: u.color, tint: None };
+                let look = UnitLook { transparency: u.transparency, color: u.color, ..UnitLook::default() };
                 self.add_model(gfx, &mut b, &mut m.instance, l, look, Some(m.flip_ticks));
             }
             self.units.insert(u.id, m);
         }
+        // The light the models bring along, for their shiny surfaces.
+        let sun = scene.effect_models.iter().find_map(|e| self.effect_models.get(&e.key)?.as_ref()?.sun());
         for e in &scene.effect_models {
             let Some(Some(mut m)) = self.effect_models.remove(&e.key) else { continue };
             let l =
@@ -439,7 +453,7 @@ impl SceneScreen {
             let [r, g, blue, a] = e.color.to_le_bytes().map(|c| f32::from(c) / BYTE_ONE);
             let a = Some(a).filter(|&a| a < 1.0);
             let tint = Some([r, g, blue]).filter(|&t| t != [1.0; 3]);
-            let look = UnitLook { transparency: a, tint, ..UnitLook::default() };
+            let look = UnitLook { transparency: a, tint, sun, ..UnitLook::default() };
             self.add_model(gfx, &mut b, &mut m, l, look, None);
             self.effect_models.insert(e.key, Some(m));
         }
@@ -562,7 +576,8 @@ impl SceneScreen {
             let material = &m.materials[s.material];
             let float = |n: &str, d: f32| material.float(n).unwrap_or(d);
             // Effects' models: surfaces of other shaders are not ported (told when it loads).
-            if light.effect && material.float("_ModeOp").is_none() {
+            let shiny = light.effect && is_shiny(material);
+            if light.effect && !shiny && material.float("_ModeOp").is_none() {
                 continue;
             }
             let mut state = SurfaceState {
@@ -582,8 +597,9 @@ impl SceneScreen {
                     _ => BLENDED_QUEUE,
                 };
             }
-            let mut params = params(material, light, b);
-            if let Some(tint) = look.tint {
+            let mut params =
+                if shiny { shiny_params(material, look.sun, b) } else { params(material, light, b) };
+            if let Some(tint) = look.tint.filter(|_| !shiny) {
                 params.adjust[1..].copy_from_slice(&tint);
             }
             if let Some(m) = b.over.filter(|_| over) {
@@ -595,7 +611,7 @@ impl SceneScreen {
                 params.all = [r, g, b, 1.0];
                 params.main_color[3] = 0.0;
             }
-            if let Some(a) = look.transparency {
+            if let Some(a) = look.transparency.filter(|_| !shiny) {
                 if state.src != 5 {
                     (state.op, state.src, state.dst, state.depth_write) = (0, 5, 10, true);
                     queue = BLENDED_QUEUE;
@@ -726,6 +742,8 @@ impl SceneScreen {
 /// The bundle with the models of effects, the shader's mode for them, and the queues of those that add and take away.
 const EFFECT_MODELS: &str = "sobed_pb";
 const EFFECT_MODEL: f32 = 6.0;
+/// The shader's mode for shiny surfaces.
+const SHINY: f32 = 7.0;
 const ADDED_QUEUE: i32 = 3100;
 const TAKEN_QUEUE: i32 = 3200;
 
@@ -995,6 +1013,51 @@ fn centre(m: &ModelInstance, pos: [f32; 3]) -> [f32; 3] {
     [x * UNIT, -y * UNIT, z * UNIT]
 }
 
+/// The scene's light all round, baked: nine terms each for red, green and blue.
+#[rustfmt::skip]
+const ALL_ROUND: [[f32; 9]; 3] = [
+    [0.114_802_23, 0.006_147_425_6, -0.010_436_032, 1.390_113_5e-6, 7.098_735e-7,
+        -0.001_517_477, 0.012_213_718, -9.174_177e-6, 0.017_304_745],
+    [0.119_767_89, 0.037_203_915, -0.018_356_67, 3.260_893_2e-6, 1.565_806_1e-6,
+        -0.003_281_879_2, 0.014_490_275, -1.100_759_1e-5, 0.019_398_259],
+    [0.105_756_84, 0.063_890_71, -0.024_779_387, 5.957_519_5e-6, 2.940_916e-6,
+        -0.006_766_433, 0.012_178_227, -8.383_577e-6, 0.013_148_044],
+];
+
+/// Whether a surface mirrors its surroundings (no blend mode of the game's own shaders, but a gloss).
+fn is_shiny(m: &Material) -> bool {
+    m.float("_ModeOp").is_none() && m.float("_Glossiness").is_some()
+}
+
+/// The parameters of a shiny surface.
+fn shiny_params(m: &Material, sun: Option<([f32; 3], [f32; 3])>, b: &Builder) -> SurfaceParams {
+    let f = |n: &str, d: f32| m.float(n).unwrap_or(d);
+    let (way, color) = sun.unwrap_or_default();
+    // Its picture's alpha counts where the material says so.
+    let by_alpha = f("_SmoothnessTextureChannel", 0.0) != 0.0;
+    let gloss = f(if by_alpha { "_GlossMapScale" } else { "_Glossiness" }, 0.0);
+    let first = |c: &[f32; 9]| [c[3], c[1], c[2], c[0] - c[6]];
+    let second = |c: &[f32; 9]| [c[4], c[5], c[6] * 3.0, c[7]];
+    let [r, g, blue] = &ALL_ROUND;
+    SurfaceParams {
+        view_proj: b.view_proj.c,
+        view_z: [b.view.c[0][2], b.view.c[1][2], b.view.c[2][2], b.view.c[3][2]],
+        camera_pos: vec4(b.camera, 1.0),
+        light_vector: vec4(way, 0.0),
+        light_color: vec4(color, 1.0),
+        main_color: m.color("_Color").unwrap_or([1.0; 4]),
+        main_st: m.textures.get("_MainTex").map_or([1.0, 1.0, 0.0, 0.0], |t| t.1),
+        mode: [SHINY, 0.0, 0.0, 0.0],
+        adjust: [f("_Metallic", 0.0), gloss, f32::from(u8::from(by_alpha)), 0.0],
+        alpha: [f("_BlendPower", 100.0), 1.0, 0.0, 0.0],
+        shadow_view_proj: [first(r), first(g), first(blue), second(r)],
+        shadow: second(g),
+        shadow_clip: second(blue),
+        ramp: [r[8], g[8], blue[8], 0.0],
+        ..Default::default()
+    }
+}
+
 /// A material's shader parameters in this light.
 fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
     let f = |n: &str, d: f32| m.float(n).unwrap_or(d);
@@ -1092,6 +1155,8 @@ struct UnitLook {
     color: Option<[f32; 3]>,
     /// What its materials' colors are multiplied by, in place of their own.
     tint: Option<[f32; 3]>,
+    /// The way to the light of its shiny surfaces, and its colour.
+    sun: Option<([f32; 3], [f32; 3])>,
 }
 
 /// Where a shadow is cast from.

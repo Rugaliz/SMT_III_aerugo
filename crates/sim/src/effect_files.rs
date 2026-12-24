@@ -298,21 +298,9 @@ pub struct ArcParams {
     pub color_edge: u32,
 }
 
-/// A lightning sphere: how long it lasts, fades in and out, and its radius from start to end.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct SphereParams {
-    pub life: i32,
-    pub fade_in: i32,
-    pub fade_out: i32,
-    pub radius_start: i32,
-    pub radius_end: i32,
-    pub arcs: ArcParams,
-}
-
-impl SphereParams {
-    pub fn parse(d: &[u8], o: usize) -> Result<Self> {
-        let a = o + 20;
-        let arcs = ArcParams {
+impl ArcParams {
+    pub fn parse(d: &[u8], a: usize) -> Result<Self> {
+        Ok(Self {
             pos: [f32_at(d, a)?, f32_at(d, a + 4)?, f32_at(d, a + 8)?, f32_at(d, a + 12)?],
             blend: u32_at(d, a + 16)?,
             number: u32_at(d, a + 20)?,
@@ -329,7 +317,25 @@ impl SphereParams {
             color_border: u32_at(d, a + 64)?,
             width_edge: f32_at(d, a + 68)?,
             color_edge: u32_at(d, a + 72)?,
-        };
+        })
+    }
+}
+
+/// A lightning sphere: how long it lasts, fades in and out, and its radius from start to end.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SphereParams {
+    pub life: i32,
+    pub fade_in: i32,
+    pub fade_out: i32,
+    pub radius_start: i32,
+    pub radius_end: i32,
+    pub arcs: ArcParams,
+}
+
+impl SphereParams {
+    pub fn parse(d: &[u8], o: usize) -> Result<Self> {
+        let a = o + 20;
+        let arcs = ArcParams::parse(d, a)?;
         Ok(Self {
             life: i32_at(d, o)?,
             fade_in: i32_at(d, o + 4)?,

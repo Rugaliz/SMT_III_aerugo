@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use aerugo_unity::Texture2D;
+use aerugo_unity::{Texture2D, TextureFormat};
 use anyhow::{Context, Result};
 use ash::vk;
 use gpu_allocator::MemoryLocation;
@@ -288,7 +288,7 @@ impl SetPools {
     fn add(&mut self, d: &ash::Device) -> Result<()> {
         let sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(MAX_SETS * 4)];
+            .descriptor_count(MAX_SETS * 5)];
         let info = vk::DescriptorPoolCreateInfo::default().max_sets(MAX_SETS).pool_sizes(&sizes);
         // SAFETY: the device is valid; the pool is destroyed with the scene renderer.
         self.pools.push(unsafe { d.create_descriptor_pool(&info, None)? });
@@ -358,6 +358,8 @@ pub(crate) struct SceneRenderer {
     shadow: Option<Target>,
     shadow_pipelines: HashMap<(bool, bool), vk::Pipeline>,
     white: TextureId,
+    /// A cube of what surrounds shiny surfaces.
+    surroundings: TextureId,
 }
 
 /// Samplers made for scene textures.
@@ -435,7 +437,7 @@ impl Gfx {
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&ubo),
                 None,
             )?;
-            let tex = [0u32, 1, 2, 3].map(|b| {
+            let tex = [0u32, 1, 2, 3, 4].map(|b| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(b)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
@@ -528,8 +530,21 @@ impl Gfx {
                 shadow: None,
                 shadow_pipelines: HashMap::new(),
                 white,
+                surroundings: white,
             });
         }
+        // Until there are some: black.
+        let black = Texture2D {
+            name: "surroundings".into(),
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba32,
+            mip_count: 1,
+            wrap: [1; 2],
+            point: false,
+            data: [0, 0, 0, 255].repeat(6),
+        };
+        self.set_surroundings(&black)?;
         let extent = vk::Extent2D { width: SHADOW_SIZE, height: SHADOW_SIZE };
         let shadow = self.create_target(SHADOW, extent, "shadows")?;
         self.scene.as_mut().context("scene renderer")?.shadow = Some(shadow);
@@ -1059,6 +1074,14 @@ impl Gfx {
         Ok(())
     }
 
+    /// What shiny surfaces mirror: a cube's six faces, one after another with their levels.
+    pub fn set_surroundings(&mut self, faces: &Texture2D) -> Result<()> {
+        let sampler = self.scene.as_ref().context("scene renderer")?.sampler;
+        let id = self.upload_layers(faces, sampler, faces.mip_count, 6)?;
+        self.scene.as_mut().context("scene renderer")?.surroundings = id;
+        Ok(())
+    }
+
     fn texture_set(&self, sources: [Source; 3]) -> Result<vk::DescriptorSet> {
         let s = self.scene.as_ref().context("scene renderer")?;
         let image = |src: Source| match src {
@@ -1077,7 +1100,7 @@ impl Gfx {
         };
         let shadow = s.shadow.as_ref().map_or(Source::None, |t| Source::View(t.view));
         let [a, b, c] = sources;
-        let infos = [a, b, c, shadow].map(|s| [image(s)]);
+        let infos = [a, b, c, shadow, Source::Texture(s.surroundings)].map(|s| [image(s)]);
         // SAFETY: the set comes from this frame's pool, reset after its fence signalled.
         unsafe {
             let set = s.frames[self.frame].pools.borrow_mut().take(&self.device, s.tex_layout)?;

@@ -3,14 +3,14 @@
 
 use std::collections::HashSet;
 
-use crate::bolt_table::BOLTS;
+use crate::bolt_table::{BOLTS, SPHERES};
 use crate::effect_files::{
     ArcParams, EffectFile, EffectPart, MODELS, PARTICLE_PART, PartPlace, Procedure, SphereParams,
     block_number, empty_file,
 };
 use crate::effect_screens::{Eye, Overlay, ScreenPart, is_screen};
 use crate::flash::{self, Fades, FlashShape, fade_rate};
-use crate::particles::{FrameBillboard, ParticleEffect, Picture, SpriteBatch};
+use crate::particles::{FrameBillboard, ParticleEffect, Picture, SpriteBatch, spread};
 use crate::rng::Rng;
 use crate::whirl::{GROWING_WHIRLWIND, OPENING_RING, OpeningRing, WHIRL_SPHERE, WHIRLWIND, Whirl};
 
@@ -271,6 +271,12 @@ impl Arcs {
         }
     }
 
+    /// Arcs of one band and one colour.
+    fn thin(p: ArcParams, alpha: f32) -> Self {
+        let c = p.color_border;
+        Self::new(ArcParams { width_edge: 0.0, color_center: c, color_edge: c, ..p }, alpha)
+    }
+
     fn set_scale(&mut self, s: f32) {
         (self.p.width, self.p.height) = (s * self.width, s * self.height);
     }
@@ -438,6 +444,27 @@ pub(crate) struct BoltParams {
     pub width_edge: f32,
     /// Edge, border, centre.
     pub colors: [u32; 3],
+}
+
+impl BoltParams {
+    fn parse(d: &[u8], at: usize) -> Option<Self> {
+        let u = |k: usize| Some(u32::from_le_bytes(d.get(at + 4 * k..at + 4 * k + 4)?.try_into().ok()?));
+        let f = |k: usize| u(k).map(f32::from_bits);
+        Some(Self {
+            ends: [[f(0)?, f(1)?, f(2)?], [f(4)?, f(5)?, f(6)?]],
+            blend: u(8)?,
+            number: u(9)?,
+            life: u(10)?,
+            refraction: f(11)?,
+            interval: (u(12)? as i32).max(1),
+            refresh: (u(13)? as i32).max(1),
+            split: u(14)? as u16,
+            // (The middle's width is not used.)
+            width_border: f(17)?,
+            width_edge: f(19)?,
+            colors: [u(20)?, u(18)?, u(16)?],
+        })
+    }
 }
 
 /// A bolt's random turn per step (radians), and the share of the refraction a new bend can lose.
@@ -916,6 +943,13 @@ enum Shape {
     Model(ModelPart),
     Whirl(Box<Whirl>),
     Opening(OpeningRing),
+    /// A lightning sphere of a set size.
+    Arcs(Arcs),
+    Wedges(Wedges),
+    Fires(Box<Fires>),
+    Radiating(Box<Radiating>),
+    /// Swings the stage's light, once.
+    LightSwing(bool),
 }
 
 /// A model an effect shows: which of the effect's, its file once known, and its size.
@@ -937,6 +971,368 @@ pub struct EffectModel {
     pub scale: f32,
     /// Red, green, blue, alpha in a little-endian word; 128 leaves the model as it is.
     pub color: u32,
+}
+
+/// What a part is drawn with: the random numbers, the way the camera looks, and where what it draws goes.
+struct Canvas<'a> {
+    rng: &'a mut Rng,
+    order: &'a mut Rng,
+    view: V3,
+    out: &'a mut Vec<EffectMesh>,
+    sprites: &'a mut Vec<SpriteBatch>,
+    eye: &'a Eye,
+    screen: &'a mut Overlay,
+    models: &'a mut Vec<EffectModel>,
+}
+
+impl Shape {
+    /// One tick, as part `n` of its effect.
+    fn draw(&mut self, (at, turned): (V3, [f32; 4]), color: u32, n: usize, c: &mut Canvas) {
+        match self {
+            Shape::Sphere(s) => {
+                s.pos = at;
+                s.color = color;
+                c.out.extend(s.draw(c.rng, c.view));
+            }
+            Shape::Arcs(a) => {
+                a.p.pos[..3].copy_from_slice(&at);
+                a.color = color;
+                c.out.extend(a.draw(c.rng, c.view));
+            }
+            Shape::Wedges(w) => {
+                (w.pos, w.color) = (at, color);
+                c.out.extend(w.draw(c.view));
+            }
+            Shape::Flash(f) => {
+                f.pos = at;
+                f.color = color;
+                c.out.extend(f.draw(c.rng, c.view));
+            }
+            Shape::Bolts(b) => {
+                b.set_position(at);
+                b.color = color;
+                c.out.extend(b.draw(c.rng, c.view));
+            }
+            Shape::Particles(p) => {
+                p.place(at, turned);
+                p.set_color(color);
+                c.sprites.extend(p.draw((&mut *c.rng, &mut *c.order), c.view, c.out));
+            }
+            Shape::Picture(b) => {
+                b.color = color;
+                c.sprites.extend(b.draw(at));
+            }
+            Shape::Model(m) => c.models.extend(m.prefab.clone().map(|prefab| EffectModel {
+                key: (0, n),
+                prefab,
+                pos: at,
+                rot: turned,
+                scale: m.scale,
+                color,
+            })),
+            Shape::Screen(s) => s.draw(color, at, c.eye, c.screen),
+            Shape::Whirl(w) => {
+                (w.pos, w.rot, w.color) = (at, turned, color);
+                c.out.extend(w.draw(c.rng));
+            }
+            Shape::Opening(r) => {
+                (r.pos, r.rot, r.color) = (at, turned, color);
+                c.out.extend(r.draw());
+            }
+            Shape::Ring(r) => {
+                (r.pos, r.color) = (at, color);
+                c.out.extend(r.draw(c.view));
+            }
+            Shape::Fires(f) => f.draw(at, turned, color, n, c),
+            Shape::Radiating(r) => r.draw(at, turned, color, n, c),
+            Shape::LightSwing(done) => c.screen.swing |= !std::mem::replace(done, true),
+        }
+    }
+
+    /// Make it `s` times as large.
+    fn set_scale(&mut self, s: f32) {
+        match self {
+            Shape::Sphere(x) => x.scale = s,
+            Shape::Arcs(x) => x.set_scale(s),
+            Shape::Flash(x) => x.scale = s,
+            Shape::Particles(x) => x.scale_by(s),
+            Shape::Ring(x) => x.scale = s,
+            Shape::Wedges(x) => x.scale = s,
+            Shape::Picture(x) => x.scale = s,
+            Shape::Model(x) => x.scale = s,
+            Shape::Whirl(x) => x.scale = s,
+            Shape::Opening(x) => x.scale = s,
+            Shape::Radiating(x) => x.scale = s,
+            Shape::Bolts(_) | Shape::Screen(_) | Shape::Fires(_) | Shape::LightSwing(_) => {}
+        }
+    }
+
+    /// Give it its own pictures, by number.
+    fn set_pictures(&mut self, file: &dyn Fn(u32) -> Picture) {
+        match self {
+            Shape::Particles(e) => {
+                if let Some(n) = e.own_picture() {
+                    e.set_picture(file(n));
+                }
+            }
+            Shape::Whirl(w) => {
+                if let Some(n) = w.own_picture() {
+                    w.set_picture(file(n));
+                }
+            }
+            Shape::Picture(b) => b.set_pictures((0..b.picture_count()).map(file).collect()),
+            Shape::Fires(f) => f.balls.iter_mut().flatten().for_each(|s| s.set_pictures(file)),
+            Shape::Radiating(r) => {
+                r.rays.iter_mut().flat_map(|r| &mut r.feet).for_each(|s| s.set_pictures(file))
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Fireballs one after another, each of parts that start one after another, set out across the view.
+#[derive(Clone, Debug, PartialEq)]
+struct Fires {
+    offsets: [[f32; 2]; 3],
+    starts: [i32; 3],
+    times: [i32; 7],
+    balls: [Vec<Shape>; 3],
+    frame: i32,
+}
+
+impl Fires {
+    fn parse(
+        d: &[u8],
+        at: usize,
+        records: &[[u32; 3]],
+        rng: &mut Rng,
+        unported: &mut HashSet<u32>,
+    ) -> Option<Self> {
+        let p = at + records.first()?[1] as usize + 16;
+        let word = |k: usize| Some(u32::from_le_bytes(d.get(p + 4 * k..p + 4 * k + 4)?.try_into().ok()?));
+        let mut ball = Vec::new();
+        for r in records.get(1..8)? {
+            let part = EffectPart { kind: PARTICLE_PART, offset: at as u32 + r[1], ..EffectPart::default() };
+            ball.push(shape(d, &part, 0.0, rng, unported)?);
+        }
+        let mut f = Self {
+            offsets: [[0.0; 2]; 3],
+            starts: [0; 3],
+            times: [0; 7],
+            balls: [ball.clone(), ball.clone(), ball],
+            frame: 0,
+        };
+        for n in 0..3 {
+            f.offsets[n] = [f32::from_bits(word(2 * n)?), f32::from_bits(word(2 * n + 1)?)];
+            f.starts[n] = word(6 + n)? as i32;
+        }
+        for n in 0..7 {
+            f.times[n] = word(9 + n)? as i32;
+        }
+        Some(f)
+    }
+
+    fn draw(&mut self, at: V3, turned: [f32; 4], color: u32, n: usize, c: &mut Canvas) {
+        // Across the view and down it.
+        let ahead = normalized(c.view);
+        let across = normalized(cross([0.0, 1.0, 0.0], ahead));
+        let down = cross(ahead, across);
+        for (k, ball) in self.balls.iter_mut().enumerate() {
+            let [x, y] = self.offsets[k];
+            let at = add(at, add(scaled(across, x), scaled(down, y)));
+            for (part, time) in ball.iter_mut().zip(self.times) {
+                if self.starts[k] + time <= self.frame {
+                    part.draw((at, turned), color, n, c);
+                }
+            }
+        }
+        self.frame += 1;
+    }
+}
+
+/// One of the bolts that stand in a circle: its age, how far out and which way it stands, and what plays at its foot.
+#[derive(Clone, Debug, PartialEq)]
+struct Ray {
+    bolts: Bolts,
+    feet: Vec<Shape>,
+    frame: i32,
+    reach: f32,
+    growth: f32,
+    angle: f32,
+    turn: f32,
+}
+
+/// Bolts from a circle on the ground up and outward, turning about its middle.
+#[derive(Clone, Debug, PartialEq)]
+struct Radiating {
+    repeat: bool,
+    life: i32,
+    wait: i32,
+    fades: Fades,
+    /// How far out they stand at first and in the end, and how much of each is random; how fast they turn, how that
+    /// changes, and how much of it is random.
+    reach: [f32; 4],
+    turn: [f32; 3],
+    lean: [f32; 2],
+    height: f32,
+    rays: Vec<Ray>,
+    scale: f32,
+}
+
+impl Radiating {
+    fn parse(
+        d: &[u8],
+        at: usize,
+        records: &[[u32; 3]],
+        rng: &mut Rng,
+        unported: &mut HashSet<u32>,
+    ) -> Option<Self> {
+        let p = at + records.first()?[1] as usize;
+        let u = |o: usize| Some(u32::from_le_bytes(d.get(p + o..p + o + 4)?.try_into().ok()?));
+        let i = |o: usize| u(o).map(|v| v as i32);
+        let f = |o: usize| u(o).map(f32::from_bits);
+        let bolt = BoltParams::parse(d, p + 0x90)?;
+        let mut feet = Vec::new();
+        for (k, r) in records.get(1..5)?.iter().enumerate().filter(|(k, _)| d.get(p + 0x8C + k) != Some(&0)) {
+            let kind = if k < 2 { PARTICLE_PART } else { PROCEDURE_PARTS[1] };
+            let part = EffectPart { kind, offset: at as u32 + r[1], ..EffectPart::default() };
+            feet.extend(shape(d, &part, 0.0, rng, unported));
+        }
+        let number = u(0x58)?;
+        let rays = (0..number).map(|_| Ray {
+            bolts: Bolts::new(bolt, 0.0, rng),
+            feet: feet.clone(),
+            frame: 0,
+            reach: 0.0,
+            growth: 0.0,
+            angle: 0.0,
+            turn: 0.0,
+        });
+        Some(Self {
+            rays: rays.collect(),
+            repeat: *d.get(p + 0x50)? != 0,
+            life: i(0x54)?,
+            wait: i(0x5C)?,
+            fades: Fades { fade_in: i(0x60)?, fade_out: i(0x64)? },
+            reach: [f(0x68)?, f(0x6C)?, f(0x70)?, f(0x74)?],
+            turn: [f(0x78)?, f(0x7C)?, f(0x80)?],
+            lean: [f(0x84)?, f(0x88)?],
+            height: bolt.ends[0][1],
+            scale: 1.0,
+        })
+    }
+
+    fn draw(&mut self, at: V3, turned: [f32; 4], color: u32, n: usize, c: &mut Canvas) {
+        if self.life == 0 {
+            return;
+        }
+        let number = self.rays.len() as f32;
+        for (k, r) in self.rays.iter_mut().enumerate() {
+            if self.life < r.frame {
+                continue;
+            }
+            if r.frame == 0 {
+                if 0 < self.wait {
+                    r.frame = -((c.rng.next_u32() % self.wait as u32) as i32);
+                }
+                let [from, to, from_random, to_random] = self.reach;
+                r.reach = spread(c.rng, from_random) * from * self.scale;
+                r.growth = (spread(c.rng, to_random) * to * self.scale - r.reach) / self.life as f32;
+                r.angle = FULL_TURN / number * k as f32;
+                r.turn = spread(c.rng, self.turn[2]) * self.turn[0];
+            }
+            let t = r.frame;
+            if 0 <= t {
+                let (x, z) = (cos(r.angle), sin(r.angle));
+                let foot = add(at, [r.reach * x, 0.0, r.reach * z]);
+                r.reach += r.growth;
+                r.angle += r.turn;
+                r.turn *= self.turn[1];
+                let lean = t as f32 / self.life as f32 * (self.lean[1] - self.lean[0]) + self.lean[0];
+                let way = normalized([lean * x, 1.0 - lean.abs(), lean * z]);
+                r.bolts.ends = [add(foot, scaled(way, self.height)), foot];
+                let color = color_blend(color & 0xFF_FFFF, color, fade_rate(t, self.life, self.fades));
+                r.bolts.color = color;
+                c.out.extend(r.bolts.draw(c.rng, c.view));
+                for s in &mut r.feet {
+                    s.draw((foot, turned), color, n, c);
+                }
+            }
+            r.frame = if self.repeat && self.life <= r.frame { 0 } else { r.frame + 1 };
+        }
+    }
+}
+
+/// Wedges side by side about the view that grow by themselves, clear at the rim.
+#[derive(Clone, Debug, PartialEq)]
+struct Wedges {
+    number: u32,
+    repeat: bool,
+    life: i32,
+    fades: Fades,
+    colors: [u32; 2],
+    /// The reach at first, what it grows by, and what that is multiplied by each tick.
+    grow: [f32; 3],
+    blend: u32,
+    now: [f32; 2],
+    frame: i32,
+    pos: V3,
+    color: u32,
+    scale: f32,
+}
+
+impl Wedges {
+    fn parse(d: &[u8], at: usize) -> Option<Self> {
+        let u = |o: usize| Some(u32::from_le_bytes(d.get(at + o..at + o + 4)?.try_into().ok()?));
+        let i = |o: usize| u(o).map(|v| v as i32);
+        let f = |o: usize| u(o).map(f32::from_bits);
+        Some(Self {
+            number: u(0x10)?,
+            repeat: *d.get(at + 0x14)? != 0,
+            life: i(0x18)?,
+            fades: Fades { fade_in: i(0x1C)?, fade_out: i(0x20)? },
+            colors: [u(0x24)?, u(0x28)?],
+            grow: [f(0x2C)?, f(0x30)?, f(0x34)?],
+            blend: u(0x38)?,
+            now: [0.0; 2],
+            frame: 0,
+            pos: [0.0; 3],
+            color: COLOR,
+            scale: 1.0,
+        })
+    }
+
+    fn draw(&mut self, view: V3) -> Option<EffectMesh> {
+        let t = self.frame;
+        if self.life < t {
+            return None;
+        }
+        self.frame = if t == self.life && self.repeat { 0 } else { t + 1 };
+        if t == 0 {
+            self.now = [self.grow[0], self.grow[1]];
+            return None;
+        }
+        self.now = [self.now[0] + self.now[1], self.now[1] * self.grow[2]];
+        let shown = color_multiply(color_blend(0, COLOR, fade_rate(t, self.life, self.fades)), self.color);
+        let [middle, rim] = self.colors;
+        let (middle, rim) =
+            (color_multiply(middle | 0xFF00_0000, shown), color_multiply(rim & 0xFF_FFFF, shown));
+        let rgba = |c: u32| {
+            let c = channels(c);
+            [c[0] / 255.0, c[1] / 255.0, c[2] / 255.0, c[3] / 128.0]
+        };
+        let view = normalized(view);
+        let way = normalized(cross([0.0, 1.0, 0.0], view));
+        let step = FULL_TURN / self.number as f32;
+        let mut m = EffectMesh { material: self.blend as u16, ..EffectMesh::default() };
+        for k in 0..self.number {
+            let edge = |a: f32| add(self.pos, scaled(turn_about(a, view, way), self.now[0] * self.scale));
+            m.positions.extend([edge(k as f32 * step), edge(k as f32 * step + step), self.pos]);
+            m.colors.extend([rgba(rim), rgba(rim), rgba(middle)]);
+            m.indices.extend([3 * k, 3 * k + 1, 3 * k + 2]);
+        }
+        Some(m)
+    }
 }
 
 /// One part of an effect.
@@ -1038,17 +1434,8 @@ impl Effect {
 
     fn stand_on(&mut self, stand: Stand) {
         for p in self.parts.iter_mut().filter(|p| self.scaled && matches!(p.place.target, 0 | 4)) {
-            let s = stand.scale;
-            match &mut p.shape {
-                Some(Shape::Sphere(x)) => x.scale = s,
-                Some(Shape::Flash(x)) => x.scale = s,
-                Some(Shape::Particles(x)) => x.scale_by(s),
-                Some(Shape::Ring(x)) => x.scale = s,
-                Some(Shape::Picture(x)) => x.scale = s,
-                Some(Shape::Model(x)) => x.scale = s,
-                Some(Shape::Whirl(x)) => x.scale = s,
-                Some(Shape::Opening(x)) => x.scale = s,
-                _ => {}
+            if let Some(x) = &mut p.shape {
+                x.set_scale(stand.scale);
             }
         }
         self.stand = Some(stand);
@@ -1056,22 +1443,7 @@ impl Effect {
 
     /// Give the particles that use pictures of the effect's own their files, by number.
     pub fn set_pictures(&mut self, file: impl Fn(u32) -> Picture) {
-        for p in &mut self.parts {
-            match &mut p.shape {
-                Some(Shape::Particles(e)) => {
-                    if let Some(n) = e.own_picture() {
-                        e.set_picture(file(n));
-                    }
-                }
-                Some(Shape::Whirl(w)) => {
-                    if let Some(n) = w.own_picture() {
-                        w.set_picture(file(n));
-                    }
-                }
-                Some(Shape::Picture(b)) => b.set_pictures((0..b.picture_count()).map(&file).collect()),
-                _ => {}
-            }
-        }
+        self.parts.iter_mut().filter_map(|p| p.shape.as_mut()).for_each(|s| s.set_pictures(&file));
     }
 
     /// Give the parts that show a model their files, by number (none: nothing is shown).
@@ -1100,6 +1472,7 @@ impl Effect {
     ) {
         // Parts are turned as the effect, half a turn about y.
         let color = if self.end > 0 { cut_color(self.frame as i32, self.end) } else { COLOR };
+        let mut c = Canvas { rng, order, view, out, sprites, eye, screen, models };
         for (n, part) in self.parts.iter_mut().enumerate() {
             if part.timing >= i64::from(self.frame) {
                 continue;
@@ -1111,53 +1484,8 @@ impl Effect {
                     None => continue,
                 },
             };
-            match &mut part.shape {
-                Some(Shape::Sphere(s)) => {
-                    s.pos = at;
-                    s.color = color;
-                    out.extend(s.draw(rng, view));
-                }
-                Some(Shape::Flash(f)) => {
-                    f.pos = at;
-                    f.color = color;
-                    out.extend(f.draw(rng, view));
-                }
-                Some(Shape::Bolts(b)) => {
-                    b.set_position(at);
-                    b.color = color;
-                    out.extend(b.draw(rng, view));
-                }
-                Some(Shape::Particles(p)) => {
-                    p.place(at, turned);
-                    p.set_color(color);
-                    sprites.extend(p.draw((&mut *rng, &mut *order), view, out));
-                }
-                Some(Shape::Picture(b)) => {
-                    b.color = color;
-                    sprites.extend(b.draw(at));
-                }
-                Some(Shape::Model(m)) => models.extend(m.prefab.clone().map(|prefab| EffectModel {
-                    key: (0, n),
-                    prefab,
-                    pos: at,
-                    rot: turned,
-                    scale: m.scale,
-                    color,
-                })),
-                Some(Shape::Screen(s)) => s.draw(color, at, eye, screen),
-                Some(Shape::Whirl(w)) => {
-                    (w.pos, w.rot, w.color) = (at, turned, color);
-                    out.extend(w.draw(rng));
-                }
-                Some(Shape::Opening(r)) => {
-                    (r.pos, r.rot, r.color) = (at, turned, color);
-                    out.extend(r.draw());
-                }
-                Some(Shape::Ring(r)) => {
-                    (r.pos, r.color) = (at, color);
-                    out.extend(r.draw(view));
-                }
-                None => {}
+            if let Some(s) = &mut part.shape {
+                s.draw((at, turned), color, n, &mut c);
             }
         }
         self.frame += 1;
@@ -1208,6 +1536,17 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
         {
             return Some(Shape::Bolts(Bolts::new(b, alpha, rng)));
         }
+        if proc.kind == ARCS
+            && let Some(&a) = SPHERES.get(proc.param as usize)
+        {
+            return Some(Shape::Arcs(Arcs::new(a, alpha)));
+        }
+        if proc.kind == BLINKING_BLUR {
+            return ScreenPart::blinking(proc.param).map(Shape::Screen);
+        }
+        if proc.kind == LIGHT_SWING {
+            return Some(Shape::LightSwing(false));
+        }
         unported.insert(proc.kind);
         return None;
     };
@@ -1220,6 +1559,15 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
         WHIRLWIND | WHIRL_SPHERE | GROWING_WHIRLWIND => {
             let picture = at + proc.records.get(1).map_or(0, |r| r[1] as usize);
             return Whirl::parse(proc.kind, d, params, picture, rng).map(|w| Shape::Whirl(Box::new(w)));
+        }
+        THIN_ARCS => return ArcParams::parse(d, params).ok().map(|p| Shape::Arcs(Arcs::thin(p, alpha))),
+        WEDGES => return Wedges::parse(d, params).map(Shape::Wedges),
+        FIRES => {
+            return Fires::parse(d, at, &proc.records, rng, unported).map(|f| Shape::Fires(Box::new(f)));
+        }
+        RADIATING => {
+            let r = Radiating::parse(d, at, &proc.records, rng, unported);
+            return r.map(|r| Shape::Radiating(Box::new(r)));
         }
         OPENING_RING => return OpeningRing::parse(d, params).map(Shape::Opening),
         BANDED_RING => return Band3::parse(d, params).map(Shape::Ring),
@@ -1237,6 +1585,16 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
         }
     }
 }
+
+/// Procedures: a lightning sphere of a set size, one of single bands, wedges that grow, fireballs, bolts in a circle, a
+/// blinking blur, and a swing of the stage's light.
+const ARCS: u32 = 0;
+const THIN_ARCS: u32 = 77;
+const WEDGES: u32 = 65;
+const FIRES: u32 = 39;
+const RADIATING: u32 = 62;
+const BLINKING_BLUR: u32 = 10;
+const LIGHT_SWING: u32 = 43;
 
 /// Where a part goes around the effect's centre (None for placements not ported).
 fn place(centre: V3, rot: [f32; 4], p: PartPlace) -> Option<V3> {
@@ -1288,6 +1646,33 @@ mod tests {
             look: [0.0, 0.0, 1.0],
             player: false,
         }
+    }
+
+    #[test]
+    fn wedges_grow_and_fade_and_may_start_over() {
+        let mut d = vec![0u8; 0x3C];
+        let mut put = |at: usize, v: u32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(0x10, 6);
+        put(0x14, 1);
+        put(0x18, 4);
+        put(0x20, 2);
+        put(0x24, 0x0080_8080);
+        put(0x28, 0x8080_8080);
+        put(0x2C, 100f32.to_bits());
+        put(0x30, 10f32.to_bits());
+        put(0x34, 0.5f32.to_bits());
+        put(0x38, 2);
+        let mut w = Wedges::parse(&d, 0).unwrap();
+        let drawn: Vec<_> = (0..6).map(|_| w.draw([0.0, 0.0, 1.0])).collect();
+        assert!(drawn[0].is_none() && drawn[5].is_none());
+        let m = drawn[2].as_ref().unwrap();
+        let reach = |p: V3| p.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(
+            (m.positions.len(), m.indices.len()) == (18, 18) && (reach(m.positions[0]) - 115.0).abs() < 0.1
+        );
+        // Clear at the rim; whole in the middle until it fades.
+        assert!(m.colors[0][3] == 0.0 && m.colors[2][3] > 1.9);
+        assert!(drawn[4].as_ref().unwrap().colors[2][3] < 0.01);
     }
 
     #[test]

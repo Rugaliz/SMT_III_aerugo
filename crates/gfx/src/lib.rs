@@ -612,9 +612,22 @@ impl Gfx {
         sampler: vk::Sampler,
         mips: u32,
     ) -> Result<TextureId> {
+        self.upload_layers(tex, sampler, mips, 1)
+    }
+
+    /// The same for a texture of `layers` images, one after another in its data: one, or a cube's six faces.
+    pub(crate) fn upload_layers(
+        &mut self,
+        tex: &Texture2D,
+        sampler: vk::Sampler,
+        mips: u32,
+        layers: u32,
+    ) -> Result<TextureId> {
+        let cube = layers == 6;
         let (format, pixels, swizzle) = match tex.format {
             TextureFormat::Dxt1 => (vk::Format::BC1_RGB_UNORM_BLOCK, tex.data.clone(), None),
             TextureFormat::Dxt5 => (vk::Format::BC3_UNORM_BLOCK, tex.data.clone(), None),
+            TextureFormat::Bc6h => (vk::Format::BC6H_UFLOAT_BLOCK, tex.data.clone(), None),
             TextureFormat::Bc7 => (vk::Format::BC7_UNORM_BLOCK, tex.data.clone(), None),
             TextureFormat::Rgba32 => (vk::Format::R8G8B8A8_UNORM, tex.data.clone(), None),
             TextureFormat::Rgb24 => {
@@ -652,9 +665,9 @@ impl Gfx {
             total += size;
         }
         let mip_levels = levels.len() as u32;
-        let bytes = &pixels[..total];
-        // Every level of the image.
-        let full_range = |aspect| full_range(aspect).level_count(mip_levels);
+        let bytes = pixels.get(..total * layers as usize).context("texture data too short")?;
+        // Every level and layer of the image.
+        let full_range = |aspect| full_range(aspect).level_count(mip_levels).layer_count(layers);
         let d = self.device.clone();
         // SAFETY: every handle used belongs to this device; the upload waits for its own fence before the staging buffer is freed.
         unsafe {
@@ -682,7 +695,12 @@ impl Gfx {
                     .format(format)
                     .extent(extent)
                     .mip_levels(mip_levels)
-                    .array_layers(1)
+                    .flags(if cube {
+                        vk::ImageCreateFlags::CUBE_COMPATIBLE
+                    } else {
+                        vk::ImageCreateFlags::empty()
+                    })
+                    .array_layers(layers)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED),
@@ -707,16 +725,16 @@ impl Gfx {
                     .image(image)
                     .subresource_range(range)];
                 d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_dst));
-                let regions: Vec<_> = levels
-                    .iter()
-                    .enumerate()
-                    .map(|(m, &(offset, width, height))| {
+                let regions: Vec<_> = (0..layers)
+                    .flat_map(|l| levels.iter().enumerate().map(move |(m, &level)| (l, m, level)))
+                    .map(|(layer, m, (offset, width, height))| {
                         vk::BufferImageCopy::default()
-                            .buffer_offset(offset as u64)
+                            .buffer_offset((layer as usize * total + offset) as u64)
                             .image_subresource(
                                 vk::ImageSubresourceLayers::default()
                                     .aspect_mask(vk::ImageAspectFlags::COLOR)
                                     .mip_level(m as u32)
+                                    .base_array_layer(layer)
                                     .layer_count(1),
                             )
                             .image_extent(vk::Extent3D { width, height, depth: 1 })
@@ -739,7 +757,7 @@ impl Gfx {
 
             let mut view_info = vk::ImageViewCreateInfo::default()
                 .image(image)
-                .view_type(vk::ImageViewType::TYPE_2D)
+                .view_type(if cube { vk::ImageViewType::CUBE } else { vk::ImageViewType::TYPE_2D })
                 .format(format)
                 .subresource_range(full_range(vk::ImageAspectFlags::COLOR));
             if let Some(s) = swizzle {

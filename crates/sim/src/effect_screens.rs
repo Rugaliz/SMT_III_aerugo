@@ -45,6 +45,8 @@ pub struct Overlay {
     pub tint: Option<Filter>,
     pub round_color: Option<RoundFilter>,
     pub ripple: Option<Ripple>,
+    /// The stage's light swings round.
+    pub swing: bool,
 }
 
 /// The camera as these parts see it: where it stands, the way it looks and its field of view.
@@ -73,7 +75,15 @@ pub struct ScreenPart {
     time: f32,
     interval: f32,
     drops: Vec<f32>,
+    /// Two colours it blinks between at first.
+    blink: Option<[u32; 2]>,
 }
+
+/// Blinking blurs, by entry: their colours; for how many ticks they blink, their area, turn and size.
+const BLINKS: [[u32; 2]; 2] = [[0x4676_6C6C; 2], [0x3C76_6C6C, 0x5476_6C6C]];
+const BLINK_TICKS: i32 = 6;
+const BLINK_AREA: i32 = 260;
+const BLINK_SHAPE: [f32; 3] = [0.01, 0.98, 0.0];
 
 /// Whether procedure `kind` is one of these.
 pub fn is_screen(kind: u32) -> bool {
@@ -113,6 +123,7 @@ impl ScreenPart {
             time: 0.0,
             interval: 0.0,
             drops: Vec::new(),
+            blink: None,
         };
         match kind {
             TINT => (p.color, p.blend) = (u(3)?, i(4)?),
@@ -133,6 +144,26 @@ impl ScreenPart {
         Some(p)
     }
 
+    /// The blinking blur of entry `n`; it stays as long as its effect.
+    pub fn blinking(n: u32) -> Option<Self> {
+        Some(Self {
+            kind: ROUND_BLUR,
+            place: 0,
+            life: i32::MAX,
+            fades: Fades::default(),
+            areas: [BLINK_AREA; 2],
+            color: 0,
+            blend: 2,
+            shape: BLINK_SHAPE,
+            width: 0,
+            frame: 0,
+            time: 0.0,
+            interval: 0.0,
+            drops: Vec::new(),
+            blink: Some(*BLINKS.get(n as usize)?),
+        })
+    }
+
     /// Drops that start one after another.
     fn fresh_drops(number: u32, interval: f32) -> Vec<f32> {
         const MOST: u32 = 100;
@@ -147,6 +178,9 @@ impl ScreenPart {
             }
             self.frame = 0;
             self.drops = Self::fresh_drops(self.drops.len() as u32, self.interval);
+        }
+        if let Some(c) = self.blink {
+            self.color = if self.frame < BLINK_TICKS { c[(self.frame & 1) as usize] } else { c[0] };
         }
         let rate = fade_rate(self.frame, self.life, self.fades);
         let shown = color_multiply(color_blend(self.color & 0xFF_FFFF, self.color, rate), color);

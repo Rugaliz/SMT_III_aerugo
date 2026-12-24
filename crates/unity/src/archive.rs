@@ -41,6 +41,7 @@ pub enum TextureFormat {
     Rgba32,
     Dxt1,
     Dxt5,
+    Bc6h,
     Bc7,
 }
 
@@ -52,6 +53,7 @@ impl TextureFormat {
             4 => Self::Rgba32,
             10 => Self::Dxt1,
             12 => Self::Dxt5,
+            24 => Self::Bc6h,
             25 => Self::Bc7,
             _ => bail!("unsupported Unity TextureFormat {id}"),
         })
@@ -65,7 +67,7 @@ impl TextureFormat {
             Self::Rgb24 => (w * h * 3) as usize,
             Self::Rgba32 => (w * h * 4) as usize,
             Self::Dxt1 => blocks() * 8,
-            Self::Dxt5 | Self::Bc7 => blocks() * 16,
+            Self::Dxt5 | Self::Bc6h | Self::Bc7 => blocks() * 16,
         }
     }
 }
@@ -194,7 +196,7 @@ impl Archive {
     pub fn texture2d(&self, r: ObjRef) -> Result<Texture2D> {
         let opts = ReadOpts { max_array: usize::MAX, max_bytes: 0, max_string: usize::MAX };
         let (class, v, bytes) = self.read(r, opts)?;
-        if class != "Texture2D" {
+        if class != "Texture2D" && class != "Cubemap" {
             bail!("object is a {class}, not Texture2D");
         }
         let int = |k: &str| v[k].as_i64().with_context(|| format!("Texture2D.{k}"));

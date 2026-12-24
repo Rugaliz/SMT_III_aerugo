@@ -5,6 +5,7 @@ layout(set = 1, binding = 0) uniform sampler2D t_main;
 layout(set = 1, binding = 1) uniform sampler2D t_toon;
 layout(set = 1, binding = 2) uniform sampler2D t_ramp;
 layout(set = 1, binding = 3) uniform sampler2D t_shadow;
+layout(set = 1, binding = 4) uniform samplerCube t_around;
 layout(location = 0) in vec3 v_pos;
 layout(location = 1) in vec3 v_normal;
 layout(location = 2) in vec2 v_uv;
@@ -146,7 +147,47 @@ vec4 character() {
     return vec4(clamp(contrast(c, s.emission.w), 0.0, 1.0), COVERAGE != 0 ? cover : clamp(a, 0.0, 1.0));
 }
 
+// A shiny surface under one light, the light all round (nine terms, where the shadow's settings are) and what surrounds
+// it. adjust: how metallic and how smooth it is, and whether its picture's alpha has a share in that.
+float fifth(float v) { return v * v * v * v * v; }
+vec4 shiny() {
+    vec4 tex = texture(t_main, v_uv);
+    vec3 own = tex.rgb * s.main_color.rgb;
+    vec3 spec = mix(vec3(0.220916301), own, s.adjust.x);
+    float matte = 0.779083729 * (1.0 - s.adjust.x);
+    float smoothness = s.adjust.y * (s.adjust.z != 0.0 ? tex.a : 1.0);
+    float rough = 1.0 - smoothness;
+    vec3 n = normalize(v_normal);
+    vec3 e = normalize(v_pos - s.camera_pos.xyz);
+    vec3 l = s.light_vector.xyz;
+    vec3 h = normalize(l - e);
+    float nv = abs(dot(n, -e)), nl = clamp(dot(n, l), 0.0, 1.0);
+    float nh = clamp(dot(n, h), 0.0, 1.0), lh = clamp(dot(l, h), 0.0, 1.0);
+    mat4 first = s.shadow_view_proj;
+    vec4 second = n.yzzx * n.xyzz;
+    vec3 all_round = vec3(dot(first[0], vec4(n, 1.0)), dot(first[1], vec4(n, 1.0)), dot(first[2], vec4(n, 1.0)))
+        + vec3(dot(first[3], second), dot(s.shadow, second), dot(s.shadow_clip, second))
+        + s.ramp.xyz * (n.x * n.x - n.y * n.y);
+    all_round = max(1.055 * pow(max(all_round, vec3(0.0)), vec3(0.416666657)) - 0.055, vec3(0.0));
+    vec3 around = textureLod(t_around, reflect(e, n), 6.0 * rough * (1.7 - 0.7 * rough)).rgb;
+    float bend = 2.0 * lh * lh * rough - 0.5;
+    float diffuse = (1.0 + bend * fifth(1.0 - nl)) * (1.0 + bend * fifth(1.0 - nv)) * nl;
+    float r = max(rough * rough, 0.002);
+    float seen = 0.5 / (nl * (nv * (1.0 - r) + r) + nv * (nl * (1.0 - r) + r) + 1e-5);
+    float d = (nh * r * r - nh) * nh + 1.0;
+    float gleam = sqrt(max(0.0001, seen * (r * r / (d * d + 1e-7)))) * nl;
+    float edge = clamp(smoothness + 1.0 - matte, 0.0, 1.0);
+    vec3 c = own * matte * (all_round + s.light_color.rgb * diffuse)
+        + gleam * s.light_color.rgb * mix(spec, vec3(1.0), fifth(1.0 - lh))
+        + (1.0 - 0.28 * r * rough) * around * mix(spec, vec3(edge), fifth(1.0 - nv));
+    return clamp(vec4(c, s.main_color.a * s.alpha.x * 0.01), 0.0, 1.0);
+}
+
 void main() {
+    if (s.mode.x == 7.0) {
+        o_color = shiny();
+        return;
+    }
     if (s.mode.x == 4.0) {
         // Added particles: twice their colour times the tint and the picture.
         vec4 c = 2.0 * v_color * s.main_color * texture(t_main, v_uv);
