@@ -333,6 +333,8 @@ pub struct BattleScreen {
 pub trait BattleView {
     /// Show the battle's interface as it is this tick, or hide it.
     fn show_battle(&mut self, screen: Option<&BattleScreen>);
+    /// Show the party's macca beside a talk, or put it away.
+    fn show_macca(&mut self, macca: Option<i32>);
     /// Show what Analyze tells, or put it away.
     fn show_analysis(&mut self, screen: Option<&Analysis>);
     /// Show the results screen as it is this tick, or put it away.

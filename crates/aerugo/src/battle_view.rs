@@ -54,6 +54,8 @@ const ICON_THERE: i32 = 1;
 const ICON_BLINKS: i32 = 2;
 const ICON_USED: i32 = 3;
 const ICON_LOST: i32 = 4;
+/// The party's macca beside a talk.
+const MACCA: &str = "bmoney";
 /// Analyze's panel, and its window's animation (a number: 1 comes in).
 const ANALYSIS: &str = "banalyze";
 const ANALYSIS_WINDOW: &str = "banalyze_window";
@@ -612,6 +614,24 @@ impl BattleView for TitleScreens {
         self.battle = Some(nodes);
     }
 
+    fn show_macca(&mut self, macca: Option<i32>) {
+        let Some(n) = macca else {
+            if let Some((Some(root), _)) = self.macca.take() {
+                self.ui.destroy(root);
+            }
+            return;
+        };
+        let (root, digits) = self.macca.take().unwrap_or_else(|| {
+            let root = self.instantiate(BUNDLE, DIR, MACCA);
+            if let Some(n) = root {
+                self.ui.move_first(n);
+            }
+            (root, self.load_digits(DIGITS))
+        });
+        self.counter(&digits, self.below(root, "num_money"), n.into());
+        self.macca = Some((root, digits));
+    }
+
     fn show_analysis(&mut self, screen: Option<&Analysis>) {
         let Some(s) = screen else {
             if let Some((root, _)) = self.analysis.take()
@@ -688,6 +708,7 @@ impl BattleView for TitleScreens {
     fn end_battle(&mut self) {
         self.show_results(None);
         self.show_analysis(None);
+        self.show_macca(None);
         let Some(n) = self.battle.take() else { return };
         let more = n.cursors.into_iter().map(|c| c.1).chain(n.hits.into_iter().map(|h| h.1));
         for id in [n.menu, n.party, n.turns, n.banner].into_iter().flatten().chain(more) {

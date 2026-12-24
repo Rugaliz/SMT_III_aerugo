@@ -354,6 +354,8 @@ fn show_panels<C: EventHost>(ctx: &mut C, b: &Battle) {
     let analyzed = b.fight.as_ref().and_then(|f| f.analyzed.map(|i| f.places[i].unit.clone()));
     let analysis = analyzed.map(|u| analysis(ctx, &u));
     ctx.battle_view().show_analysis(analysis.as_ref());
+    let macca = b.fight.as_ref().and_then(|f| f.macca_shown).map(|_| ctx.global().macca);
+    ctx.battle_view().show_macca(macca);
     let Some(p) = b.fight.as_ref().filter(|_| b.phase >= 3).and_then(Fight::panel) else {
         return ctx.battle_view().show_battle(None);
     };

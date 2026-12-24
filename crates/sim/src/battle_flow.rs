@@ -319,6 +319,12 @@ const WORD_TALK: i32 = 0;
 const BEG_LIFE: i32 = 24;
 const BEG_CHANCE: u32 = 6;
 const JOIN_IN_CHANCE: u32 = 2;
+/// The chance (percent, among all enemies) of a talk where the enemies strike first, and the battle state bit of one
+/// having come up.
+const STRIKE_UP_CHANCE: u32 = 21;
+const STRUCK_UP: u32 = 0x100;
+/// Ticks the party's macca stays once it is not asked for any more.
+const MACCA_STAYS: u32 = 20;
 const HAS_ASKED: u32 = 0x40;
 const SILENT: std::ops::Range<u16> = 0x170..0x190;
 const SILENT_AREAS: std::ops::RangeInclusive<i32> = 0xF0..=0xF6;
@@ -802,6 +808,8 @@ pub struct Fight {
     /// Auto battle is on; the place Analyze shows; confirm or cancel was pressed this tick.
     pub auto: bool,
     pub analyzed: Option<usize>,
+    /// The party's macca is shown (for so many ticks more).
+    pub macca_shown: Option<Option<u32>>,
     pressed: bool,
     pub places: Vec<Place>,
     pub forms: Vec<Form>,
@@ -1185,6 +1193,11 @@ impl Fight {
         self.pressed = [PAD_CONFIRM, PAD_CANCEL].iter().any(|&b| pad(b, 0, crate::input::Check::Trigger));
         self.actions_tick(rng, ev);
         self.auto_tick(pad, ev);
+        self.macca_shown = match self.macca_shown {
+            Some(Some(1)) => None,
+            Some(Some(n)) => Some(Some(n - 1)),
+            m => m,
+        };
         // Processes started this tick first run the next one.
         if let Some(t) = self.targets.as_mut().filter(|_| !std::mem::take(&mut self.targets_new)) {
             let mut se = Vec::new();
@@ -1938,6 +1951,12 @@ impl Fight {
                 if flag & ENEMY_SIDE == 0 {
                     return self.go(k, if flag & UNCOUNTED == 0 { COMM } else { ATO });
                 }
+                if self.strikes_up(a.actor, rng) {
+                    let b = &mut self.actions[k];
+                    (b.command, b.index, b.select) = (C_TALK, battle_talk::TALK, 1);
+                    b.why = Why::StrikingUp;
+                    return self.go(k, READY);
+                }
                 let ai = DEVIL_AI.get(usize::from(id));
                 self.go(k, if ai.is_none_or(|ai| ai.script == 0) { AI } else { AISCR })
             }
@@ -2605,6 +2624,26 @@ impl Fight {
 
     // ---- Talks.
 
+    /// Where the enemies struck first, one may talk to the hero instead of acting: once in a battle.
+    fn strikes_up(&mut self, i: usize, rng: &mut Rng) -> bool {
+        let (u, hero) = (&self.places[i].unit, &self.places[0].unit);
+        if SILENT_AREAS.contains(&self.setup.area)
+            || self.state & (NO_LEAVE | FIRST_STRIKE | BACK_ATTACK | STRUCK_UP) != FIRST_STRIKE
+            || self.setup.moon_age == FULL_MOON
+            || !crate::talk_tables::TALKERS[usize::from(u.id).min(383)].strikes_up
+            || SILENT.contains(&u.id)
+            || !battle_talk::talks(u)
+            || !battle_talk::talks(hero)
+        {
+            return false;
+        }
+        let comes = rng.below(100) < STRIKE_UP_CHANCE / self.enemies.max(1) as u32;
+        if comes {
+            self.state |= STRUCK_UP;
+        }
+        comes
+    }
+
     /// After the player's unit acted: the last enemy, badly hurt by it, may beg for its life; others may want what a
     /// talk that brought something gave.
     fn asks_to_talk(&mut self, a: &Action, rng: &mut Rng) {
@@ -2875,6 +2914,8 @@ impl Fight {
                 self.actions[k].times[i].hp = most;
             }
             Ask::Party(on) => self.talk_rows = on,
+            Ask::Macca(true) => self.macca_shown = Some(None),
+            Ask::Macca(false) => self.macca_shown = self.macca_shown.map(|_| Some(MACCA_STAYS)),
             Ask::Drain(n) => self.talk_drain(k, talker, demon, n, rng),
             Ask::Curse => {
                 let u = &self.places[demon].unit;
@@ -2993,9 +3034,13 @@ impl Fight {
             }
             _ => None,
         };
-        // One that began to talk itself costs icons only when it gets angry.
-        let own = matches!(a.why, Why::Begging | Why::JoiningIn);
-        if let Some(o) = press.filter(|_| !own || a.talk_result == battle_talk::ANGER) {
+        // One that began to talk itself costs icons only when it gets angry (or leaves instead of striking).
+        let costs = match a.why {
+            Why::Begging | Why::JoiningIn => a.talk_result == battle_talk::ANGER,
+            Why::StrikingUp => matches!(a.talk_result, battle_talk::LEAVES | battle_talk::ANGER),
+            _ => true,
+        };
+        if let Some(o) = press.filter(|_| costs) {
             self.add(0, 0, K_OLD_PRESS, a.id, a.actor, 0, 0);
             self.add_press(a.id, a.actor, o);
         }
@@ -3059,9 +3104,10 @@ impl Fight {
                 }
             }
             if command == C_TALK {
-                if matches!(self.actions[k].why, Why::Begging | Why::JoiningIn) {
+                let why = self.actions[k].why;
+                if matches!(why, Why::Begging | Why::JoiningIn | Why::StrikingUp) {
                     self.actions[k].timer = TALK_ASKED_TICKS;
-                    self.shot(SHOT_COMMAND_BAD);
+                    self.shot(if why == Why::StrikingUp { SHOT_ENEMY_SIDE } else { SHOT_COMMAND_BAD });
                     let p = self.add(0, TALK_WORD_AT, K_WORD, id, actor, WORD_TALK, 0);
                     self.packets[p].copy = 0;
                 }
@@ -5440,5 +5486,15 @@ mod tests {
         assert_eq!(f.stack.len(), 1);
         let w = f.stack[0];
         assert_eq!((w.kind, w.from, w.to, w.data), (KIND_JOIN_IN, 5, 0, 0x18D));
+    }
+
+    #[test]
+    fn enemies_that_strike_first_may_talk_once() {
+        let mut f = fight(100, 40);
+        let mut rng = Rng::seeded(3);
+        assert!(!(0..500).any(|_| f.strikes_up(4, &mut rng)));
+        f.state |= FIRST_STRIKE;
+        assert!((0..500).any(|_| f.strikes_up(4, &mut rng)));
+        assert!(!(0..500).any(|_| f.strikes_up(4, &mut rng)));
     }
 }

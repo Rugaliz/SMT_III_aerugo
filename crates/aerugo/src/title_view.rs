@@ -121,6 +121,8 @@ pub struct TitleScreens {
     pub(crate) battle: Option<crate::battle_view::BattleNodes>,
     /// Analyze's panel and its digits.
     pub(crate) analysis: Option<(Option<NodeId>, Vec<Sprite>)>,
+    /// The party's macca beside a talk, likewise.
+    pub(crate) macca: Option<(Option<NodeId>, Vec<Sprite>)>,
     pub(crate) results: Option<crate::battle_view::ResultsNodes>,
     pub(crate) levels: Option<crate::level_view::LevelNodes>,
     pub(crate) prompt: Option<NodeId>,
@@ -158,6 +160,7 @@ impl TitleScreens {
             license_scroll: 1.0,
             battle: None,
             analysis: None,
+            macca: None,
             results: None,
             levels: None,
             prompt: None,

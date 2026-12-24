@@ -95,7 +95,8 @@ const COUNTED_ITEMS: i32 = 0x70;
 const MOST_ITEMS: u8 = 99;
 
 /// Why one talks: asked by the player, out of one's mind, an enemy after a failed escape, one that
-/// begs for its life, or one that wants what another got.
+/// begs for its life, one that wants what another got, or
+/// one that talks before it strikes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Why {
     #[default]
@@ -104,6 +105,7 @@ pub enum Why {
     FailedEscape,
     Begging,
     JoiningIn,
+    StrikingUp,
 }
 
 /// What a demon asks for.
@@ -166,8 +168,9 @@ pub enum Ask {
     Drain(i32),
     /// The talker's dying curse on the demon.
     Curse,
-    /// The party's rows are shown, or put away.
+    /// The party's rows are shown, or put away; its macca.
     Party(bool),
+    Macca(bool),
 }
 
 /// What is said: a message or selection of a file, and what its words stand for.
@@ -477,8 +480,10 @@ impl Talk {
             Why::FailedEscape => (16, 1),
             Why::Begging => (15, 1),
             Why::JoiningIn => (14, 1),
+            Why::StrikingUp => (13, 1),
         };
-        let skill = if matches!(why, Why::FailedEscape | Why::Begging) { TALK } else { skill };
+        let skill =
+            if matches!(why, Why::FailedEscape | Why::Begging | Why::StrikingUp) { TALK } else { skill };
         Self { why, talker, demon, skill, step, ..Self::default() }
     }
 
@@ -529,7 +534,7 @@ impl Talk {
                     Go(s) => self.next = Some(s),
                     End(r) => self.result = Some(r),
                 }
-                let shown = |a: &Ask| matches!(a, Ask::Both(_) | Ask::One(_) | Ask::Party(_));
+                let shown = |a: &Ask| matches!(a, Ask::Both(_) | Ask::One(_) | Ask::Party(_) | Ask::Macca(_));
                 if !w.asks.iter().all(shown) || self.pending() {
                     return None;
                 }
@@ -870,7 +875,9 @@ impl Talk {
                     let (p, d) = (self.talker, self.demon);
                     match self.why {
                         Why::Asked | Why::Panicking => w.asks.push(Ask::Forward { place: p, to: d }),
-                        Why::Begging | Why::JoiningIn => w.asks.push(Ask::Forward { place: d, to: p }),
+                        Why::Begging | Why::JoiningIn | Why::StrikingUp => {
+                            w.asks.push(Ask::Forward { place: d, to: p })
+                        }
                         Why::FailedEscape => return Stay,
                     }
                     w.asks.push(Ask::Both(p));
@@ -1184,6 +1191,7 @@ impl Talk {
                         m = tens(m * 8 / 10);
                     }
                     (self.amount, self.macca) = (m, m);
+                    w.asks.push(Ask::Macca(true));
                     self.go_saying(w, 0x3F, (6, 70))
                 } else {
                     let item = w.asked_item(le, false);
@@ -1201,12 +1209,16 @@ impl Talk {
                 self.choose(w, n);
                 Stay
             }
-            (6, 70) if self.answer != 0 => Go((6, 48)),
+            (6, 70) if self.answer != 0 => {
+                w.asks.push(Ask::Macca(false));
+                Go((6, 48))
+            }
             (6, 42) if phase == 0 => {
                 self.choose(w, 0x48);
                 Stay
             }
             (6, 42) if self.answer != 0 => {
+                w.asks.push(Ask::Macca(false));
                 self.then = (6, 39);
                 Go((6, 65))
             }
@@ -1233,6 +1245,7 @@ impl Talk {
                     has
                 } else {
                     let has = w.g.macca >= self.amount;
+                    w.asks.push(Ask::Macca(false));
                     if has {
                         w.g.add_macca(-self.amount);
                     }
@@ -1302,6 +1315,7 @@ impl Talk {
                     Demand::Macca => {
                         self.amount = w.asked_macca_again(le);
                         self.macca = self.amount;
+                        w.asks.push(Ask::Macca(true));
                         0x4A
                     }
                     _ => 0x4C,
@@ -1487,13 +1501,19 @@ impl Talk {
                 self.say(w, 0x59 + self.lowered);
                 self.talker_back((6, 60))
             }
-            (6, 60) => self.go_saying(w, 0x54 + self.lowered, (6, 70)),
+            (6, 60) => {
+                w.asks.push(Ask::Macca(true));
+                self.go_saying(w, 0x54 + self.lowered, (6, 70))
+            }
             (6, 63) if phase == 0 => self.reply(w, false),
             (6, 63) => {
                 self.say(w, 0x53);
                 self.talker_back((6, 64))
             }
-            (6, 64) => self.go_saying(w, 0x54, (6, 70)),
+            (6, 64) => {
+                w.asks.push(Ask::Macca(true));
+                self.go_saying(w, 0x54, (6, 70))
+            }
             (6, 74) if !self.helps => Go(self.back),
             (6, 74) => {
                 let (talker, helper, demon) = (self.talker, self.helper, self.demon);
@@ -1518,6 +1538,101 @@ impl Talk {
                 }
                 self.wait = 10;
                 Stay
+            }
+
+            // ---- One that struck first talks instead: a question, or an item it wants; then it gives something.
+            (13, 1) => arrive(self, (13, 2)),
+            (13, 2) => {
+                let asks = w.below(2) == 0 && !WILD.contains(&kin);
+                Go(if asks { (13, 3) } else { (13, 4) })
+            }
+            (13, 3) => {
+                (self.right, self.wrong) = ((12, 27), (13, 11));
+                self.go_saying(w, 0xFE, (7, 3))
+            }
+            (13, 4) => {
+                self.demand = Demand::Item;
+                self.item = w.asked_item(le, false);
+                self.go_saying(w, 0xFF, (13, 5))
+            }
+            (13, 5) if phase == 0 => {
+                self.choose(w, 0xD3);
+                Stay
+            }
+            (13, 5) if self.answer != 0 => Go(if w.below(2) == 0 { (13, 10) } else { (13, 12) }),
+            (13, 5) => {
+                let has =
+                    usize::try_from(self.item).ok().and_then(|i| w.g.items.get(i)).is_some_and(|&n| n > 0);
+                Go(if has { (13, 9) } else { (13, 8) })
+            }
+            (13, 8 | 10) if phase == 0 => self.reply(w, false),
+            (13, 8) if phase == 1 => {
+                self.say(w, 0x51);
+                Stay
+            }
+            (13, 8) => self.end_with(w, 0x12B, NOTHING),
+            (13, 9) if phase == 0 => self.reply(w, true),
+            (13, 9) => {
+                w.g.add_item(self.item, -1);
+                self.go_saying(w, 0x101, (12, 27))
+            }
+            (13, 10) => self.end_with(w, 0x100, NOTHING),
+            (13, 11) => End(NOTHING),
+            (13, 12) => self.go_saying(w, 0x116, (10, 28)),
+            (12, 27) => {
+                let mut to = [28, 35, 40, 43][w.below(4) as usize];
+                if WILD.contains(&kin) {
+                    to = 28;
+                }
+                if matches!(kin, TYRANT | VILE) || e.id == NEVER_JOINS {
+                    to = 40;
+                }
+                if to == 28 && (w.known(e.id) || w.stock_full() || w.hero_level() < le) {
+                    to = 40;
+                }
+                Go((12, to))
+            }
+            (12, 28) => self.go_saying(w, 0x105, (12, 29)),
+            (12, 29) if phase == 0 => {
+                self.choose(w, 0xD4);
+                Stay
+            }
+            (12, 29) => Go(if self.answer == 0 { (12, 30) } else { (12, 38) }),
+            (12, 30) if phase == 0 => self.reply(w, true),
+            (12, 30) => {
+                let n = 0x106 + w.below(2);
+                self.go_saying(w, n, (12, 31))
+            }
+            (12, 31) => {
+                self.tell(2);
+                End(JOINS)
+            }
+            (12, 35) => self.go_saying(w, 0x102, (15, 14)),
+            (12, 38) => {
+                let n = 0x108 + w.below(2);
+                self.go_saying(w, n, (10, 23))
+            }
+            (12, 40) => {
+                self.say(w, 0x103);
+                self.macca = w.small_macca(le);
+                Go((12, 41))
+            }
+            (12, 41) => {
+                self.tell(3);
+                self.offer = 1;
+                Go((15, 17))
+            }
+            (12, 43) => {
+                self.item = w.gift(&talker_of(e.id).gifts).max(1);
+                if w.item_full(self.item) {
+                    return Go((12, 40));
+                }
+                self.go_saying(w, 0x104, (12, 44))
+            }
+            (12, 44) => {
+                self.tell(5);
+                self.offer = 2;
+                Go((15, 17))
             }
 
             // ---- Another wants what the last one got.
@@ -2216,5 +2331,39 @@ mod tests {
         let mut s = scene(PIXIE, 60, 2);
         let (_, _, lines) = talk(&mut s, Talk::new(Why::JoiningIn, 0, 4, TALK), 0);
         assert_eq!((lines[0].number, lines[1].number), (0x110, 0xF));
+    }
+
+    #[test]
+    fn one_that_strikes_up_a_talk_gives_something() {
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 1..600u32 {
+            let mut s = scene(PIXIE, 60, seed.wrapping_mul(0x9E37_79B1));
+            s.g.items = [5; 256];
+            let t = Talk::new(Why::StrikingUp, 0, 4, TALK);
+            let (r, asks, lines) = talk(&mut s, t, (seed % 3 == 0).into());
+            assert_eq!(asks[0], Ask::Forward { place: 4, to: 0 });
+            assert!(matches!(lines[0].number, 0xFE | 0xFF));
+            seen.insert((r, s.g.macca > 50_000, s.g.items.iter().any(|&n| n > 5)));
+        }
+        // Nothing, it leaves (with and without macca or an item), or it joins.
+        let all = [
+            (NOTHING, false, false),
+            (LEAVES, false, false),
+            (LEAVES, false, true),
+            (LEAVES, true, false),
+            (JOINS, false, false),
+        ];
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), all);
+    }
+
+    #[test]
+    fn macca_is_shown_while_it_is_asked_for() {
+        for seed in 1..200 {
+            let (_, asks, lines) = ask(&mut scene(PIXIE, 60, seed), TALK, (seed % 2) as i32);
+            let on: Vec<bool> =
+                asks.iter().filter_map(|a| if let Ask::Macca(on) = a { Some(*on) } else { None }).collect();
+            assert_eq!(on.contains(&true), lines.iter().any(|l| matches!(l.number, 0x3F | 0x4A)));
+            assert_ne!(on.last(), Some(&true));
+        }
     }
 }
