@@ -72,7 +72,10 @@ mod at {
     pub const DIGGING: usize = 50302;
     pub const MAGATAMA_WORN: usize = 7644;
     pub const MAGATAMA: usize = 7645;
+    pub const MAGATAMA_GIVEN: usize = 7709;
     pub const MAGATAMA_COUNT: usize = 7773;
+    pub const MAGATAMA_SKILLS: usize = 56510;
+    pub const MAGATAMA_RAISES: usize = 57278;
     pub const NAME_COUNTS: usize = 7774;
     pub const NAMES: usize = 7782;
     pub const NICKNAMES: usize = 7942;
@@ -358,6 +361,16 @@ impl Slot {
         g.items = [0; ITEMS];
         g.items[..SAVED_ITEMS].copy_from_slice(&d[at::ITEMS..at::ITEMS + SAVED_ITEMS]);
         g.magatama.copy_from_slice(&d[at::MAGATAMA..at::MAGATAMA + MAGATAMA]);
+        g.magatama_given.copy_from_slice(&d[at::MAGATAMA_GIVEN..at::MAGATAMA_GIVEN + MAGATAMA]);
+        for (h, (skills, raises)) in g.magatama_skills.iter_mut().zip(&mut g.magatama_raises).enumerate() {
+            let row = at::MAGATAMA_SKILLS + h * 2 * skills.len();
+            for (i, s) in skills.iter_mut().enumerate() {
+                *s = u16_at(d, row + 2 * i);
+            }
+            for (i, r) in raises.iter_mut().enumerate() {
+                *r = d[at::MAGATAMA_RAISES + h * 6 + i] as i8;
+            }
+        }
         (g.magatama_count, g.magatama_worn) = (d[at::MAGATAMA_COUNT], d[at::MAGATAMA_WORN]);
         let moon = |i: usize| i32_at(d, at::MOON + 4 * i);
         g.moon = Moon {

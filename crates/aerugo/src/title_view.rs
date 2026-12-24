@@ -120,6 +120,7 @@ pub struct TitleScreens {
     /// The battle's interface, while there is one.
     pub(crate) battle: Option<crate::battle_view::BattleNodes>,
     pub(crate) results: Option<crate::battle_view::ResultsNodes>,
+    pub(crate) levels: Option<crate::level_view::LevelNodes>,
     pub(crate) prompt: Option<NodeId>,
     pub(crate) location: Option<NodeId>,
     pub(crate) location_shown: bool,
@@ -155,6 +156,7 @@ impl TitleScreens {
             license_scroll: 1.0,
             battle: None,
             results: None,
+            levels: None,
             prompt: None,
             location: None,
             location_shown: false,

@@ -318,6 +318,8 @@ pub trait BattleView {
     fn show_battle(&mut self, screen: Option<&BattleScreen>);
     /// Show the results screen as it is this tick, or put it away.
     fn show_results(&mut self, screen: Option<&ResultsScreen>);
+    /// Show the level ups' screen as it is this tick, or put it away.
+    fn show_level_up(&mut self, screen: Option<&crate::level_up::LevelScreen>);
     /// The battle is over: put it away.
     fn end_battle(&mut self);
 }

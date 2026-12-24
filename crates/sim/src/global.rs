@@ -27,6 +27,11 @@ pub struct GlobalWork {
     pub magatama: [u8; MAGATAMA],
     pub magatama_count: u8,
     pub magatama_worn: u8,
+    /// Per magatama: how many of its skills it has given (and 0x80 once mastered), which, and what it adds to the
+    /// stats beyond the usual.
+    pub magatama_given: [u8; MAGATAMA],
+    pub magatama_skills: [[u16; MAGATAMA_SKILLS]; MAGATAMA_KINDS],
+    pub magatama_raises: [[i8; 6]; MAGATAMA_KINDS],
     pub moon: Moon,
     /// Macca, and the spells in effect (Estoma, Riberama, Liftoma, Lightoma: bits 1, 2, 4, 8).
     pub macca: i32,
@@ -166,6 +171,9 @@ impl Moon {
 const DOWNLOADED_STORY: i32 = 0xE80;
 /// Room for owned magatama.
 pub const MAGATAMA: usize = 64;
+/// The kinds records are kept of, and the skills in each.
+pub const MAGATAMA_KINDS: usize = 32;
+pub const MAGATAMA_SKILLS: usize = 12;
 /// The ordinary magatama are numbered from 1 to this; owning all of them sets [`ALL_MAGATAMA_FLAG`].
 const ORDINARY_MAGATAMA: u8 = 24;
 const ALL_MAGATAMA_FLAG: i32 = 0x860;
@@ -194,6 +202,9 @@ impl Default for GlobalWork {
             magatama: [0; MAGATAMA],
             magatama_count: 0,
             magatama_worn: 0,
+            magatama_given: [0; MAGATAMA],
+            magatama_skills: [[0; MAGATAMA_SKILLS]; MAGATAMA_KINDS],
+            magatama_raises: [[0; 6]; MAGATAMA_KINDS],
             moon: Moon::default(),
             macca: 0,
             spells: 0,

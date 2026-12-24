@@ -657,12 +657,12 @@ pub fn leave_by<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, n: i32)
 /// the player's nickname.
 pub const VARIABLE_DEMON: i32 = 1;
 pub const VARIABLE_ITEM: i32 = 3;
-const VARIABLE_SKILL: i32 = 5;
+pub const VARIABLE_SKILL: i32 = 5;
 const VARIABLE_TERMINAL: i32 = 6;
 const VARIABLE_SMALL_TERMINAL: i32 = 7;
 pub const VARIABLE_RACE: i32 = 8;
 const VARIABLE_MAGATAMA: i32 = 9;
-const VARIABLE_NICKNAME: i32 = 10;
+pub const VARIABLE_NICKNAME: i32 = 10;
 /// Items of downloadable content 10, named as another item without it.
 const CONTENT_ITEMS: [i32; 5] = [0x59, 0x5A, 0x5B, 0x5C, 0x5D];
 const ITEMS_CONTENT: i32 = 10;

@@ -18,6 +18,7 @@ mod fixed_texts;
 mod game;
 mod game_sound;
 mod input;
+mod level_view;
 mod load_view;
 mod messages;
 mod movie;

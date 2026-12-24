@@ -218,17 +218,10 @@ impl AnimClip {
     }
 }
 
-/// Kind of an animator parameter (only integers are used by the interface's controllers).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ParamKind {
-    Int,
-}
-
 /// An animator parameter: name hash and default value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Param {
     pub name: u32,
-    pub kind: ParamKind,
     pub default: i32,
 }
 
@@ -311,15 +304,21 @@ impl AnimatorDef {
         let mut params = Vec::new();
         let values = c["m_Values"]["data"]["m_ValueArray"].as_array().context("parameters")?;
         let ints = c["m_DefaultValues"]["data"]["m_IntValues"].as_array().context("int defaults")?;
+        let none = Vec::new();
+        let switches = c["m_DefaultValues"]["data"]["m_BoolValues"].as_array().unwrap_or(&none);
         for p in values {
-            // Value types: 3 is an integer.
-            ensure!(u64_of(&p["m_Type"], "parameter type")? == 3, "only integer parameters are supported");
+            // Value types: 3 is an integer, 4 a switch.
             let index = u64_of(&p["m_Index"], "parameter index")? as usize;
-            params.push(Param {
-                name: u64_of(&p["m_ID"], "parameter name")? as u32,
-                kind: ParamKind::Int,
-                default: ints.get(index).and_then(Value::as_i64).context("int default")? as i32,
-            });
+            // Switches are kept as 0 and 1.
+            let default = match u64_of(&p["m_Type"], "parameter type")? {
+                3 => ints.get(index).and_then(Value::as_i64).context("int default")? as i32,
+                4 => {
+                    let v = switches.get(index).context("switch default")?;
+                    i32::from(flag(v))
+                }
+                t => bail!("parameters of type {t} are not supported"),
+            };
+            params.push(Param { name: u64_of(&p["m_ID"], "parameter name")? as u32, default });
         }
         let transition = |t: &Value| -> Result<Transition> {
             let d = &t["data"];
@@ -330,13 +329,20 @@ impl AnimatorDef {
                 let param =
                     params.iter().position(|p| p.name == id).context("condition on unknown parameter")?;
                 let mode = match u64_of(&cd["m_ConditionMode"], "condition mode")? {
+                    1 => CondMode::NotEqual,
+                    2 => CondMode::Equals,
                     3 => CondMode::Greater,
                     4 => CondMode::Less,
                     6 => CondMode::Equals,
                     7 => CondMode::NotEqual,
                     m => bail!("condition mode {m} is not supported"),
                 };
-                conditions.push(Condition { param, mode, threshold: f32_of(&cd["m_EventThreshold"])? });
+                // The first two ask whether a switch is on or off.
+                let threshold = match u64_of(&cd["m_ConditionMode"], "condition mode")? {
+                    1 | 2 => 0.0,
+                    _ => f32_of(&cd["m_EventThreshold"])?,
+                };
+                conditions.push(Condition { param, mode, threshold });
             }
             Ok(Transition {
                 dest: u64_of(&d["m_DestinationState"], "destination")? as usize,
@@ -636,7 +642,7 @@ mod tests {
             can_transition_to_self: false,
         };
         let def = AnimatorDef {
-            params: vec![Param { name: 7, kind: ParamKind::Int, default: 0 }],
+            params: vec![Param { name: 7, default: 0 }],
             states: vec![state(0.0, vec![to(1, 1.0)]), state(10.0, vec![to(0, 0.0)])],
             any_state: Vec::new(),
             default_state: 0,

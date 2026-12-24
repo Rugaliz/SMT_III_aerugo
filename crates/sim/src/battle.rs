@@ -183,6 +183,8 @@ struct Battle {
     /// The results screen, and whether the party's units have been handed back already.
     results: Option<Results>,
     stored: bool,
+    /// It is over, and the level ups come next.
+    leaving: bool,
     /// The intro (enemies brought in) and its run ticks, the camera (and the scene camera it moves; the start camera
     /// asked for), and the stage's tint.
     intro: Option<Intro>,
@@ -273,6 +275,9 @@ fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
 /// One tick of the battle: the preparation, the stage, then the main phases, in the original's order.
 fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<ProcessFn<C>> {
     let mut b = s.data_mut(id)?.downcast_mut::<Battle>()?.clone();
+    if b.leaving {
+        return None;
+    }
     b.time += 1;
     if b.phase >= 1 {
         load_units(ctx, &mut b);
@@ -291,10 +296,14 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
     }
     place_numbers(ctx, &mut b);
     show_panels(ctx, &b);
+    b.leaving = over && crate::level_up::waits(ctx.global());
+    let leveling = b.leaving;
     if let Some(d) = s.data_mut(id).and_then(|d| d.downcast_mut::<Battle>()) {
         *d = b;
     }
-    if over {
+    if leveling {
+        crate::level_up::call(s);
+    } else if over {
         s.request_end(id);
     }
     None
@@ -918,7 +927,7 @@ fn count_results<C: EventHost>(ctx: &mut C, r: &mut Results, forms: &[Form]) -> 
         let (exp, macca) = r.exp_and_macca();
         log::info!("battle: won {exp} experience, {macca} macca, items {:?}", r.rewards.items);
         if battle_rewards::levels_wait(g) {
-            log::warn!("level ups are not ported: the experience is kept, the levels wait");
+            log::debug!("battle: level ups wait");
         }
     }
     over

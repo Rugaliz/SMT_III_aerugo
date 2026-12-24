@@ -1610,7 +1610,7 @@ impl Notice {
         &mut self,
         n: i32,
         selection: i32,
-        yes_sound: u32,
+        yes_sound: Option<u32>,
         m: &mut MessageManager,
         env: &mut MessageEnv,
     ) {
@@ -1618,7 +1618,7 @@ impl Notice {
         if let Some(i) = m.inst(h) {
             i.stat |= END_MESSAGE | KEEP_CURSOR;
         }
-        m.yes_sound = Some(yes_sound);
+        m.yes_sound = yes_sound;
         self.start(n, m, env);
         self.step = NoticeStep::Asking(selection);
     }
@@ -1653,6 +1653,13 @@ impl Notice {
             }
         }
         (self.step == NoticeStep::Idle).then_some(0)
+    }
+
+    /// Text `n` of the messages to come.
+    pub fn set_variable(&self, n: i32, text: String, m: &mut MessageManager) {
+        if let Some(h) = self.handle {
+            m.set_variable(h, n, text);
+        }
     }
 
     /// The message goes; the window is kept.

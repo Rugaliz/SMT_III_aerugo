@@ -27,7 +27,7 @@ const RESULT_ITEMS: usize = 3;
 /// The texture of the damage digits, and the digits' nodes from the units on.
 const HIT_DIGITS: &str = "Assets/AssetBundle/AssetData/dds3data/UI/tex/bui01_ja.png";
 const WORDS: [&str; 5] = ["talk", "weakpoint", "critical", "miss", "block"];
-const DIGITS: &str = "Assets/AssetBundle/AssetData/dds3data/UI/tex/commonUI_num01_ja.png";
+pub(crate) const DIGITS: &str = "Assets/AssetBundle/AssetData/dds3data/UI/tex/commonUI_num01_ja.png";
 /// The digits' colours: white, yellow, red.
 const DIGIT_COLORS: [char; 3] = ['c', 'y', 'r'];
 /// Tabs, titles and dots of the menu; its cursor's height over the first row, and the rows' gap.
@@ -108,30 +108,30 @@ fn icon_set(enemy: bool) -> (&'static str, &'static str, &'static str) {
 }
 
 impl TitleScreens {
-    fn below(&self, root: Option<NodeId>, path: &str) -> Option<NodeId> {
+    pub(crate) fn below(&self, root: Option<NodeId>, path: &str) -> Option<NodeId> {
         self.ui.find(root?, path)
     }
 
-    fn turn_on(&mut self, node: Option<NodeId>, on: bool) {
+    pub(crate) fn turn_on(&mut self, node: Option<NodeId>, on: bool) {
         if let Some(n) = node.filter(|&n| self.ui.active_self(n) != on) {
             self.ui.set_active(n, on);
         }
     }
 
     /// Set an animation's number when it changes.
-    fn animate(&mut self, node: Option<NodeId>, param: &str, v: i32) {
+    pub(crate) fn animate(&mut self, node: Option<NodeId>, param: &str, v: i32) {
         if let Some(n) = node.filter(|&n| self.ui.animator_int(n, param) != Some(v)) {
             self.ui.set_animator_int(n, param, v);
         }
     }
 
-    fn write(&mut self, node: Option<NodeId>, text: &str) {
+    pub(crate) fn write(&mut self, node: Option<NodeId>, text: &str) {
         if let Some(n) = node.filter(|&n| self.ui.text(n).is_some_and(|t| t.text != text)) {
             self.ui.set_text(n, text);
         }
     }
 
-    fn load_digits(&self, texture: &str) -> Vec<Sprite> {
+    pub(crate) fn load_digits(&self, texture: &str) -> Vec<Sprite> {
         let Some((bundle, path)) = language_texture(texture, self.language()) else { return Vec::new() };
         let mut a = self.assets.borrow_mut();
         let sprites = a.bundle(&bundle).and_then(|ar| load_sprites(ar, &bundle, &path));
@@ -308,7 +308,7 @@ impl TitleScreens {
     }
 
     /// A number over the digits a counter names (units first), without leading zeros.
-    fn counter(&mut self, digits: &[Sprite], node: Option<NodeId>, value: i64) {
+    pub(crate) fn counter(&mut self, digits: &[Sprite], node: Option<NodeId>, value: i64) {
         let Some(node) = node else { return };
         let mut rest = value.max(0);
         for (i, slot) in self.ui.links(node, "CounterCtr", "image").to_vec().into_iter().enumerate() {
@@ -623,6 +623,10 @@ impl BattleView for TitleScreens {
                 self.results = Some(nodes);
             }
         }
+    }
+
+    fn show_level_up(&mut self, screen: Option<&aerugo_sim::level_up::LevelScreen>) {
+        self.draw_level_up(screen);
     }
 
     fn end_battle(&mut self) {

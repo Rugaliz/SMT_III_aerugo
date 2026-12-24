@@ -291,9 +291,11 @@ pub trait ScriptProcessHost:
     fn sounds(&mut self) -> (&mut Sounds, &mut dyn SoundBackend);
     /// A game configuration value, by the number scripts and the game logic ask it by.
     fn config_value(&self, n: u32) -> i32;
-    /// Commands already reported as not ported (each is reported once).
     /// A random number below `limit`.
     fn random(&mut self, limit: u32) -> u32;
+    /// The generator those come from.
+    fn generator(&mut self) -> &mut crate::rng::Rng;
+    /// Commands already reported as not ported (each is reported once).
     fn unported_commands(&mut self) -> &mut HashSet<u16>;
 }
 

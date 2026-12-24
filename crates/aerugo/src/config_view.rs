@@ -13,7 +13,7 @@ const PREFAB: &str = "configUI_steam";
 const PREFAB_BUNDLE: &str = "common";
 const PREFAB_DIR: &str = "dds3data/UI";
 /// The menus' background, an object of the scene.
-const BACKGROUND: [&str; 3] = ["Canvas_UI", "campUIBase", "camp_bg"];
+pub(crate) const BACKGROUND: [&str; 3] = ["Canvas_UI", "campUIBase", "camp_bg"];
 
 /// Scripts of the prefab, and what they point at.
 const SCREEN: &str = "configUI";
@@ -248,7 +248,7 @@ impl TitleScreens {
 impl ConfigView for TitleScreens {
     fn load(&mut self) {
         let background = self.instantiate_scene(&BACKGROUND);
-        if let Some(n) = background {
+        if let Some(n) = background.and_then(|b| self.ui.find(b, "camp_bg")) {
             self.ui.set_active(n, true);
         }
         let Some(root) = self.instantiate(PREFAB_BUNDLE, PREFAB_DIR, PREFAB) else { return };

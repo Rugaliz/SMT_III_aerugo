@@ -667,6 +667,9 @@ impl ScriptProcessHost for Game {
     fn random(&mut self, limit: u32) -> u32 {
         self.rng.below(limit)
     }
+    fn generator(&mut self) -> &mut aerugo_sim::rng::Rng {
+        &mut self.rng
+    }
     fn unported_commands(&mut self) -> &mut HashSet<u16> {
         &mut self.unported_commands
     }
@@ -732,6 +735,7 @@ impl SequenceHost for Game {
             event::SEQUENCE => Some(event::hooks()),
             field::SEQUENCE => Some(field::hooks()),
             aerugo_sim::battle::SEQUENCE => Some(aerugo_sim::battle::hooks()),
+            aerugo_sim::level_up::SEQUENCE => Some(aerugo_sim::level_up::hooks()),
             _ => None,
         }
     }
@@ -830,7 +834,7 @@ impl TitleHost for Game {
             op => self.with_messages(|m, env| {
                 match op {
                     NoticeOp::Start(n) => notice.start(n, m, env),
-                    NoticeOp::Ask(n, selection, sound) => notice.ask(n, selection, sound, m, env),
+                    NoticeOp::Ask(n, selection, sound) => notice.ask(n, selection, Some(sound), m, env),
                     NoticeOp::Update => return notice.update(m, env),
                     NoticeOp::Close => notice.close(m, env),
                     _ => notice.end(m, env),
