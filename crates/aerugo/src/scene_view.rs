@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use aerugo_gfx::{
-    Bloom, Caster, DepthOfField, Gfx, HoldFilter, RipplePass, Sampling, SceneFrame, SceneVertex, ScreenBlur,
-    SkyFilter, SurfaceDraw, SurfaceParams, SurfaceState, TextureId,
+    Bloom, Caster, DepthOfField, Gfx, HoldFilter, Laid, RipplePass, Sampling, SceneFrame, SceneVertex,
+    ScreenBlur, SkyFilter, SurfaceDraw, SurfaceParams, SurfaceState, TextureId,
 };
 use aerugo_scene::generated::{
     DISTORTION_SIZE, RIPPLE_WAVE_WIDTH, TOON_SIZE, distortion_texture, ripple_wave_texture, toon_texture,
@@ -282,6 +282,11 @@ impl SceneScreen {
             contrast: look.contrast,
             accumulate: ticked,
             hold: true,
+            laid: match scene.in_screen {
+                None => Laid::Alone,
+                Some(false) => Laid::Over,
+                Some(true) => Laid::Added,
+            },
             ..SceneFrame::default()
         };
         if !scene.active() {

@@ -1,4 +1,4 @@
-//! The level ups' screen, made of the game's own status screen. The units' models are not drawn yet.
+//! The level ups' screen, made of the game's own status screen, with the unit's model from the scene.
 
 use aerugo_sim::battle_panel::Gauge;
 use aerugo_sim::level_up::{CELLS, LevelScreen, Lit};
@@ -58,6 +58,9 @@ impl TitleScreens {
         for path in ["title_window", "sstatus/sstatusbar_cursur"] {
             self.turn_on(self.below(root, path), false);
         }
+        if let Some(n) = self.below(root, "statusChara") {
+            self.ui.node_mut(n).scene = true;
+        }
         LevelNodes { root, background, digits: self.load_digits(DIGITS) }
     }
 
@@ -76,6 +79,7 @@ impl TitleScreens {
 
     fn fill_level_up(&mut self, nodes: &LevelNodes, s: &LevelScreen) {
         let root = nodes.root;
+        self.turn_on(self.below(root, "statusChara"), s.model);
         let info = self.below(root, "sinfo_basic");
         self.animate(info, "sinfo", 1);
         let western = WESTERN.contains(&self.language());

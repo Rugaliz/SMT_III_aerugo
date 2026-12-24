@@ -159,6 +159,13 @@ impl UiRenderer {
                     };
                     push(&mut out, &q, tex);
                 }
+                UiDraw::Scene([x, y]) => {
+                    let (w, h) = gfx.extent();
+                    out.push(DrawItem::Scene([
+                        x / c.width * area[2] * w as f32,
+                        -y / c.height * area[3] * h as f32,
+                    ]));
+                }
                 UiDraw::Text(t) => {
                     let view = CanvasView { canvas_to_ndc, screen: gfx.extent() };
                     let (textures, failed) = (&mut self.textures, &mut self.failed);

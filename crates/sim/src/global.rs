@@ -273,8 +273,10 @@ impl GlobalWork {
         if self.magatama_count == 0 || i32::from(self.magatama_worn) == id {
             return;
         }
+        self.remove_magatama();
         self.magatama_worn = id as u8;
-        log::info!("magatama {id} worn: stat changes are not ported yet");
+        self.magatama_stats(1);
+        log::info!("magatama {id} worn");
     }
 
     /// Take off the worn magatama (none owned: nothing).
@@ -282,8 +284,35 @@ impl GlobalWork {
         if self.magatama_count == 0 {
             return;
         }
+        self.magatama_stats(-1);
         self.magatama_worn = 0;
-        log::info!("magatama taken off: stat changes are not ported yet");
+        // Once more without it, as the original does.
+        self.keep_shares();
+    }
+
+    /// The worn magatama's share comes to the hero's stats (1) or leaves them (-1).
+    fn magatama_stats(&mut self, sign: i32) {
+        let adds = crate::level_rules::magatama_adds(self);
+        if let Some(hero) = self.party.first_mut() {
+            for (s, a) in hero.stats.iter_mut().zip(adds) {
+                *s = (i32::from(*s) + a * sign) as i8;
+            }
+        }
+        if sign > 0 {
+            self.keep_shares();
+        }
+    }
+
+    /// The hero's most life and magic by the stats now, with as large a share of them left as before.
+    fn keep_shares(&mut self) {
+        let Some(hero) = self.party.first_mut() else { return };
+        let (hp, mp) = crate::party::max_hp_mp(hero);
+        let share = |now: u16, was: u16, most: u16| match was {
+            0 => 0,
+            _ => ((u32::from(most) * ((u32::from(now) << 10) / u32::from(was))) >> 10) as u16,
+        };
+        (hero.hp, hero.mp) = (share(hero.hp, hero.max_hp, hp), share(hero.mp, hero.max_mp, mp));
+        (hero.max_hp, hero.max_mp) = (hp, mp);
     }
 
     /// Add `n` macca (or take them away), within what the party can carry.
@@ -385,6 +414,22 @@ impl GlobalWork {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_magatama_changes_the_heros_stats_and_leaves_none_behind() {
+        let hero = crate::global::Unit { flag: 7, level: 5, stats: [4, 3, 3, 4, 3, 3], ..Default::default() };
+        let (hp, mp) = crate::party::max_hp_mp(&hero);
+        let hero = crate::global::Unit { max_hp: hp, hp: hp / 2, max_mp: mp, mp, ..hero };
+        let mut g = GlobalWork { party: vec![hero.clone()], ..GlobalWork::default() };
+        assert!(g.add_magatama(1) && g.add_magatama(2));
+        g.wear_magatama(1);
+        // Strength 2, vitality 2, and so on; life keeps its share (a half).
+        assert_eq!(g.party[0].stats, [6, 2, 4, 6, 4, 4]);
+        assert_eq!((g.party[0].max_hp, g.party[0].hp, g.party[0].mp), (66, 33, g.party[0].max_mp));
+        g.wear_magatama(2);
+        g.remove_magatama();
+        assert_eq!((g.party[0].stats, g.party[0].max_hp), (hero.stats, hero.max_hp));
+    }
 
     #[test]
     fn the_moon_ages_with_steps_while_it_moves() {

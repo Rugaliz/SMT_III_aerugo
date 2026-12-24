@@ -24,6 +24,8 @@ pub struct UiText {
 pub enum UiDraw {
     Quad(UiQuad),
     Text(UiText),
+    /// The scene, its middle at this point of the canvas (from the canvas's own middle).
+    Scene([f32; 2]),
 }
 
 /// The root canvas size in canvas units.
@@ -73,7 +75,7 @@ impl UiTree {
             .into_iter()
             .filter_map(|d| match d {
                 UiDraw::Quad(q) => Some(q),
-                UiDraw::Text(_) => None,
+                UiDraw::Text(_) | UiDraw::Scene(_) => None,
             })
             .collect()
     }
@@ -102,6 +104,11 @@ impl UiTree {
         } else {
             above.clip
         };
+        if n.scene {
+            let [x, y, w, h] = rect;
+            let p = m.apply([x + w * 0.5, y + h * 0.5, 0.0]);
+            out.push((order, UiDraw::Scene([p[0], p[1]])));
+        }
         if let Some(img) = &n.image
             && img.enabled
         {

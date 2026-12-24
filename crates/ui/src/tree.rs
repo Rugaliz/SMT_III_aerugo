@@ -211,6 +211,8 @@ pub struct Node {
     pub size_fitter: Option<SizeFitter>,
     pub tex_switch: Option<crate::tex_switch::TexSwitch>,
     pub language_position: Option<crate::tex_switch::LanguagePosition>,
+    /// The scene is shown here (the node's own picture is not drawn).
+    pub scene: bool,
     /// What is below the node shows only inside its rectangle.
     pub mask: bool,
     /// The node is a canvas of its own with this sorting order: it and what is below it is drawn with the other
@@ -274,6 +276,7 @@ impl UiTree {
             size_fitter: None,
             tex_switch: None,
             language_position: None,
+            scene: false,
             mask: false,
             sorting_order: Some(ROOT_SORTING_ORDER),
             links: HashMap::new(),
@@ -323,6 +326,7 @@ impl UiTree {
                 text: n.text.clone(),
                 tex_switch: n.tex_switch.clone(),
                 language_position: n.language_position.clone(),
+                scene: false,
                 mask: n.mask,
                 animator: n.animator.clone().map(AnimatorState::new),
                 clips: n.clips.clone(),

@@ -18,7 +18,7 @@ mod text;
 mod video;
 
 pub use scene::{
-    Bloom, Caster, DepthOfField, HoldFilter, RipplePass, Sampling, SceneFrame, SceneVertex, ScreenBlur,
+    Bloom, Caster, DepthOfField, HoldFilter, Laid, RipplePass, Sampling, SceneFrame, SceneVertex, ScreenBlur,
     SkyFilter, SurfaceDraw, SurfaceParams, SurfaceState,
 };
 pub use text::{DrawItem, TextDraw, TextGlobals, TextVertex};
@@ -929,7 +929,7 @@ impl Gfx {
                 cmd,
                 &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&attach),
             );
-            if let Some(p) = prepared.as_ref().and_then(|p| p.present.as_ref()) {
+            if let Some(p) = prepared.as_ref().filter(|p| !p.in_items).and_then(|p| p.present.as_ref()) {
                 self.draw_post(cmd, p);
             }
             let vp = vk::Viewport {
@@ -948,6 +948,17 @@ impl Gfx {
             for item in items {
                 let s = match item {
                     DrawItem::Sprite(s) => s,
+                    DrawItem::Scene(shift) => {
+                        if let Some(p) =
+                            prepared.as_ref().filter(|p| p.in_items).and_then(|p| p.present.as_ref())
+                        {
+                            self.draw_post_at(cmd, p, *shift);
+                            d.cmd_set_viewport(cmd, 0, &[vp]);
+                            d.cmd_set_scissor(cmd, 0, &[area]);
+                            bound = None;
+                        }
+                        continue;
+                    }
                     DrawItem::Text(t) => {
                         let Some(r) = text_ranges.next() else { continue };
                         if r.count == 0 {

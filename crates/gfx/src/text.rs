@@ -69,6 +69,8 @@ pub struct TextDraw {
 pub enum DrawItem {
     Sprite(crate::Sprite),
     Text(Box<TextDraw>),
+    /// The scene, when it is not drawn under everything, moved right and down by so many pixels.
+    Scene([f32; 2]),
 }
 
 struct Buffer {
@@ -235,7 +237,7 @@ impl Gfx {
             .iter()
             .filter_map(|i| match i {
                 DrawItem::Text(t) => Some(t.as_ref()),
-                DrawItem::Sprite(_) => None,
+                DrawItem::Sprite(_) | DrawItem::Scene(_) => None,
             })
             .collect();
         if texts.is_empty() {

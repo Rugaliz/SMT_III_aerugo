@@ -211,6 +211,18 @@ pub struct SceneFrame {
     pub hold: bool,
     /// The image becomes the one the next frames' blurs look back at (once per game tick).
     pub accumulate: bool,
+    /// Whether it fills the screen, or is laid over what is drawn before it.
+    pub laid: Laid,
+}
+
+/// How the finished scene goes on the screen: alone under all else, or where the items have it, over what lies there
+/// (its clear parts let that through) or added to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Laid {
+    #[default]
+    Alone,
+    Over,
+    Added,
 }
 
 /// How a texture is sampled.
@@ -332,7 +344,8 @@ pub(crate) struct SceneRenderer {
     sampler: vk::Sampler,
     modules: HashMap<&'static str, vk::ShaderModule>,
     surface_pipelines: HashMap<SurfaceState, vk::Pipeline>,
-    post_pipelines: HashMap<(&'static str, vk::Format), vk::Pipeline>,
+    /// By shader, target format and how they are laid over it.
+    post_pipelines: HashMap<(&'static str, vk::Format, Laid), vk::Pipeline>,
     frames: Vec<SceneFrameData>,
     ubo_stride: u64,
     targets: Option<Targets>,
@@ -904,9 +917,14 @@ impl Gfx {
         Ok(p)
     }
 
-    fn post_pipeline(&mut self, shader: &'static str, format: vk::Format) -> Result<vk::Pipeline> {
+    fn post_pipeline(
+        &mut self,
+        shader: &'static str,
+        format: vk::Format,
+        laid: Laid,
+    ) -> Result<vk::Pipeline> {
         let s = self.scene.as_ref().context("scene renderer")?;
-        if let Some(&p) = s.post_pipelines.get(&(shader, format)) {
+        if let Some(&p) = s.post_pipelines.get(&(shader, format, laid)) {
             return Ok(p);
         }
         let stages = [
@@ -929,9 +947,18 @@ impl Gfx {
             .line_width(1.0);
         let ms = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let blend =
-            [vk::PipelineColorBlendAttachmentState::default()
-                .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let (src, dst) = match laid {
+            Laid::Alone => (vk::BlendFactor::ONE, vk::BlendFactor::ZERO),
+            Laid::Over => (vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA),
+            Laid::Added => (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE),
+        };
+        let blend = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(laid != Laid::Alone)
+            .src_color_blend_factor(src)
+            .dst_color_blend_factor(dst)
+            .src_alpha_blend_factor(src)
+            .dst_alpha_blend_factor(dst)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
         let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
         let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
@@ -954,7 +981,7 @@ impl Gfx {
                 .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
                 .map_err(|(_, e)| e)?[0]
         };
-        self.scene.as_mut().context("scene renderer")?.post_pipelines.insert((shader, format), p);
+        self.scene.as_mut().context("scene renderer")?.post_pipelines.insert((shader, format, laid), p);
         Ok(p)
     }
 
@@ -1321,7 +1348,7 @@ impl Gfx {
             }
             let format = self.sc.format;
             let view = t.color[cur];
-            let pass = self.post_pass(
+            let mut pass = self.post_pass(
                 "present.frag",
                 (vk::ImageView::null(), self.sc.extent, format),
                 [Source::View(view), Source::None, Source::None],
@@ -1329,6 +1356,10 @@ impl Gfx {
                 slot,
                 stride,
             )?;
+            if scene.laid != Laid::Alone {
+                pass.pipeline = self.post_pipeline("present.frag", format, scene.laid)?;
+                out.in_items = true;
+            }
             out.present = Some(pass);
         }
         if let Some(t) = self.scene.as_mut().and_then(|s| s.targets.as_mut()) {
@@ -1352,7 +1383,7 @@ impl Gfx {
         *slot += 1;
         self.write_scene_buffer(2, at as usize, bytemuck::cast_slice(params))?;
         Ok(PostPass {
-            pipeline: self.post_pipeline(shader, target.2)?,
+            pipeline: self.post_pipeline(shader, target.2, Laid::Alone)?,
             set: self.texture_set(sources)?,
             ubo: at as u32,
             view: target.0,
@@ -1490,8 +1521,13 @@ impl Gfx {
 
     /// Draw a full-screen pass into the current rendering.
     pub(crate) fn draw_post(&self, cmd: vk::CommandBuffer, pass: &PostPass) {
+        self.draw_post_at(cmd, pass, [0.0; 2]);
+    }
+
+    /// Likewise, moved right and down by `shift` pixels.
+    pub(crate) fn draw_post_at(&self, cmd: vk::CommandBuffer, pass: &PostPass, shift: [f32; 2]) {
         let Some(s) = &self.scene else { return };
-        self.flipped_viewport(cmd, pass.extent);
+        self.flipped_viewport_at(cmd, pass.extent, shift);
         // SAFETY: recording inside a rendering whose format the pipeline was made for.
         unsafe {
             self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pass.pipeline);
@@ -1509,9 +1545,13 @@ impl Gfx {
 
     /// Viewport with y up.
     fn flipped_viewport(&self, cmd: vk::CommandBuffer, e: vk::Extent2D) {
+        self.flipped_viewport_at(cmd, e, [0.0; 2]);
+    }
+
+    fn flipped_viewport_at(&self, cmd: vk::CommandBuffer, e: vk::Extent2D, [x, y]: [f32; 2]) {
         let vp = vk::Viewport {
-            x: 0.0,
-            y: e.height as f32,
+            x,
+            y: e.height as f32 + y,
             width: e.width as f32,
             height: -(e.height as f32),
             min_depth: 0.0,
@@ -1630,6 +1670,8 @@ pub(crate) struct PreparedScene {
     casters: Vec<PreparedSurface>,
     passes: Vec<PostPass>,
     pub(crate) present: Option<PostPass>,
+    /// It is drawn where the items have it, not under them.
+    pub(crate) in_items: bool,
 }
 
 /// The sky filter's grid as `sky_grid.glsl` reads it (p1 from y on, p2..p31).

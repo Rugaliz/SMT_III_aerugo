@@ -47,6 +47,7 @@ pub mod ground;
 pub mod input;
 mod item_tables;
 pub mod kernel;
+mod level_poses;
 pub mod level_rules;
 mod level_tables;
 pub mod level_up;

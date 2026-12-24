@@ -1,7 +1,7 @@
 //! Level ups after a battle: the hero's points, the magatama's skills and whims, then each demon with the experience:
 //! its points, skills, a skill turning into another, a gift, and changing into another demon.
 //!
-//! Not ported: the units' models and their reactions, the pictures and effects of the magatama's whims, the scene of a
+//! Not ported: the pictures and effects of the magatama's whims, the scene of a
 //! demon changing (it changes without it), and achievements.
 
 use crate::battle_panel::{Gauge, status_sign};
@@ -9,6 +9,7 @@ use crate::battle_rewards;
 use crate::event::EventHost;
 use crate::global::{GlobalWork, Unit};
 use crate::input::Check;
+use crate::level_poses::{POSES, REACTIONS};
 use crate::level_rules::{
     self as rules, CHANGED_SKILL, Change, HERO, IN_USE, RAISED, SKILLS, STAT_MOST, Turn,
 };
@@ -16,6 +17,7 @@ use crate::level_tables::{BENTS, MAGATAMA};
 use crate::message::Notice;
 use crate::party;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
+use crate::scene;
 use crate::sequence::{self, CallData, SequenceHooks};
 
 pub const SEQUENCE: i32 = 15;
@@ -91,6 +93,27 @@ const MOST_ITEMS: i32 = 99;
 const TEXT_PLAIN: u8 = 0;
 const TEXT_CHOSEN: u8 = 0x15;
 const TEXT_NEXT: u8 = 0xE;
+/// The models' kind, the camera's distance and field of view (radians), and the light they stand in.
+const MODELS: i32 = 6;
+const CAMERA_BACK: f32 = -400.0;
+const CAMERA_FOVY: f32 = 0.755_19;
+const LIGHT: [f32; 3] = [1.0; 3];
+const LIGHT_DIR: [f32; 3] = [0.96, 0.36, 0.44];
+const AMBIENT: [f32; 3] = [0.48, 0.45, 0.54];
+const FOG_COLOR: [f32; 3] = [0.1; 3];
+const FOG: [f32; 4] = [255.0, 255.0, 2000.0, 30000.0];
+const SOFTEN: (f32, f32) = (0.0, 5.0);
+/// Ticks a new model waits before it is shown.
+const MODEL_WAITS: u8 = 3;
+/// A cursed hero's waiting motion, and the demons whose picture is added to what is behind.
+const CURSED_MOTION: i16 = 0x1A;
+const ADDED: [u16; 2] = [0x33, 0x57];
+/// What demons answer: a level up, a gift taken, a skill changed or left as it is, a gift refused.
+const R_LEVEL: usize = 0;
+const R_GIFT: usize = 1;
+const R_TURNED: usize = 2;
+const R_NOT_TURNED: usize = 3;
+const R_NO_GIFT: usize = 4;
 const HIDDEN_SKILL: &str = "\u{ff1f}";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -155,6 +178,8 @@ pub struct LevelScreen {
     pub coming: Vec<(String, u8)>,
     pub cursor: Option<usize>,
     pub lit: Option<Lit>,
+    /// The unit's model is shown.
+    pub model: bool,
 }
 
 /// The level ups while they run.
@@ -192,6 +217,9 @@ struct LevelUp {
     item: u8,
     words: i32,
     into: Option<Box<Unit>>,
+    /// The demon whose model stands there with its unit, and the ticks before it is shown.
+    model: Option<(u16, i32)>,
+    model_waits: u8,
 }
 
 pub fn hooks<C: EventHost>() -> SequenceHooks<C> {
@@ -229,6 +257,7 @@ fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
         s.kill(ctx, id, 1);
     }
     ctx.battle_view().show_level_up(None);
+    ctx.scene().begin(0);
     0
 }
 
@@ -269,6 +298,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
         sounds.fade_out_music_number(backend, n);
         s.request_end(id);
     } else {
+        w.show_model(ctx);
         let screen = w.screen(ctx);
         ctx.battle_view().show_level_up(Some(&screen));
     }
@@ -319,6 +349,51 @@ fn step(row: &mut usize, n: usize, by: i32, pressed: bool) -> bool {
 }
 
 impl LevelUp {
+    /// The model of the unit being raised, in a scene of its own.
+    fn show_model<C: EventHost>(&mut self, ctx: &mut C) {
+        let u = self.unit(ctx.global());
+        let (id, cursed) = (u.id, u.bad_status & CURSE != 0);
+        if self.model.is_some_and(|m| m.0 == id) {
+            self.model_waits = self.model_waits.saturating_sub(1);
+            return;
+        }
+        let Some(&(motion, pos, turned)) = POSES.get(usize::from(id)) else { return };
+        let scene = ctx.scene();
+        // (An area's number only keeps the scene on; it has no map.)
+        scene.begin_area((0, 0));
+        scene.in_screen = Some(ADDED.contains(&id));
+        scene.set_light_color(0, LIGHT);
+        scene.set_light_dir(0, LIGHT_DIR);
+        scene.set_ambient(0, AMBIENT);
+        scene.set_fog_color(0, FOG_COLOR);
+        scene.set_fog(0, FOG);
+        scene.set_soften(0, SOFTEN.0, SOFTEN.1);
+        let camera = scene.create_camera();
+        scene.set_camera_pos(camera, [0.0, 0.0, CAMERA_BACK - pos[2]]);
+        scene.select_camera_fovy(camera, CAMERA_FOVY);
+        self.model_waits = MODEL_WAITS;
+        let Some(unit) = scene::add_model_unit(ctx, MODELS, id.into()) else {
+            log::warn!("demon {id} has no model");
+            return;
+        };
+        if let Some(m) = ctx.scene().unit_mut(unit) {
+            (m.place.pos, m.half_turn) = ([pos[0], pos[1], 0.0], false);
+            m.place.rot = scene::standing([turned[0], turned[1] + 180.0, turned[2]]);
+        }
+        let motion = if id == 0 && cursed { CURSED_MOTION } else { motion };
+        ctx.scene().start_motion(unit, motion.into(), 0, 0, 1);
+        self.model = Some((id, unit));
+    }
+
+    /// A demon answers with a motion.
+    fn react<C: EventHost>(&mut self, ctx: &mut C, what: usize) {
+        self.show_model(ctx);
+        let Some((id, unit)) = self.model.filter(|m| m.0 != 0) else { return };
+        if let Some(&n) = REACTIONS.get(usize::from(id)).map(|r| &r[what]).filter(|n| **n >= 0) {
+            ctx.scene().start_motion(unit, n.into(), 0, 0, 0);
+        }
+    }
+
     fn say<C: EventHost>(&mut self, ctx: &mut C, n: i32) {
         ctx.with_messages(|m, env| self.notice.start(n, m, env));
         self.busy = true;
@@ -453,6 +528,7 @@ impl LevelUp {
                 self.learns = rules::learned(&u, self.from);
                 self.learns.reverse();
                 self.heal_bounds(ctx);
+                self.react(ctx, R_LEVEL);
             }
             State::DemonSkill => {
                 self.unit(ctx.global()).flag &= !RAISED;
@@ -641,10 +717,12 @@ impl LevelUp {
                     }
                     log::info!("level up: a gift, item {}", self.item);
                     self.say(ctx, self.words);
+                    self.react(ctx, R_GIFT);
                     self.step = 1;
                 }
                 0 => {
                     self.say(ctx, M_GIFT_NO);
+                    self.react(ctx, R_NO_GIFT);
                     self.step = 2;
                 }
                 1 => {
@@ -798,6 +876,7 @@ impl LevelUp {
                 if let Some((slot, new)) = changes {
                     log::info!("level up: skill {slot} turns into {new}");
                     self.put_skill(ctx, slot, new);
+                    self.react(ctx, R_TURNED);
                 }
                 self.step = 1;
             }
@@ -806,6 +885,7 @@ impl LevelUp {
                     self.unit(ctx.global()).flag &= !CHANGED_SKILL;
                 }
                 self.say(ctx, M_TURN_NO);
+                self.react(ctx, R_NOT_TURNED);
                 self.step = 2;
             }
             1 => {
@@ -969,6 +1049,7 @@ impl LevelUp {
             coming,
             cursor,
             lit: self.lit,
+            model: self.model.is_some() && self.model_waits == 0,
         }
     }
 }

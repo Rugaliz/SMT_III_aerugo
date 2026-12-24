@@ -532,6 +532,14 @@ pub(crate) fn quat_y(angle: f32) -> [f32; 4] {
     [0.0, s, 0.0, c]
 }
 
+/// A model's turn from its angles in degrees (about z, then x, then y), as a placement holds it.
+pub(crate) fn standing([x, y, z]: [f32; 3]) -> [f32; 4] {
+    let half = |a: f32| (a.to_radians() * 0.5).sin_cos();
+    let ((sx, cx), (sz, cz)) = (half(x), half(z));
+    let q = quat_mul(quat_y(y.to_radians()), quat_mul([sx, 0.0, 0.0, cx], [0.0, 0.0, sz, cz]));
+    [q[0], -q[1], q[2], q[3]]
+}
+
 /// `q` scaled to length 1 (unchanged when of no length).
 pub(crate) fn quat_normalized(q: [f32; 4]) -> [f32; 4] {
     let n = q.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -851,6 +859,8 @@ pub struct SceneState {
     pub ambient: Value<3>,
     /// Fog color bytes over 255.
     pub fog_color: Value<3>,
+    /// The scene is shown inside a menu's screen, over what is behind it (or added to that).
+    pub in_screen: Option<bool>,
     /// Maximum, minimum, near, far.
     pub fog: Value<4>,
     lights: Vec<FieldLight>,
