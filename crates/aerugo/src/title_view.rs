@@ -127,6 +127,8 @@ pub struct TitleScreens {
     pub(crate) levels: Option<crate::level_view::LevelNodes>,
     /// The camp menu, while it is open.
     pub(crate) camp: Option<crate::camp_view::CampNodes>,
+    /// A fountain's or shop's interface, while the player is there.
+    pub(crate) place: Option<crate::place_view::PlaceNodes>,
     /// A terminal's interface, while the player is at one.
     pub(crate) terminal: Option<Option<NodeId>>,
     pub(crate) prompt: Option<NodeId>,
@@ -168,6 +170,7 @@ impl TitleScreens {
             results: None,
             levels: None,
             camp: None,
+            place: None,
             terminal: None,
             prompt: None,
             location: None,

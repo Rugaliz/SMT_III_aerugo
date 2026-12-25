@@ -10,12 +10,14 @@ use crate::collision::Collision;
 use crate::demon_search::{self, Search};
 use crate::encounter;
 use crate::event::{self, EventHost};
+use crate::facility::Visit;
 use crate::field_effects::{self, AreaEffectGroups};
 use crate::field_files::{
     self, DOOR_AFTER_EVENT, Door, LEADS_TO_EVENT, LEADS_TO_FACILITY, LEADS_TO_FIELD, LEADS_TO_LIFT, Lift,
     Look, LookExtra, LookPack, LookView, MESSAGE_LINES, Sky,
 };
 use crate::field_music::{self, Special};
+use crate::fountain;
 use crate::global::{MOON_MOVES, MOON_SHOWN};
 use crate::ground::{self, Area, Touch};
 use crate::input::Check;
@@ -31,6 +33,7 @@ use crate::scene_files::{self, AreaEffects, FieldObjects};
 use crate::script::Script;
 use crate::script_process::{self, ScriptProcessHost};
 use crate::sequence::{self, CallData, SequenceHooks};
+use crate::shop;
 use crate::sky;
 use crate::talk::{self, Talk};
 use crate::terminal;
@@ -387,6 +390,8 @@ pub trait FieldView {
     fn show_camp(&mut self, shown: Option<crate::camp::Shown>);
     /// Show a terminal's interface as it is this tick, or put it away.
     fn show_terminal(&mut self, screen: Option<&crate::terminal::TerminalScreen>);
+    /// Show a fountain's or shop's interface as it is this tick, or put it away.
+    fn show_place(&mut self, screen: Option<&crate::facility::PlaceScreen>);
     /// Show the prompt; a prompt already shown keeps its text.
     fn show_prompt(&mut self, text: &str);
     fn hide_prompt(&mut self);
@@ -555,13 +560,23 @@ fn go_through<C: ScriptProcessHost>(
     call(s, entry);
 }
 
-/// The facilities doors lead to: a terminal, and a small one (before them the shops and the fusion).
+/// The facilities doors lead to: a shop, a terminal, a small one, and a fountain (between them another shop, and the
+/// fusion).
+const TO_SHOP: i16 = 0;
 const TO_TERMINAL: i16 = 3;
 const TO_SMALL_TERMINAL: i16 = 4;
+const TO_FOUNTAIN: i16 = 5;
 
 /// Go into the facility a door leads to.
 fn enter_facility<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, door: &Door) {
     let small = match door.field {
+        TO_SHOP | TO_FOUNTAIN => {
+            let f = ctx.field();
+            let visit = Visit { field: f.field, area: f.area, kind: door.field, number: door.area };
+            fade_music_out(ctx);
+            let to = if door.field == TO_SHOP { shop::SEQUENCE } else { fountain::SEQUENCE };
+            return sequence::call(s, to, Some(Rc::new(visit) as CallData), 4, false);
+        }
         TO_TERMINAL => false,
         TO_SMALL_TERMINAL => true,
         k => return log::warn!("facilities of kind {k} are not ported"),
@@ -803,6 +818,27 @@ pub fn call_terminal<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, small: boo
     };
     ctx.field().area = 1;
     go_through(ctx, s, number, &door, field);
+}
+
+/// Back from a fountain or shop, to where it was entered from.
+pub fn call_visited<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, v: Visit) {
+    let f = ctx.field();
+    let (loaded, search, look_record, talk) = (f.loaded, f.search, f.look_record, f.talk.entering());
+    *f = FieldState { loaded, search, look_record, talk, ..FieldState::default() };
+    ctx.load_event_bundle(&key(v.field));
+    let doors = load_doors(ctx, v.field);
+    let found = doors.into_iter().enumerate().find(|(_, d)| {
+        (d.flag == 0 || ctx.global().flag(i32::from(d.flag)))
+            && d.kind == field_files::DOOR_TERMINAL
+            && i32::from(d.from) == v.area
+            && (d.event, d.leaves) == (v.kind, v.number)
+            && d.leads_to == LEADS_TO_FIELD
+    });
+    let Some((number, door)) = found else {
+        return log::error!("field {} has no door for {v:?}", v.field);
+    };
+    ctx.field().area = v.area;
+    go_through(ctx, s, number, &door, v.field);
 }
 
 /// Go on where a game was suspended.

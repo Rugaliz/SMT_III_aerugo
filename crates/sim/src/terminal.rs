@@ -9,7 +9,8 @@ use crate::config::Cursor;
 use crate::cut;
 use crate::encounter;
 use crate::event;
-use crate::field::{self, FieldState};
+use crate::facility::Visit;
+use crate::field;
 use crate::global::GlobalWork;
 use crate::input::Check;
 use crate::load_game::{self, LoadHost};
@@ -97,6 +98,8 @@ enum EventStage {
 pub struct Facility {
     pub signals: [bool; 8],
     pub values: [i32; 16],
+    /// Where the guest of a fountain or shop came from.
+    pub(crate) visit: Visit,
     open: bool,
     /// The event's script may go on: the menu is over.
     over: bool,
@@ -109,6 +112,11 @@ pub struct Facility {
 }
 
 impl Facility {
+    /// A fountain or shop entered from the field.
+    pub(crate) fn visited(visit: Visit) -> Self {
+        Self { visit, ..Self::default() }
+    }
+
     /// The event's script asks after the menu: 0 it is over, 1 it goes on, 2 someone is to talk.
     pub fn ask(&mut self) -> i32 {
         if self.over || !self.open {
@@ -770,11 +778,6 @@ impl Terminal {
         });
         Some(TerminalScreen { name: name(ctx, self.small, self.number), entries, list })
     }
-}
-
-/// The facility the field's scripts speak to.
-pub fn facility(f: &mut FieldState) -> &mut Facility {
-    &mut f.facility
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! What the field shows on the interface: the title of a place on entering it.
 
 use aerugo_sim::camp::Shown;
+use aerugo_sim::facility::PlaceScreen;
 use aerugo_sim::field::FieldView;
 use aerugo_sim::picture::PicturePlace;
 use aerugo_sim::terminal::TerminalScreen;
@@ -52,6 +53,10 @@ impl FieldView for TitleScreens {
 
     fn show_terminal(&mut self, screen: Option<&TerminalScreen>) {
         self.draw_terminal(screen);
+    }
+
+    fn show_place(&mut self, screen: Option<&PlaceScreen>) {
+        self.draw_place(screen);
     }
 
     fn show_prompt(&mut self, text: &str) {

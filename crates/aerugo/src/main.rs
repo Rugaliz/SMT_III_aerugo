@@ -25,6 +25,7 @@ mod magatama_view;
 mod messages;
 mod movie;
 mod name_view;
+mod place_view;
 mod player_files;
 mod saves_file;
 mod scene_view;

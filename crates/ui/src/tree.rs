@@ -702,7 +702,13 @@ impl UiTree {
         }
     }
 
-    /// Set a text component's extra line spacing.
+    /// Set the size of a text component's letters.
+    pub fn set_text_size(&mut self, id: NodeId, size: f32) {
+        if let Some(t) = &mut self.node_mut(id).text {
+            t.style.font_size = size;
+        }
+    }
+
     /// Set a text component's color.
     pub fn set_text_color(&mut self, id: NodeId, c: Color) {
         if let Some(t) = &mut self.node_mut(id).text {
@@ -710,6 +716,7 @@ impl UiTree {
         }
     }
 
+    /// Set a text component's extra line spacing.
     pub fn set_text_line_spacing(&mut self, id: NodeId, spacing: f32) {
         if let Some(t) = &mut self.nodes[id.0 as usize].text {
             t.style.line_spacing = spacing;

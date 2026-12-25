@@ -89,7 +89,7 @@ const YES_SOUND: u32 = 0x11;
 
 const FADE_LEAVE: u16 = 15;
 /// The downloadable content with the grimoires.
-const GRIMOIRES_CONTENT: i32 = 10;
+pub(crate) const GRIMOIRES_CONTENT: i32 = 10;
 /// Rows a list shows, and how near its ends the cursor pushes it.
 const ROWS: usize = 8;
 const PUSH: usize = 2;
@@ -118,30 +118,42 @@ const T_ITEMS: [i32; 4] = [12, 21, 13, 14];
 const T_UNITS: [i32; 3] = [18, 19, 20];
 
 /// A list longer than its window.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct List {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct List {
     len: usize,
-    top: usize,
+    /// The rows of the window.
+    rows: usize,
+    pub(crate) top: usize,
     /// The row of the window.
-    row: usize,
+    pub(crate) row: usize,
     /// As a [`Cursor`]'s.
-    stop: i32,
+    pub(crate) stop: i32,
+}
+
+impl Default for List {
+    fn default() -> Self {
+        Self::in_window(0, ROWS)
+    }
 }
 
 impl List {
     fn new(len: usize) -> Self {
-        Self { len, ..Self::default() }
+        Self::in_window(len, ROWS)
     }
 
-    fn at(&self) -> usize {
+    pub(crate) fn in_window(len: usize, rows: usize) -> Self {
+        Self { len, rows, top: 0, row: 0, stop: 0 }
+    }
+
+    pub(crate) fn at(&self) -> usize {
         self.top + self.row
     }
 
     fn window(&self) -> usize {
-        self.len.min(ROWS)
+        self.len.min(self.rows)
     }
 
-    fn step(&mut self, by: i32) {
+    pub(crate) fn step(&mut self, by: i32) {
         if self.len < 2 {
             self.stop = 2;
         } else if by == 0 {
@@ -169,9 +181,9 @@ impl List {
     }
 
     /// The list has `len` rows now.
-    fn resize(&mut self, len: usize) {
+    pub(crate) fn resize(&mut self, len: usize) {
         if self.len == 0 {
-            *self = Self::new(len);
+            *self = Self::in_window(len, self.rows);
         } else if len != self.len {
             let window = self.window();
             if len >= window && len < self.len && len - self.top.min(len) < window {
@@ -390,7 +402,7 @@ fn text<C: EventHost>(ctx: &C, n: i32) -> String {
     ctx.localized(&format!("<CAMP_L{n:04}>"))
 }
 
-fn unit_name<C: EventHost>(ctx: &mut C, u: &Unit) -> String {
+pub(crate) fn unit_name<C: EventHost>(ctx: &mut C, u: &Unit) -> String {
     let name = if u.flag & HERO != 0 {
         variable_text(ctx, VARIABLE_NICKNAME, 0)
     } else {
@@ -1235,7 +1247,7 @@ fn change_words(change: Option<(i32, i32)>, level: i32, hero: i32) -> i32 {
 }
 
 /// A bar here shows 5 percent more or less than empty and full at least.
-fn gauge(now: u16, most: u16) -> Gauge {
+pub(crate) fn gauge(now: u16, most: u16) -> Gauge {
     let full = f32::from(now) / f32::from(most.max(1));
     let full = if full > 0.0 && full < 1.0 { full.clamp(0.05, 0.95) } else { full };
     Gauge { full, ..Gauge::new(now.into(), most.into()) }
@@ -1296,7 +1308,7 @@ mod tests {
 
     #[test]
     fn a_list_gets_shorter() {
-        let mut l = List { len: 12, top: 4, row: 7, stop: 0 };
+        let mut l = List { top: 4, row: 7, ..List::new(12) };
         l.resize(11);
         assert_eq!((l.top, l.row, l.at()), (3, 7, 10));
         l.resize(8);

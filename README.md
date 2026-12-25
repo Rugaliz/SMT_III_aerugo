@@ -59,7 +59,7 @@ scale, shadows, antialiasing, brightness, contrast), display, and gamepad and ke
 skills, the party, stats and the system's entries; a game suspended from it is kept in `saves.sav` beside the settings
 (`AERUGO_SAVES` names another file), in the original's format. The magatama can be looked at
 and ingested there too. Loading from the menu is not ported yet. Terminals work: travelling between them and saving, into the same
-`saves.sav`. DOWNLOADABLE CONTENTS
+`saves.sav`. Healing fountains and shops are open too. DOWNLOADABLE CONTENTS
 opens the game's page in Steam, and newly installed contents are announced once before the menu. The license
 information, the localization credits and EXIT work too.
 

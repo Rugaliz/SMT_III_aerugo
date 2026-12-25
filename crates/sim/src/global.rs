@@ -150,7 +150,7 @@ impl Default for Talks {
 }
 
 /// The most macca the party carries.
-const MOST_MACCA: i32 = 9_999_999;
+pub(crate) const MOST_MACCA: i32 = 9_999_999;
 /// Spells that wear off at a new moon, and the field flag each sets then: Estoma, Riberama, Liftoma, Lightoma.
 const SPELLS: [(u32, u32); 4] = [(1, 8), (2, 4), (4, 2), (8, 1)];
 

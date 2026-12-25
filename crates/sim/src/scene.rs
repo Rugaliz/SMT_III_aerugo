@@ -2587,8 +2587,8 @@ fn shadow_from(p: [f32; 3], way: [f32; 2], back: f32) -> [f32; 3] {
 }
 
 const FIRST_EVENT_STAGE: i32 = 500;
-/// The terminals' events, which have no list.
-const NO_LIST: std::ops::RangeInclusive<i32> = 804..=806;
+/// The events of fountains, shops and terminals, which have no list.
+const NO_LIST: std::ops::RangeInclusive<i32> = 801..=806;
 
 /// Load an event's pack and asset list. `english`: voices are English.
 pub fn load_pack<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, english: bool) {
