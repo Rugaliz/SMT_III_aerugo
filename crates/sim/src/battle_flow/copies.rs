@@ -84,6 +84,13 @@ fn piece(f: i32) -> (f32, f32) {
     ((f as f32 / SLIDES as f32).min(1.0), ripple)
 }
 
+/// Whether the unit at place `i` casts no shadow: the boss that splits, but for the real one at full moon.
+pub fn hides_shadow(encounter: i32, moon_age: i32, fight: Option<&Fight>, i: usize) -> bool {
+    encounter == ENCOUNTER
+        && ENEMY.contains(&i)
+        && (moon_age != FULL_MOON || fight.is_some_and(|f| f.split.is_some() || f.is_copy(i)))
+}
+
 impl Fight {
     /// One tick of the scene. (Its rumble is not ported.)
     pub(super) fn split_tick(&mut self, rng: &mut Rng, ev: &mut Vec<Event>) {
@@ -156,7 +163,6 @@ impl Fight {
                 self.forms[real].stat &= !F_COPY;
                 log::debug!("battle: the real one stands at place {real}");
                 if self.setup.moon_age == FULL_MOON {
-                    log::warn!("the shadow that gives the real one away is not ported");
                     ev.push(Event::Room { place: real, size: FULL_MOON_ROOM });
                 }
                 ev.push(Event::LineUp { without: 0 });

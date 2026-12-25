@@ -13,6 +13,8 @@ layout(location = 3) out vec4 v_color;
 layout(location = 4) out float v_fog;
 layout(location = 5) out vec2 v_ramp_uv;
 layout(location = 6) out vec4 v_shadow;
+layout(location = 8) out vec4 v_second;
+layout(location = 9) out float v_second_shade;
 layout(location = 7) out float v_shade;
 void main() {
     vec4 p = vec4(a_pos, 1.0);
@@ -33,6 +35,8 @@ void main() {
         + (1.0 - s.ramp_st.xy) + s.ramp_st.zw;
     v_shadow = vec4(0.0);
     v_shade = 0.0;
+    v_second = vec4(0.0);
+    v_second_shade = 0.0;
     // Fog by view depth, per vertex.
     float z = dot(s.view_z, p);
     v_fog = clamp(clamp((z + s.fog.x) / (s.fog.x - s.fog.y), 0.0, 1.0) * s.fog.z, 0.0, 1.0);

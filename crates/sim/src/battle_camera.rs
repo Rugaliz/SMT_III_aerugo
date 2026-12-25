@@ -90,6 +90,8 @@ struct StartPath {
     target: Curve,
     process: u8,
     accel: f32,
+    /// A back attack's: it has no steps of its own.
+    back: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -130,6 +132,23 @@ const SLOWING_AFTER: f32 = 0.75;
 const SLOWING: f32 = 0.965;
 const STOPPED: f32 = 0.001;
 const THIRD: f32 = 0.333_333_34;
+/// The start camera of a back attack: its speed while the enemies load, how much wider it sees both sides, the least
+/// room of the party and half size of the enemies, where the hero stands when the party is not full, how much of the
+/// distance the enemies take, and how far the way it looks goes from across to along the line between the sides
+/// (tall, giant, low and other enemies).
+const BACK_LOADING_STEP: f32 = LOADING_STEP * 0.25;
+const BACK_WIDE: f32 = 1.55;
+const BACK_PARTY_LEAST: f32 = 480.0;
+const BACK_ENEMIES_LEAST: f32 = 400.0;
+const BACK_HERO_X: f32 = -550.0;
+const BACK_NEAR: f32 = 0.75;
+const BACK_TURNS: [f32; 4] = [0.65, 0.715, 0.6635, 0.65];
+const TALL: f32 = 450.0;
+const GIANT: f32 = 800.0;
+const LOW: f32 = 150.0;
+/// A tall party before enemies that are not stands this much further back.
+const TALL_PARTY: f32 = 300.0;
+pub const STEPS_BACK: f32 = 250.0;
 
 /// The original's arctangent series.
 pub(crate) fn atan(x: f32) -> f32 {
@@ -147,6 +166,33 @@ fn length(v: [f32; 3]) -> f32 {
 fn lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     let t = t.clamp(0.0, 1.0);
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+}
+
+/// The least and the most height of some units.
+fn heights(of: &[Seen]) -> (f32, f32) {
+    let h = of.iter().map(Seen::height);
+    h.fold((f32::MAX, f32::MIN), |(low, high), h| (low.min(h), high.max(h)))
+}
+
+/// Whether the party steps back at a back attack: it is tall, and the enemies are not.
+pub fn steps_back(enemies: &[Seen], party: &[Seen]) -> bool {
+    heights(party).1 >= TALL_PARTY && heights(enemies).1 < TALL
+}
+
+/// A group's size as the camera reckons it, and its middle.
+fn group(of: &[Seen]) -> (f32, [f32; 3]) {
+    let (mut low, mut high) = ([f32::MAX; 2], [f32::MIN; 2]);
+    let (mut r, mut h) = (0.0f32, 0.0f32);
+    for s in of {
+        let (c, size) = (s.sphere_center(), s.scl * s.r);
+        for (i, v) in [c[0], c[2]].into_iter().enumerate() {
+            low[i] = low[i].min(v - size);
+            high[i] = high[i].max(v + size);
+        }
+        (r, h) = (r.max(size), h.max(s.height()));
+    }
+    let size = (high[0] - low[0]).max(high[1] - low[1]).max(h);
+    (0.25 * r + 0.5 * size, [(low[0] + high[0]) * 0.5, -h * 0.5, (low[1] + high[1]) * 0.5])
 }
 
 impl BattleCamera {
@@ -275,6 +321,64 @@ impl BattleCamera {
             target: curve(target_start, target_end),
             process: 0,
             accel: 0.0,
+            back: false,
+        });
+        self.animate(false);
+    }
+
+    /// The start camera of a back attack: from the enemies, over the party's shoulders, to both sides seen across.
+    /// (The first of the party is the hero; the party already stands back if it has to.)
+    pub fn start_back(&mut self, enemies: &[Seen], party: &[Seen], interval: f32) {
+        let Some(hero) = party.first().filter(|_| !enemies.is_empty()) else { return };
+        let (low, tall) = heights(enemies);
+        let room = party.iter().map(|p| p.scl * p.r).fold(0.0, f32::max);
+        let (party_size, mut p) = group(party);
+        (p[1], p[2]) = (0.0, p[2] - room);
+        let mut e = group(enemies).1;
+        e[1] = -low * 0.5;
+        let turn = match (tall < TALL, tall > GIANT) {
+            (true, _) if low > LOW => BACK_TURNS[0],
+            (true, _) => BACK_TURNS[2],
+            (_, true) => BACK_TURNS[1],
+            _ => BACK_TURNS[3],
+        };
+        let between = sub(e, p);
+        let l = length(between);
+        let d = between.map(|v| v / l);
+        // Across the line between the sides, on the ground.
+        let across = [0.0, d[2], -d[1]];
+        let end_way = lerp(across, d, turn);
+        let end_target = lerp(e, p, 0.5);
+        let k = atan(FOVY * BACK_WIDE * 0.5);
+        let end_distance = (l * 0.5 - room * 0.5) / k + party_size.max(BACK_PARTY_LEAST) / k;
+        let mut wide: f32 = enemies.iter().map(|e| 2.0 * e.scl * e.r).sum();
+        wide += (enemies.len() - 1) as f32 * interval;
+        let size = (wide.max(tall) * 0.5).max(BACK_ENEMIES_LEAST);
+        let target = [0.0, -tall * 0.5, PARTY_DISTANCE * 0.5];
+        let distance = size * BACK_NEAR / atan(FOVY * WIDE * 0.5);
+        let mut from = hero.sphere_center();
+        if party.len() < 4 {
+            from[0] = BACK_HERO_X;
+        }
+        from[1] = target[1];
+        let way = sub(target, from);
+        let way = way.map(|v| v / length(way));
+        let eye = |t: [f32; 3], w: [f32; 3], d: f32| std::array::from_fn(|i| t[i] - w[i] * d);
+        let eyes = [
+            eye(target, way, distance),
+            eye(target, way, end_distance),
+            eye(target, lerp(way, end_way, 0.5), end_distance),
+            eye(end_target, end_way, end_distance),
+        ];
+        let targets = [target, lerp(target, end_target, 0.333), lerp(target, end_target, 0.666), end_target];
+        let curve = |points| Curve { points, weight: 0.0, step: BACK_LOADING_STEP };
+        self.fovy = FOVY;
+        self.start = Some(StartPath {
+            eye: curve(eyes),
+            target: curve(targets),
+            process: 0,
+            accel: (LOADED_STEP - LOADING_STEP) / SPEED_UP_TICKS,
+            back: true,
         });
         self.animate(false);
     }
@@ -293,6 +397,14 @@ impl BattleCamera {
 
     fn animate(&mut self, loaded: bool) {
         let Some(p) = &mut self.start else { return };
+        if p.back {
+            if loaded {
+                let step = (p.eye.step + p.accel).min(LOADED_STEP);
+                (p.eye.step, p.target.step) = (step, step);
+            }
+            self.follow();
+            return;
+        }
         match p.process {
             0 => {
                 (p.eye.weight, p.target.weight) = (0.0, 0.0);
@@ -330,7 +442,21 @@ impl BattleCamera {
             }
             _ => return,
         }
+        self.follow();
+    }
+
+    /// The view at the path's next points.
+    fn follow(&mut self) {
+        let Some(p) = &mut self.start else { return };
         let (e, t) = (p.eye.run(), p.target.run());
+        if p.back && p.eye.weight > SLOWING_AFTER {
+            let step = p.eye.step * SLOWING;
+            let step = if step < STOPPED { 0.0 } else { step };
+            (p.eye.step, p.target.step) = (step, step);
+        }
+        if p.back && (p.eye.weight >= 1.0 || p.eye.step == 0.0) {
+            p.process = 5;
+        }
         let way = sub(t, e);
         let l = length(way);
         self.target = t;
@@ -388,6 +514,34 @@ mod tests {
         }
         assert!((c.target[0] - 50.0).abs() < 0.01);
         assert!((c.distance - 75.0 / atan(CLOSE_SLOPE)).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_back_attack_is_seen_from_across() {
+        let one = |x: f32, z: f32| Seen {
+            pos: [x, 0.0, z],
+            center: [0.0, -90.0, 0.0],
+            r: 50.0,
+            h: 180.0,
+            scl: 1.0,
+        };
+        let enemies = [one(-60.0, 400.0), one(60.0, 400.0)];
+        let party = [one(-200.0, -400.0), one(0.0, -400.0), one(200.0, -400.0)];
+        assert!(!steps_back(&enemies, &party));
+        let mut c = BattleCamera::default();
+        c.start_back(&enemies, &party, 50.0);
+        // From behind the hero first.
+        assert!(c.eye()[2] < c.target[2] && c.eye()[0] < 0.0, "{:?}", c.eye());
+        let mut n = 0;
+        while !c.start_done() {
+            c.tick(true);
+            n += 1;
+            assert!(n < 200);
+        }
+        assert!((25..80).contains(&n), "{n}");
+        // Then the middle between the sides, from above.
+        assert!(c.target[2].abs() < 60.0, "{:?}", c.target);
+        assert!(c.eye()[1] < c.target[1], "{:?}", c.eye());
     }
 
     #[test]

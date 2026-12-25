@@ -2,13 +2,14 @@
 //! its music, the encounter blur let go of, the units brought in), then the turns (`battle_flow`) until the battle
 //! is won or left, and back to the field.
 
-use crate::battle_camera::{BattleCamera, Seen};
+use crate::battle_camera::{self, BattleCamera, Seen};
 use crate::battle_effects::{ARRIVAL, Playground};
 use crate::battle_flow::{self, Event, Fight};
 use crate::battle_menu;
 use crate::battle_panel::{self, Gauge};
 use crate::battle_rewards::{self, Ask, Results};
 use crate::battle_script;
+use crate::battle_shadows;
 use crate::battle_talk;
 use crate::battle_tint::Tint;
 use crate::battle_units::{self, Form, Load};
@@ -17,6 +18,7 @@ use crate::event::EventHost;
 use crate::field_files;
 use crate::message_text::{self, TextContext, TextStart};
 use crate::process::{ProcessFn, ProcessId, Scheduler};
+use crate::scene::Casts;
 use crate::scene::{self, FieldModel};
 use crate::scene_files::FieldObjects;
 use crate::sequence::{self, CallData, SequenceHooks};
@@ -204,8 +206,14 @@ struct Battle {
     stage_camera: Option<i32>,
     start_camera: bool,
     tint: Tint,
+    shadows: battle_shadows::Shadows,
+    /// A skill (or the intro) lights the stage.
+    skill_on: bool,
     /// The effects playing on units.
     playground: Playground,
+    /// What the banner says before the turns start; the party stands further back until then.
+    notice: battle_panel::Banner,
+    stands_back: bool,
     /// Who strikes first (battle state bits), and the turns once both sides stand.
     start_state: u32,
     fight: Option<Fight>,
@@ -309,6 +317,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
         let forms = b.fight.as_ref().map_or_else(|| b.forms.clone(), |f| standing(&b.forms, f));
         b.playground.tick(ctx, &forms);
         fade_units(ctx, &mut b);
+        shadows(ctx, &mut b);
     }
     place_numbers(ctx, &mut b);
     show_panels(ctx, &b);
@@ -335,8 +344,9 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
 }
 
 /// The text tables the battle's interface reads: names of commands and what commands and skills do.
+const MESSAGES: (&str, &str) = ("battle", "DATJYOKYOHELP");
 const PANEL_TEXTS: [(&str, &str); 5] = [
-    ("battle", "DATJYOKYOHELP"),
+    MESSAGES,
     ("battle", "MISCACTION"),
     ("battle", "DATACTIONMISCHELP"),
     ("common", "DATSKILLHELP"),
@@ -359,7 +369,7 @@ fn show_panels<C: EventHost>(ctx: &mut C, b: &Battle) {
     ctx.battle_view().show_analysis(analysis.as_ref());
     let macca = b.fight.as_ref().and_then(|f| f.macca_shown).map(|_| ctx.global().macca);
     ctx.battle_view().show_macca(macca);
-    let banner = b.fight.as_ref().and_then(|f| f.banner.shown).map(|l| label(ctx, l));
+    let banner = b.fight.as_ref().map_or(b.notice.shown, |f| f.banner.shown).map(|l| label(ctx, l));
     let Some(p) = b.fight.as_ref().filter(|_| b.phase >= 3).and_then(Fight::panel) else {
         return ctx.battle_view().show_battle(None, banner.as_deref());
     };
@@ -920,6 +930,7 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
         }
         let mut fight = Fight::new(setup, units, forms);
         fight.items = ctx.global().items.to_vec();
+        fight.banner = b.notice;
         prepare_enemies(ctx, &mut fight);
         b.fight = Some(fight);
     }
@@ -1089,7 +1100,7 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 b.stored = true;
                 b.results = Some(Results::new(g, f.rewards, b.call.parts().0));
                 ctx.load_more_text("battle", "MISCACTION");
-                ctx.load_more_text("battle", "DATJYOKYOHELP");
+                ctx.load_more_text(MESSAGES.0, MESSAGES.1);
             }
             // The next shot sets the camera and the units shown.
             Event::ViewBack => b.old_view = None,
@@ -1099,10 +1110,12 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 }
             }
             Event::SkillStart(skill) => {
+                b.skill_on = true;
                 b.tint.start_skill(b.call.stage(), skill);
                 b.playground.lights_on();
             }
             Event::SkillEnd => {
+                b.skill_on = false;
                 b.tint.end();
                 b.playground.lights_off();
             }
@@ -1269,6 +1282,7 @@ fn prepare<C: EventHost>(ctx: &mut C, b: &mut Battle) {
     match b.prepare {
         Prepare::Start => {
             b.stage = Stage::Asked;
+            b.skill_on = true;
             b.tint.start(b.call.stage());
             b.playground.lights_on();
             b.prepare = Prepare::EventPacksFirst;
@@ -1442,6 +1456,9 @@ fn load_units<C: EventHost>(ctx: &mut C, b: &mut Battle) {
                 let unit = scene::add_model_unit(ctx, DEMON_MODELS, i32::from(demon));
                 if let Some(u) = unit.and_then(|id| ctx.scene().unit_mut(id)) {
                     (u.place.pos, u.place.rot) = (pos, rot);
+                    if b.stands_back && !b.forms[i].enemy {
+                        u.place.pos[2] -= battle_camera::STEPS_BACK;
+                    }
                 }
                 if let Some(id) = unit {
                     ctx.scene().show_unit(id, false);
@@ -1464,6 +1481,50 @@ fn load_units<C: EventHost>(ctx: &mut C, b: &mut Battle) {
             }
         }
     }
+}
+
+/// The shadows of both sides, and which units cast one.
+fn shadows<C: EventHost>(ctx: &mut C, b: &mut Battle) {
+    if b.phase < 2 {
+        return;
+    }
+    let forms = b.fight.as_ref().map_or_else(|| b.forms.clone(), |f| standing(&b.forms, f));
+    let mut units = Vec::new();
+    for (i, f) in forms.iter().enumerate().filter(|(_, f)| f.used && !f.gone) {
+        let (Some(id), Some(v)) = (f.unit, f.visual) else { continue };
+        let at = point(ctx, f, POINT_MIDDLE)
+            .unwrap_or_else(|| middle(f.pos, f.rot, v.center.map(|c| c * v.scale)));
+        let hides = battle_flow::hides_shadow(b.call.parts().0, ctx.global().moon.age, b.fight.as_ref(), i);
+        let scene = ctx.scene();
+        let motion = scene.motion_of(id);
+        let Some(u) = scene.units.iter().find(|u| u.id == id) else { continue };
+        let faint = u.transparency.is_some_and(|a| a < FAINT) && !NEVER_FAINT.contains(&f.demon);
+        let casts = match f.enemy {
+            _ if faint || hides || !battle_shadows::casts(f.demon) => Casts::Nothing,
+            true => Casts::Second,
+            false => Casts::First,
+        };
+        let dir = u.light.map_or_else(|| scene.unit_lighting(u, at).dir, |l| l.dir);
+        if u.shown && !hides {
+            units.push(battle_shadows::Caster {
+                enemy: f.enemy,
+                demon: f.demon,
+                motion,
+                middle: at,
+                room: v.size,
+                height: v.height,
+                scale: v.scale,
+                lit: [dir[0], dir[2]],
+            });
+        }
+        if let Some(u) = scene.unit_mut(id) {
+            u.casts = casts;
+        }
+    }
+    let c = &b.camera;
+    let view = battle_shadows::View { eye: c.eye(), target: c.target, fovy: c.fovy };
+    let now = b.shadows.tick(b.call.stage(), &view, &units, b.skill_on);
+    ctx.scene().battle_shadows = Some(now);
 }
 
 /// One tick of the units' entrance fades.
@@ -1490,6 +1551,10 @@ fn loaded(b: &Battle, enemy: bool) -> bool {
     b.forms.iter().filter(|f| f.used && f.enemy == enemy).all(|f| matches!(f.load, Load::Waiting | Load::In))
 }
 
+/// A unit this see-through casts no shadow, but for three demons.
+const FAINT: f32 = 0.5;
+const NEVER_FAINT: [u16; 3] = [0x20, 0x4C, 0x53];
+
 /// The model kind of demons (as scripts show them).
 const DEMON_MODELS: i32 = 1;
 /// Ticks between enemies coming in.
@@ -1508,8 +1573,9 @@ fn intro<C: EventHost>(ctx: &mut C, b: &mut Battle) {
         }
         Intro::WaitEnemies => {
             if loaded(b, true) {
-                // The party comes hidden (a back attack is not ported).
-                ask_models(b, false, true, false);
+                // The party comes hidden, but for a back attack.
+                let back = b.start_state & battle_flow::BACK_ATTACK != 0;
+                ask_models(b, false, !back, false);
                 b.intro = Some(Intro::LetIn);
             }
         }
@@ -1545,7 +1611,16 @@ fn intro<C: EventHost>(ctx: &mut C, b: &mut Battle) {
                 }
             }
         }
-        Intro::Party => b.intro = Some(Intro::WaitParty),
+        Intro::Party => {
+            if b.start_state & battle_flow::BACK_ATTACK != 0 {
+                ctx.load_more_text(MESSAGES.0, MESSAGES.1);
+                b.notice.show(battle_panel::Label::Message(
+                    battle_flow::SAYS_BEHIND,
+                    battle_panel::About::Nothing,
+                ));
+            }
+            b.intro = Some(Intro::WaitParty);
+        }
         Intro::WaitParty => {
             if loaded(b, false) {
                 for f in b.forms.iter_mut().filter(|f| f.used && !f.enemy && f.held) {
@@ -1561,6 +1636,7 @@ fn intro<C: EventHost>(ctx: &mut C, b: &mut Battle) {
                 .filter(|f| f.used)
                 .all(|f| f.unit.is_some() && !f.fading.is_some_and(battle_units::alpha_fading));
             if all && b.camera.start_done() {
+                b.skill_on = false;
                 b.tint.end();
                 b.playground.lights_off();
                 b.intro = None;
@@ -1568,6 +1644,7 @@ fn intro<C: EventHost>(ctx: &mut C, b: &mut Battle) {
         }
     }
     b.intro_ticks += 1;
+    b.notice.tick();
 }
 
 /// The point close-ups of a demon look at, if known: its bone and where it is from there.
@@ -1602,7 +1679,7 @@ fn seen(forms: &[Form], enemy: bool) -> Vec<Seen> {
             let v = f.visual?;
             Some(Seen {
                 pos: f.pos,
-                center: [v.center[0], v.center[1], v.center[2]],
+                center: middle([0.0; 3], f.rot, v.center),
                 r: v.size,
                 h: v.height,
                 scl: v.scale,
@@ -1614,7 +1691,17 @@ fn seen(forms: &[Form], enemy: bool) -> Vec<Seen> {
 /// One tick of the camera: the start camera once asked for, and the pose given to the stage's camera.
 fn camera<C: EventHost>(ctx: &mut C, b: &mut Battle) {
     if std::mem::take(&mut b.start_camera) {
-        b.camera.start(&seen(&b.forms, true), b.enemy_gap);
+        let enemies = seen(&b.forms, true);
+        if b.start_state & battle_flow::BACK_ATTACK == 0 {
+            b.camera.start(&enemies, b.enemy_gap);
+        } else {
+            b.stands_back = battle_camera::steps_back(&enemies, &seen(&b.forms, false));
+            let mut party = seen(&b.forms, false);
+            for p in party.iter_mut().filter(|_| b.stands_back) {
+                p.pos[2] -= battle_camera::STEPS_BACK;
+            }
+            b.camera.start_back(&enemies, &party, b.enemy_gap);
+        }
     }
     let loaded = b.forms.iter().filter(|f| f.used && f.enemy).all(|f| f.unit.is_some());
     b.camera.tick(loaded);

@@ -18,10 +18,16 @@ layout(location = 4) out float v_fog;
 layout(location = 5) out vec2 v_ramp_uv;
 layout(location = 6) out vec4 v_shadow;
 layout(location = 7) out float v_shade;
+layout(location = 8) out vec4 v_second;
+layout(location = 9) out float v_second_shade;
 
 // Brighter above the ground and below it.
+float above_ground(float y) {
+    return clamp((y - s.shadow.w - 0.3) * -0.2, -10.0, 0.0);
+}
+
 float height(float y) {
-    float above = clamp((y - s.shadow.w - 0.3) * -0.2, -10.0, 0.0);
+    float above = above_ground(y);
     float below = clamp((y - s.shadow.w + 1.0) * 0.4, -10.0, 0.0);
     return above + below;
 }
@@ -36,6 +42,7 @@ void main() {
         behind += int(dot(way, normalize(a_pos[i].xz - s.shadow_clip.xy)) < 0.0);
     }
     bool lit = s.mode.w == 4.0 || s.mode.w == 5.0;
+    bool second = s.second.x > 0.0 && !lit;
     if (s.shadow.z != 0.0) lit = lit || behind == 3 || down * along != 0;
     for (int i = 0; i < 3; i++) {
         gl_Position = gl_in[i].gl_Position;
@@ -47,6 +54,8 @@ void main() {
         v_ramp_uv = a_ramp_uv[i];
         v_shadow = s.shadow_view_proj * vec4(a_pos[i], 1.0);
         v_shade = lit ? 0.0 : s.shadow.x + height(a_pos[i].y) * s.shadow.y;
+        v_second = s.second_view_proj * vec4(a_pos[i], 1.0);
+        v_second_shade = second ? s.second.x + above_ground(a_pos[i].y) : 0.0;
         EmitVertex();
     }
     EndPrimitive();

@@ -8,6 +8,7 @@
 //! it needs what is not ported yet (other skills and actions, some statuses, events at a fall, game over).
 
 mod copies;
+pub use copies::hides_shadow;
 
 use std::rc::Rc;
 
@@ -101,7 +102,7 @@ const POISON_SHARE: u16 = 8;
 
 /// Battle state bits: enemies act, back attack, enemies struck first, no icons used by effects, the order kept.
 const ENEMY_TURN: u32 = battle_ai::ENEMY_TURN;
-const BACK_ATTACK: u32 = battle_ai::BACK_ATTACK;
+pub const BACK_ATTACK: u32 = battle_ai::BACK_ATTACK;
 const FIRST_STRIKE: u32 = battle_ai::FIRST_STRIKE;
 const KEEP_ICONS: u32 = 0x10000;
 const KEEP_ORDER: u32 = 0x40000;
@@ -353,6 +354,8 @@ const K_MESSAGE: u8 = 0x23;
 /// A copy fades away.
 const K_COPY_FADES: u8 = 0x2A;
 const SAYS_FLED: u8 = 0xA;
+/// (Already in the enemies' wording.)
+pub const SAYS_BEHIND: u8 = 7;
 const SAYS_DODGED: u8 = 2;
 const SAYS_DODGED_BY_ENEMY: u8 = 4;
 const SAYS_CALLED: u8 = 8;
@@ -1091,7 +1094,7 @@ pub fn first_strike(
     };
     if back {
         state |= BACK_ATTACK;
-        log::warn!("battle: a back attack (its placing and message are not ported)");
+        log::debug!("battle: a back attack");
     }
     state | ENEMY_TURN
 }

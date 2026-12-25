@@ -17,7 +17,7 @@ use aerugo_scene::model::TextureRef;
 use aerugo_scene::{Material, Model, ModelInstance};
 use aerugo_sim::GAME_TICK_HZ;
 use aerugo_sim::particles::{Picture, SpriteFrame};
-use aerugo_sim::scene::{self, FieldModel, SceneState, SceneView, Shadow, Unit};
+use aerugo_sim::scene::{self, Casts, FieldModel, SceneState, SceneView, Shadow, Unit};
 use aerugo_sim::sky::{self, FilterColors};
 use aerugo_unity::{ObjRef, Texture2D, TextureFormat};
 use anyhow::{Context, Result};
@@ -122,6 +122,8 @@ struct Builder<'a> {
     camera_rot: [f32; 4],
     fovy: f32,
     shadow: Option<(Shadow, Mat4)>,
+    /// The enemies' in battle.
+    second: Option<(Shadow, Mat4)>,
     /// Seconds the game has run.
     time: f32,
     scene: &'a SceneState,
@@ -382,7 +384,9 @@ impl SceneScreen {
         });
         let shadow = scene.shadow(alpha).filter(|_| look.shadows && gfx.draws_shadows());
         let shadow = shadow.map(|s| (s, shadow_view_proj(&s)));
+        let second = scene.second_shadow().filter(|_| shadow.is_some()).map(|s| (s, shadow_view_proj(&s)));
         frame.shadow_view_proj = shadow.map(|s| s.1.c);
+        frame.second_view_proj = second.map(|s| s.1.c);
         let view_proj = proj.mul(&view);
         let camera_rot = turn(camera.rot);
         if !self.surrounded && !scene.effect_models.is_empty() {
@@ -402,6 +406,7 @@ impl SceneScreen {
             camera_rot,
             fovy,
             shadow,
+            second,
             time: look.time,
             scene,
         };
@@ -452,6 +457,7 @@ impl SceneScreen {
                     transparency: u.transparency,
                     color: u.color,
                     ripple: u.ripple,
+                    casts: u.casts,
                     ..UnitLook::default()
                 };
                 self.add_model(gfx, &mut b, &mut m.instance, l, look, Some(m.flip_ticks));
@@ -666,8 +672,11 @@ impl SceneScreen {
                 params,
                 state,
                 textures: [main, self.toon, ramp],
-                caster: (!light.field && !light.effect)
-                    .then_some(Caster { see_through: material.see_through, front_only: material.cut_out }),
+                caster: (!light.field && !light.effect && look.casts != Casts::Nothing).then_some(Caster {
+                    see_through: material.see_through,
+                    front_only: material.cut_out,
+                    second: look.casts == Casts::Second,
+                }),
             });
         }
         self.add_particles(gfx, b, m, &world);
@@ -1163,6 +1172,8 @@ fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
             [s.caster[0] / UNIT, s.caster[1] / UNIT, sin, cos]
         }),
         ripple: [0.0; 4],
+        second_view_proj: b.second.map_or([[0.0; 4]; 4], |s| s.1.c),
+        second: [b.second.map_or(0.0, |s| s.0.strength), 0.0, 0.0, 0.0],
     }
 }
 
@@ -1170,8 +1181,9 @@ fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
 #[derive(Clone, Copy, Debug, Default)]
 struct UnitLook {
     transparency: Option<f32>,
-    /// How far it ripples.
+    /// How far it ripples, and which shadow it casts.
     ripple: f32,
+    casts: Casts,
     color: Option<[f32; 3]>,
     /// What its materials' colors are multiplied by, in place of their own.
     tint: Option<[f32; 3]>,

@@ -12,5 +12,6 @@ void main() {
     vec2 at = gl_FragCoord.xy / SIZE;
     float a = all(greaterThanEqual(at, vec2(0.002))) && all(lessThanEqual(at, vec2(0.998))) ? 1.0 : 0.0;
     if (s.see_through.x != 0.0) a *= texture(t_main, v_uv).a;
-    o_color = vec4(a, 0.0, 0.0, a);
+    // The second light's in blue.
+    o_color = s.see_through.y == 0.0 ? vec4(a, 0.0, 0.0, a) : vec4(0.0, 0.0, a, a);
 }

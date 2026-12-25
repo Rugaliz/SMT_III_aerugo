@@ -16,6 +16,7 @@ pub mod battle_rewards;
 mod battle_rule_tables;
 pub mod battle_rules;
 pub mod battle_script;
+pub mod battle_shadows;
 pub mod battle_shots;
 mod battle_skill_looks;
 pub mod battle_talk;

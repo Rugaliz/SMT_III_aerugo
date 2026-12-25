@@ -55,6 +55,9 @@ pub struct SurfaceParams {
     pub shadow: [f32; 4],
     pub shadow_clip: [f32; 4],
     pub ripple: [f32; 4],
+    pub second_view_proj: [[f32; 4]; 4],
+    /// The second shadow's strength.
+    pub second: [f32; 4],
 }
 
 /// How a surface is rasterized and blended. Blend factors and the operation use the assets' numbers.
@@ -79,6 +82,8 @@ pub struct Caster {
     pub see_through: bool,
     /// Only its front casts one.
     pub front_only: bool,
+    /// From the second light.
+    pub second: bool,
 }
 
 /// One surface.
@@ -201,6 +206,7 @@ pub struct SceneFrame {
     pub draws: Vec<SurfaceDraw>,
     /// Where shadows are cast from, if they are.
     pub shadow_view_proj: Option<[[f32; 4]; 4]>,
+    pub second_view_proj: Option<[[f32; 4]; 4]>,
     /// Near and far plane of the projection.
     pub depth_range: [f32; 2],
     pub depth_of_field: Option<DepthOfField>,
@@ -905,13 +911,16 @@ impl Gfx {
             .front_face(if mirrored { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE })
             .line_width(1.0);
         let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(ONE);
-        let (src, dst) = (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
+        // The denser of what lies over another stays.
+        let one = vk::BlendFactor::ONE;
         let blend = [vk::PipelineColorBlendAttachmentState::default()
             .blend_enable(true)
-            .src_color_blend_factor(src)
-            .dst_color_blend_factor(dst)
-            .src_alpha_blend_factor(src)
-            .dst_alpha_blend_factor(dst)
+            .color_blend_op(vk::BlendOp::MAX)
+            .alpha_blend_op(vk::BlendOp::MAX)
+            .src_color_blend_factor(one)
+            .dst_color_blend_factor(one)
+            .src_alpha_blend_factor(one)
+            .dst_alpha_blend_factor(one)
             .color_write_mask(vk::ColorComponentFlags::RGBA)];
         let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
         let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
@@ -1139,7 +1148,7 @@ impl Gfx {
         self.ensure_scene_buffer(0, size_of_val(scene.vertices.as_slice()).max(1) as u64)?;
         self.ensure_scene_buffer(1, (index_count * 4).max(1) as u64)?;
         let post_slots = 16 + 2 * MAX_BLOOM_LEVELS as u64;
-        self.ensure_scene_buffer(2, stride * (draws.len() as u64 + post_slots + 2))?;
+        self.ensure_scene_buffer(2, stride * (draws.len() as u64 + post_slots + 4))?;
         self.write_scene_buffer(0, 0, bytemuck::cast_slice(&scene.vertices))?;
         let mut first = 0usize;
         for (i, d) in draws.iter().enumerate() {
@@ -1156,11 +1165,13 @@ impl Gfx {
                 count: d.indices.len() as u32,
                 base_vertex: d.base_vertex as i32,
             });
-            if let (Some(c), Some(_)) = (d.caster, scene.shadow_view_proj) {
+            let lights = [scene.shadow_view_proj, scene.second_view_proj];
+            if let Some(c) = d.caster.filter(|c| lights[usize::from(c.second)].is_some()) {
                 out.casters.push(PreparedSurface {
                     pipeline: self.shadow_pipeline(d.state.mirrored, c.front_only)?,
                     set,
-                    ubo: ((draws.len() + usize::from(c.see_through)) * stride as usize) as u32,
+                    ubo: ((draws.len() + 2 * usize::from(c.second) + usize::from(c.see_through))
+                        * stride as usize) as u32,
                     first_index: first as u32,
                     count: d.indices.len() as u32,
                     base_vertex: d.base_vertex as i32,
@@ -1168,14 +1179,19 @@ impl Gfx {
             }
             first += d.indices.len();
         }
-        if let Some(m) = scene.shadow_view_proj {
+        for (n, m) in [scene.shadow_view_proj, scene.second_view_proj].into_iter().enumerate() {
+            let Some(m) = m else { continue };
             for (i, see_through) in [0.0f32, 1.0].into_iter().enumerate() {
-                let at = (draws.len() + i) * stride as usize;
+                let at = (draws.len() + 2 * n + i) * stride as usize;
                 self.write_scene_buffer(2, at, bytemuck::bytes_of(&m))?;
-                self.write_scene_buffer(2, at + size_of_val(&m), bytemuck::bytes_of(&[see_through; 4]))?;
+                self.write_scene_buffer(
+                    2,
+                    at + size_of_val(&m),
+                    bytemuck::bytes_of(&[see_through, n as f32, 0.0, 0.0]),
+                )?;
             }
         }
-        let mut slot = draws.len() as u64 + 2;
+        let mut slot = draws.len() as u64 + 4;
         self.prepare_post(scene, &mut out, &mut slot, stride)?;
         Ok(out)
     }

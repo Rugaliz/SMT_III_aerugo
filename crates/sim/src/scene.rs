@@ -235,6 +235,16 @@ pub struct UnitLighting {
     pub start: f32,
 }
 
+/// Which light's shadow a unit casts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Casts {
+    #[default]
+    First,
+    /// The second one's, in battles (the enemies').
+    Second,
+    Nothing,
+}
+
 /// The shadow characters cast, as a light shining from a point sees them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shadow {
@@ -654,6 +664,7 @@ pub struct Unit {
     pub transparency: Option<f32>,
     /// How much the model ripples sideways (0: not at all).
     pub ripple: f32,
+    pub casts: Casts,
     alpha: f32,
     alpha_move: Option<Move<1>>,
     /// The model's color (1 = as made), and its change over time.
@@ -856,6 +867,8 @@ pub struct SceneState {
     pub event: i32,
     /// The field and area whose scene it is.
     pub place: Option<(i32, i32)>,
+    /// The shadows of a battle: the party's and the enemies'.
+    pub battle_shadows: Option<[Shadow; 2]>,
     packs: HashMap<i32, (EventPack, Vec<ListEntry>)>,
     pub field: Option<FieldModel>,
     objects: FieldObjects,
@@ -1366,10 +1379,18 @@ impl SceneState {
 
     /// The shadow the characters cast, `t` of the way from the last tick to this one.
     pub fn shadow(&self, t: f32) -> Option<Shadow> {
+        if let Some([party, _]) = self.battle_shadows {
+            return Some(party);
+        }
         match self.place {
             Some(place) => self.player_shadow(place, t),
             None => self.event_shadow(),
         }
+    }
+
+    /// The second shadow, in battles.
+    pub fn second_shadow(&self) -> Option<Shadow> {
+        self.battle_shadows.map(|s| s[1])
     }
 
     fn event_shadow(&self) -> Option<Shadow> {
@@ -1564,6 +1585,11 @@ impl SceneState {
     }
 
     /// Start a motion: `mode` 0 plays it once and then the waiting motion, 1 loops it.
+    /// The motion a unit is in.
+    pub fn motion_of(&self, unit: i32) -> i32 {
+        self.units.iter().find(|u| u.id == unit).map_or(0, |u| u.motion)
+    }
+
     pub fn start_motion(&mut self, unit: i32, motion: i32, before: i32, smooth: i32, mode: i32) {
         if !(0..=3).contains(&mode) {
             log::warn!("motion mode {mode} is not ported");
@@ -1860,6 +1886,7 @@ impl SceneState {
 
     /// Begin an event's scene (0: end the scene).
     pub fn begin(&mut self, event: i32) {
+        self.battle_shadows = None;
         // The effects' random numbers and the screen effects (kept between events by the original) run on from scene
         // to scene.
         let effects = std::mem::take(&mut self.effects);
@@ -2792,6 +2819,7 @@ fn place_model(
         half_turn: true,
         transparency: None,
         ripple: 0.0,
+        casts: Casts::First,
         alpha: 1.0,
         alpha_move: None,
         model_color: MODEL_COLOR,
@@ -2987,6 +3015,7 @@ mod tests {
             half_turn: true,
             transparency: None,
             ripple: 0.0,
+            casts: Casts::First,
             alpha: 1.0,
             alpha_move: None,
             model_color: MODEL_COLOR,

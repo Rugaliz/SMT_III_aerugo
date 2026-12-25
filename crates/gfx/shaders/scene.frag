@@ -13,6 +13,8 @@ layout(location = 3) in vec4 v_color;
 layout(location = 4) in float v_fog;
 layout(location = 5) in vec2 v_ramp_uv;
 layout(location = 6) in vec4 v_shadow;
+layout(location = 8) in vec4 v_second;
+layout(location = 9) in float v_second_shade;
 layout(location = 7) in float v_shade;
 layout(location = 0) out vec4 o_color;
 // The output's alpha is the part of the pixel the surface covers.
@@ -81,6 +83,10 @@ vec4 field() {
     if (v_shade > 0.0) {
         vec2 at = v_shadow.xy / v_shadow.w;
         c.rgb *= 1.0 - texture(t_shadow, vec2(0.5 + 0.5 * at.x, 0.5 - 0.5 * at.y)).r * min(v_shade, 1.0);
+    }
+    if (v_second_shade > 0.0) {
+        vec2 at = v_second.xy / v_second.w;
+        c.rgb *= 1.0 - texture(t_shadow, vec2(0.5 + 0.5 * at.x, 0.5 - 0.5 * at.y)).b * min(v_second_shade, 1.0);
     }
     if (effect) c.rgb *= effect_light();
     vec3 rgb = c.rgb * (s.ambient_light.rgb + 0.5);
