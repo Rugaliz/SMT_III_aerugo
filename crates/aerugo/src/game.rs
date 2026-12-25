@@ -794,6 +794,7 @@ impl SequenceHost for Game {
             load_game::SEQUENCE => Some(load_game::hooks()),
             aerugo_sim::fountain::SEQUENCE => Some(aerugo_sim::fountain::hooks()),
             aerugo_sim::shop::SEQUENCE => Some(aerugo_sim::shop::hooks()),
+            aerugo_sim::cathedral::SEQUENCE => Some(aerugo_sim::cathedral::hooks()),
             aerugo_sim::trade::SEQUENCE => Some(aerugo_sim::trade::hooks()),
             aerugo_sim::terminal::SEQUENCE => Some(aerugo_sim::terminal::hooks()),
             load_game::SEQUENCE_SUSPENDED => Some(load_game::suspended_hooks()),

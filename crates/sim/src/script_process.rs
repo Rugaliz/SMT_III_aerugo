@@ -398,6 +398,20 @@ pub fn start<C: ScriptProcessHost>(
     )
 }
 
+/// Set a variable of the messages a script process shows.
+pub fn set_variable<C: ScriptProcessHost>(
+    ctx: &mut C,
+    s: &mut Scheduler<C>,
+    id: ProcessId,
+    n: i32,
+    text: String,
+) {
+    let work = s.data_mut(id).and_then(|d| d.downcast_mut::<Data>()).and_then(|d| d.as_ref());
+    if let Some(h) = work.map(|w| w.message_handle).filter(|&h| h >= 0) {
+        ctx.with_messages(|m, _| m.set_variable(h, n, text));
+    }
+}
+
 fn take_work<C>(s: &mut Scheduler<C>, id: ProcessId) -> Option<ScriptWork> {
     s.data_mut(id).and_then(|d| d.downcast_mut::<Data>()).and_then(Option::take)
 }

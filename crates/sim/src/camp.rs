@@ -187,6 +187,31 @@ impl List {
         }
     }
 
+    /// Go a window's rows on, up to the end; whether the cursor moved.
+    pub(crate) fn page(&mut self, by: i32) -> bool {
+        let mut moved = false;
+        for _ in 0..self.window() {
+            if self.stop != 0 || self.len < 2 {
+                break;
+            }
+            self.step(by);
+            moved = true;
+        }
+        moved
+    }
+
+    /// Put the cursor on an entry, in the same row where that can be, and not in an end row there is more behind.
+    pub(crate) fn go_to(&mut self, at: usize) {
+        let window = self.window();
+        self.top = at.saturating_sub(self.row).min(self.len - window);
+        self.row = at - self.top;
+        if self.row == 0 && self.top > 0 {
+            (self.top, self.row) = (self.top - 1, 1);
+        } else if window > 1 && self.row == window - 1 && self.top + window < self.len {
+            (self.top, self.row) = (self.top + 1, self.row - 1);
+        }
+    }
+
     /// The list has `len` rows now.
     pub(crate) fn resize(&mut self, len: usize) {
         if self.len == 0 {

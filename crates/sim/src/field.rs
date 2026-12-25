@@ -6,6 +6,7 @@ use crate::automap;
 use crate::battle;
 use crate::blocks;
 use crate::camp;
+use crate::cathedral;
 use crate::collision::Collision;
 use crate::demon_search::{self, Search};
 use crate::encounter;
@@ -561,9 +562,11 @@ fn go_through<C: ScriptProcessHost>(
     call(s, entry);
 }
 
-/// The facilities doors lead to: two kinds of shop, a terminal, a small one, and a fountain (between them the fusion).
+/// The facilities doors lead to: two kinds of shop, the cathedral, a terminal, a
+/// small one, and a fountain.
 const TO_SHOP: i16 = 0;
 const TO_TRADE: i16 = 1;
+const TO_CATHEDRAL: i16 = 2;
 const TO_TERMINAL: i16 = 3;
 const TO_SMALL_TERMINAL: i16 = 4;
 const TO_FOUNTAIN: i16 = 5;
@@ -571,13 +574,14 @@ const TO_FOUNTAIN: i16 = 5;
 /// Go into the facility a door leads to.
 fn enter_facility<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, door: &Door) {
     let small = match door.field {
-        TO_SHOP | TO_TRADE | TO_FOUNTAIN => {
+        TO_SHOP | TO_TRADE | TO_CATHEDRAL | TO_FOUNTAIN => {
             let f = ctx.field();
             let visit = Visit { field: f.field, area: f.area, kind: door.field, number: door.area };
             fade_music_out(ctx);
             let to = match door.field {
                 TO_SHOP => shop::SEQUENCE,
                 TO_TRADE => trade::SEQUENCE,
+                TO_CATHEDRAL => cathedral::SEQUENCE,
                 _ => fountain::SEQUENCE,
             };
             return sequence::call(s, to, Some(Rc::new(visit) as CallData), 4, false);
@@ -712,6 +716,7 @@ pub fn leave_by<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, n: i32)
 
 /// Message variable kinds: names of a demon, an item, a skill, a terminal (and a small one), a race, a magatama, and
 /// the player's nickname.
+pub const VARIABLE_NUMBER: i32 = 0;
 pub const VARIABLE_DEMON: i32 = 1;
 pub const VARIABLE_ITEM: i32 = 3;
 pub const VARIABLE_SKILL: i32 = 5;
@@ -729,7 +734,7 @@ const STAND_IN_ITEM: i32 = 0x5E;
 pub fn variable_text<C: ScriptProcessHost>(ctx: &mut C, kind: i32, n: i32) -> Option<String> {
     let plain = ctx.global().flag(name_tags::EDITION_FLAG);
     match kind {
-        0 => Some(n.to_string()),
+        VARIABLE_NUMBER => Some(n.to_string()),
         VARIABLE_DEMON => match name_tags::demon_tag(n, plain) {
             Some(tag) => Some(ctx.localized(&tag)),
             None => {

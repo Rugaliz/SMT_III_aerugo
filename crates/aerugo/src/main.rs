@@ -12,6 +12,7 @@
 mod assets;
 mod battle_view;
 mod camp_view;
+mod cathedral_view;
 mod config_view;
 mod credits_view;
 mod field_view;

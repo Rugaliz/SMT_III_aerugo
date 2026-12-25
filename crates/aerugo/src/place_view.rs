@@ -14,6 +14,7 @@ const DIR: &str = "dds3data/UI";
 const FOUNTAIN: (&str, &str, &str) = ("e801+common", "recovUI", "rcv");
 const SHOP: (&str, &str, &str) = ("e802+common", "shopUI", "shop");
 const TRADE: (&str, &str, &str) = ("e803+common", "ragUI", "rag");
+const CATHEDRAL: (&str, &str, &str) = ("e800+common", "combUI", "com");
 /// Rows of the lists, and of the gems' one.
 const ROWS: usize = 9;
 const OFFERS: usize = 10;
@@ -47,6 +48,7 @@ fn files(kind: PlaceKind) -> (&'static str, &'static str, &'static str) {
         PlaceKind::Fountain => FOUNTAIN,
         PlaceKind::Shop => SHOP,
         PlaceKind::Trade => TRADE,
+        PlaceKind::Cathedral => CATHEDRAL,
     }
 }
 
@@ -66,7 +68,10 @@ impl TitleScreens {
 
     fn load_place(&mut self, kind: PlaceKind) -> PlaceNodes {
         let (bundle, name, part) = files(kind);
-        let root = self.instantiate(bundle, DIR, name);
+        let western = WESTERN.contains(&self.language());
+        let name =
+            if kind == PlaceKind::Cathedral && western { format!("{name}_oubei") } else { name.into() };
+        let root = self.instantiate(bundle, DIR, &name);
         if let Some(n) = root {
             // Behind the messages.
             self.ui.move_first(n);
@@ -99,6 +104,11 @@ impl TitleScreens {
             self.write(self.below(title, &format!("Text_{part}titleTM")), &l.title);
         }
         let rows = s.list.as_ref().and_then(|l| Some((l, l.rows.as_ref()?)));
+        if nodes.kind == PlaceKind::Cathedral {
+            let money = self.below(root, "dlistsum/dlistmoney_base/num_money");
+            self.counter(&nodes.digits, money, s.macca.into());
+            return self.fill_cathedral(&nodes.digits, root, s.list.as_ref());
+        }
         let list = if nodes.kind == PlaceKind::Trade { "itemlist" } else { "list" };
         for name in [list, "bgcolor", "base", "jewel"] {
             self.turn_on(node(self, name), rows.is_some());
@@ -127,6 +137,7 @@ impl TitleScreens {
         let chosen = row(self, l.row).filter(|_| l.cursor);
         self.place_cursor(self.below(list, "menu_cursur"), chosen);
         match rows {
+            Rows::Fusion(_) | Rows::Records(_) => {}
             Rows::Patients(p) => {
                 for i in 0..ROWS {
                     let node = row(self, i);

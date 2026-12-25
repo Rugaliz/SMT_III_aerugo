@@ -18,6 +18,8 @@ const WESTERN: std::ops::RangeInclusive<usize> = 1..=5;
 /// The skills' animation: at rest, lit up.
 const SKILL_RESTS: i32 = 0;
 const SKILL_LIT: i32 = 2;
+/// The sign of a level above the hero's.
+const TOO_STRONG: i32 = 3;
 /// The points' glow: under ten left, none, ten or more.
 const GLOW_ON: i32 = 0;
 const GLOW_NONE: i32 = 1;
@@ -81,7 +83,8 @@ impl TitleScreens {
         let root = nodes.root;
         self.turn_on(self.below(root, "statusChara"), s.model);
         let info = self.below(root, "sinfo_basic");
-        self.animate(info, "sinfo", 1);
+        // Lower under the tabs.
+        self.animate(info, "sinfo", s.extras.tabs.is_empty().into());
         let western = WESTERN.contains(&self.language());
         self.turn_on(self.below(info, "Text_raceTM"), !western);
         self.turn_on(self.below(info, "Text_raceTM_oubei"), western);
@@ -159,7 +162,12 @@ impl TitleScreens {
                 self.animate(next, "sskill", if lit { SKILL_LIT } else { SKILL_RESTS });
             }
         }
-        let curse = i32::from(s.cursed);
+        for i in 0..SKILLS {
+            let mark = self.below(skills, &format!("sskill_base/sskill_base0{}/skill_select_waku", i + 1));
+            self.turn_on(mark, s.extras.marked.get(i).copied().unwrap_or(false));
+        }
+        self.fill_extras(&nodes.digits, root, &s.extras);
+        let curse = if s.extras.too_strong { TOO_STRONG } else { i32::from(s.cursed) };
         self.animate(self.below(root, "sstatusbad"), "sstatusbad", curse);
     }
 }

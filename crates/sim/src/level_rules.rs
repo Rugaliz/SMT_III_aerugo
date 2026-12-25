@@ -163,7 +163,7 @@ pub fn deal(u: &mut Unit, shares: &[i8; 6], rng: &mut Rng) -> Option<usize> {
     Some(i)
 }
 
-fn shares(u: &Unit) -> [i8; 6] {
+pub(crate) fn shares(u: &Unit) -> [i8; 6] {
     GROWTH.get(usize::from(u.id)).copied().unwrap_or_default()
 }
 

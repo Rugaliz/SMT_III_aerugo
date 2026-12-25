@@ -6,6 +6,7 @@ use crate::battle_panel::Gauge;
 use crate::camp::{CHOSEN, PLAIN, REFUSED, Row};
 use crate::event::{self, EventHost};
 use crate::field;
+use crate::fusion::Way;
 use crate::input::Check;
 use crate::process::{ProcessId, Scheduler};
 use crate::script::Script;
@@ -94,8 +95,60 @@ pub struct Gem {
     pub held: i32,
 }
 
+/// A demon named in a list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    pub race: String,
+    pub name: String,
+    pub level: i32,
+    pub color: u8,
+}
+
+/// A row of the cathedral's lists: how it goes with each of the others (none: itself), or with the ones chosen and
+/// what they give.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FusionRow {
+    pub unit: Named,
+    pub ways: Vec<Option<Way>>,
+    pub result: Option<Named>,
+}
+
+/// The cathedral's list, with the hero, the demons chosen, and what its signs mean while that is asked for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chamber {
+    pub rows: Vec<FusionRow>,
+    pub results: bool,
+    pub hero: (String, i32),
+    pub picked: [Option<Named>; 2],
+    /// How far the first of them is from being there.
+    pub fading: i32,
+    pub legend: Option<[String; 4]>,
+}
+
+/// A row of the compendium's lists; whether a group of its order begins there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookRow {
+    pub unit: Named,
+    /// The most life and magic.
+    pub most: [i32; 2],
+    pub price: i32,
+    pub begins: bool,
+}
+
+/// The units to register, or the registered demons: how complete they are in percent, and the names of their orders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Records {
+    pub rows: Vec<BookRow>,
+    pub registering: bool,
+    pub ratio: i32,
+    pub sorts: [String; 2],
+    pub by_level: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Rows {
+    Records(Records),
+    Fusion(Box<Chamber>),
     Patients(Vec<Patient>),
     /// An item is told about, with how many are there already.
     Offers {
@@ -131,6 +184,7 @@ pub enum PlaceKind {
     Fountain,
     Shop,
     Trade,
+    Cathedral,
 }
 
 /// The screen as it is one tick.
@@ -276,6 +330,13 @@ impl Keeper {
         if let Some((n, script)) = procedure.zip(self.script.clone()) {
             ctx.field().facility.signals[SAID] = false;
             self.saying = script_process::start(ctx, s, SCRIPT_PRIORITY, script, n, 0);
+        }
+    }
+
+    /// Set a variable of what is being said.
+    pub fn tell<C: EventHost>(&self, ctx: &mut C, s: &mut Scheduler<C>, n: i32, text: String) {
+        if let Some(id) = self.saying {
+            script_process::set_variable(ctx, s, id, n, text);
         }
     }
 

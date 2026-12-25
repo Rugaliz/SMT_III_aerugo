@@ -197,7 +197,7 @@ fn have(g: &GlobalWork, gems: &[(u16, i32)]) -> bool {
 }
 
 /// Take the demon into the stock, whole, and record it.
-fn join(g: &mut GlobalWork, u: &Unit) {
+pub(crate) fn join(g: &mut GlobalWork, u: &Unit) {
     let Some(k) = (UNITS_FROM..g.party.len()).find(|&k| g.party[k].flag == 0) else { return };
     g.party[k] = Unit { hp: u.max_hp, mp: u.max_mp, ..u.clone() };
     let count = usize::try_from(g.stock_count).unwrap_or(0);
@@ -209,7 +209,7 @@ fn join(g: &mut GlobalWork, u: &Unit) {
     party::record(g, &u, false);
 }
 
-fn stock_full(g: &GlobalWork) -> bool {
+pub(crate) fn stock_full(g: &GlobalWork) -> bool {
     let most = usize::try_from(g.max_stock).unwrap_or(0);
     g.party.iter().skip(UNITS_FROM).take(most).all(|u| u.flag != 0)
 }

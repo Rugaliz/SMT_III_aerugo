@@ -180,6 +180,38 @@ pub struct LevelScreen {
     pub lit: Option<Lit>,
     /// The unit's model is shown.
     pub model: bool,
+    pub extras: Extras,
+}
+
+/// What the cathedral adds to the status screen.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Extras {
+    /// Whose stats can be shown, and whose are.
+    pub tabs: Vec<String>,
+    pub tab: usize,
+    /// What is asked instead of them.
+    pub title: Option<String>,
+    /// The places of inherited skills.
+    pub marked: Vec<bool>,
+    /// The level is above the hero's.
+    pub too_strong: bool,
+    /// What the stats gained.
+    pub gained: [i32; 6],
+    /// The cursor on the skills held.
+    pub own: Option<usize>,
+    pub picker: Option<Picker>,
+}
+
+/// A skill to inherit: its name, its text's colour and what it costs (whether it is life).
+pub type PickerRow = (String, u8, Option<(bool, i32)>);
+
+/// The list of skills to inherit.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Picker {
+    pub rows: Vec<PickerRow>,
+    pub row: Option<usize>,
+    pub more: [bool; 2],
+    pub help: Vec<String>,
 }
 
 /// The level ups while they run.
@@ -1050,6 +1082,7 @@ impl LevelUp {
             cursor,
             lit: self.lit,
             model: self.model.is_some() && self.model_waits == 0,
+            extras: Extras::default(),
         }
     }
 }
@@ -1068,6 +1101,20 @@ impl StatusScreen {
 }
 
 impl StatusScreen {
+    /// As [`Self::show_unit`], with what the cathedral adds.
+    pub(crate) fn show_with<C: EventHost>(&mut self, ctx: &mut C, u: &Unit, extras: Extras) -> LevelScreen {
+        let mut plain = u.clone();
+        for (s, g) in plain.stats.iter_mut().zip(extras.gained) {
+            *s = (i32::from(*s) - g) as _;
+        }
+        self.0.more = extras.gained;
+        let mut screen = self.show_unit(ctx, &plain);
+        if extras.own.is_some() {
+            screen.cursor = extras.own;
+        }
+        LevelScreen { extras, ..screen }
+    }
+
     /// A unit that isn't of the party this tick, its model in the scene.
     pub fn show_unit<C: EventHost>(&mut self, ctx: &mut C, u: &Unit) -> LevelScreen {
         let k = ctx.global().party.len();
@@ -1091,7 +1138,7 @@ fn bar(v: i32, new: i32, adds: i32, lit: bool) -> [i32; CELLS] {
     })
 }
 
-fn skill_name<C: EventHost>(ctx: &mut C, skill: u16) -> String {
+pub(crate) fn skill_name<C: EventHost>(ctx: &mut C, skill: u16) -> String {
     crate::field::variable_text(ctx, crate::field::VARIABLE_SKILL, skill.into()).unwrap_or_default()
 }
 

@@ -272,7 +272,7 @@ pub struct StateDef {
     pub transitions: Vec<Transition>,
 }
 
-/// An animator controller with one layer: parameters, states, transitions from any state, and every property
+/// A layer of an animator controller, the lowest with those above it: parameters, states, transitions from any state, and every property
 /// its clips animate.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnimatorDef {
@@ -284,6 +284,8 @@ pub struct AnimatorDef {
     /// Keep the playing state when disabled (else re-enabling starts the default state over).
     pub keep_state_on_disable: bool,
     pub enabled: bool,
+    /// Layers that write over this one, each with the same parameters.
+    pub above: Vec<std::rc::Rc<AnimatorDef>>,
 }
 
 fn u64_of(v: &Value, what: &str) -> Result<u64> {
@@ -299,8 +301,20 @@ impl AnimatorDef {
     pub fn load(animator: &Value, controller: &Value, clips: &[Value]) -> Result<Self> {
         let c = &controller["m_Controller"];
         let layers = c["m_LayerArray"].as_array().context("layers")?;
+        let mut def = Self::load_layer(animator, c, clips, 0)?;
+        for (i, layer) in layers.iter().enumerate().skip(1) {
+            let l = &layer["data"];
+            let own = l["m_StateMachineIndex"].as_u64() == Some(i as u64);
+            let over = l["(int&)m_LayerBlendingMode"].as_u64() == Some(0);
+            ensure!(own && over && f32_of(&l["m_DefaultWeight"])? == 1.0, "only full layers are supported");
+            def.above.push(std::rc::Rc::new(Self::load_layer(animator, c, clips, i)?));
+        }
+        Ok(def)
+    }
+
+    fn load_layer(animator: &Value, c: &Value, clips: &[Value], layer: usize) -> Result<Self> {
         let machines = c["m_StateMachineArray"].as_array().context("state machines")?;
-        ensure!(layers.len() == 1 && machines.len() == 1, "only single-layer controllers are supported");
+        let machine = machines.get(layer).context("a layer's state machine")?;
         let mut params = Vec::new();
         let values = c["m_Values"]["data"]["m_ValueArray"].as_array().context("parameters")?;
         let ints = c["m_DefaultValues"]["data"]["m_IntValues"].as_array().context("int defaults")?;
@@ -354,7 +368,7 @@ impl AnimatorDef {
                 can_transition_to_self: flag(&d["m_CanTransitionToSelf"]),
             })
         };
-        let sm = &machines[0]["data"];
+        let sm = &machine["data"];
         let mut bindings: Vec<Binding> = Vec::new();
         let mut states = Vec::new();
         for st in sm["m_StateConstantArray"].as_array().context("states")? {
@@ -418,6 +432,7 @@ impl AnimatorDef {
                 .as_bool()
                 .unwrap_or(false),
             enabled: animator["m_Enabled"].as_u64() != Some(0),
+            above: Vec::new(),
         })
     }
 
@@ -452,13 +467,17 @@ pub struct AnimatorState {
     pub ints: Vec<i32>,
     /// Values of every bound property from before the animator first wrote them.
     pub defaults: Option<Vec<f32>>,
+    /// The layers above.
+    pub above: Vec<AnimatorState>,
 }
 
 impl AnimatorState {
     pub fn new(def: std::rc::Rc<AnimatorDef>) -> Self {
         let enabled = def.enabled;
         let ints = def.params.iter().map(|p| p.default).collect();
-        Self { state: def.default_state, def, enabled, elapsed: 0.0, leaving: None, ints, defaults: None }
+        let above = def.above.iter().map(|d| Self::new(d.clone())).collect();
+        let state = def.default_state;
+        Self { state, def, enabled, elapsed: 0.0, leaving: None, ints, defaults: None, above }
     }
 
     /// Back to the default state from its start, with the parameters at their defaults.
@@ -467,9 +486,13 @@ impl AnimatorState {
         self.elapsed = 0.0;
         self.leaving = None;
         self.ints = self.def.params.iter().map(|p| p.default).collect();
+        self.above.iter_mut().for_each(Self::reset);
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
+        for l in &mut self.above {
+            l.set_enabled(enabled);
+        }
         if enabled && !self.enabled && !self.def.keep_state_on_disable {
             // Re-enabled without keeping its state: the default state starts over.
             self.reset();
@@ -480,6 +503,9 @@ impl AnimatorState {
     /// Start state `name_hash` at normalized time `t`.
     pub fn play(&mut self, name_hash: u32, t: f32) {
         let Some(i) = self.def.state_index(name_hash) else {
+            if let Some(l) = self.above.iter_mut().find(|l| l.def.state_index(name_hash).is_some()) {
+                return l.play(name_hash, t);
+            }
             log::warn!("animator has no state {name_hash:#x}");
             return;
         };
@@ -498,7 +524,12 @@ impl AnimatorState {
 
     pub fn set_int(&mut self, name_hash: u32, v: i32) {
         match self.def.param(name_hash) {
-            Some(i) => self.ints[i] = v,
+            Some(i) => {
+                self.ints[i] = v;
+                for l in &mut self.above {
+                    l.set_int(name_hash, v);
+                }
+            }
             None => log::warn!("animator has no parameter {name_hash:#x}"),
         }
     }
@@ -616,6 +647,32 @@ mod tests {
     }
 
     #[test]
+    fn layers_share_their_parameters() {
+        let layer = |above| AnimatorDef {
+            params: vec![Param { name: 7, default: 0 }],
+            states: vec![StateDef {
+                name: 1,
+                speed: 1.0,
+                clip: None,
+                binding_index: vec![],
+                write_defaults: false,
+                transitions: vec![],
+            }],
+            any_state: vec![],
+            default_state: 0,
+            bindings: vec![],
+            keep_state_on_disable: false,
+            enabled: true,
+            above,
+        };
+        let mut a = AnimatorState::new(std::rc::Rc::new(layer(vec![std::rc::Rc::new(layer(vec![]))])));
+        a.set_int(7, 3);
+        assert_eq!((a.int(7), a.above[0].int(7)), (Some(3), Some(3)));
+        a.set_enabled(false);
+        assert!(!a.above[0].enabled);
+    }
+
+    #[test]
     fn states_fade_into_each_other() {
         let state = |value: f32, transitions| StateDef {
             name: 0,
@@ -649,6 +706,7 @@ mod tests {
             bindings: vec![Binding { path: 0, property: Property::AnchoredX }],
             keep_state_on_disable: false,
             enabled: true,
+            above: Vec::new(),
         };
         let mut a = AnimatorState::new(std::rc::Rc::new(def));
         a.set_int(7, 1);

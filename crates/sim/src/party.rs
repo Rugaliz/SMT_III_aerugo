@@ -138,6 +138,11 @@ pub(crate) fn max_hp_mp(u: &Unit) -> (u16, u16) {
     (most(u, VITALITY, HP_PER, &HP_BOOSTS), most(u, MAGIC, MP_PER, &MP_BOOSTS))
 }
 
+/// The level demon `id` comes at.
+pub(crate) fn level_of(id: u16) -> i32 {
+    DEMONS.get(usize::from(id)).map_or(0, |d| d.level.into())
+}
+
 /// Demon `id` as it joins: its table's level and stats, the skills it knows from the start, full life and magic.
 pub(crate) fn demon_unit(g: &GlobalWork, id: u16) -> Unit {
     if DLC_TABLE.contains(&id) {

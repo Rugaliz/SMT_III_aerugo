@@ -214,6 +214,8 @@ const ALL_MAGATAMA_FLAG: i32 = 0x860;
 pub const ITEMS: usize = 256;
 /// Items numbered below this are counted; the others are flags from [`ITEM_FLAGS`] on.
 const COUNTED_ITEMS: i32 = 0x70;
+const COUNTED_TOO: i32 = 0x8D;
+const MAGATAMA_ITEMS: std::ops::RangeInclusive<i32> = 0x40..=0x58;
 const ITEM_FLAGS: i32 = 0x360;
 /// The most the party carries of an item.
 const MOST: i32 = 99;
@@ -268,11 +270,26 @@ fn flag_position(n: i32) -> (i32, u32) {
 }
 
 impl GlobalWork {
-    /// Give the party `n` of item `id` (or take them, when negative).
+    /// Give the party `n` of item `id` (or take them, when negative). Some are magatama.
     pub fn add_item(&mut self, id: i32, n: i32) {
+        if MAGATAMA_ITEMS.contains(&id) {
+            self.add_magatama(id - MAGATAMA_ITEMS.start() + 1);
+            return;
+        }
+        let count = |have: u8| (i32::from(have) + n).clamp(0, MOST) as u8;
         match usize::try_from(id).ok().and_then(|i| self.items.get_mut(i)) {
-            Some(have) if id < COUNTED_ITEMS => *have = (i32::from(*have) + n).clamp(0, MOST) as u8,
-            _ => self.set_flag(ITEM_FLAGS + id),
+            Some(have) if id < COUNTED_ITEMS => *have = count(*have),
+            have => {
+                // One of the others is counted too, and gone with the last.
+                let gone = match have {
+                    Some(have) if id == COUNTED_TOO => {
+                        *have = count(*have);
+                        *have == 0 && n < 0
+                    }
+                    _ => false,
+                };
+                if gone { self.clear_flag(ITEM_FLAGS + id) } else { self.set_flag(ITEM_FLAGS + id) }
+            }
         }
     }
 
@@ -532,6 +549,19 @@ mod tests {
         g.set_flag(0x74F);
         assert!(!g.flag(0x74F));
         assert!(g.stored_flag(0x74F));
+    }
+
+    #[test]
+    fn some_items_are_counted_apart() {
+        let mut g = GlobalWork::default();
+        g.add_item(0x8D, 2);
+        assert!(g.items[0x8D] == 2 && g.item_owned(0x8D));
+        g.add_item(0x8D, -1);
+        assert!(g.items[0x8D] == 1 && g.item_owned(0x8D));
+        g.add_item(0x8D, -1);
+        assert!(g.items[0x8D] == 0 && !g.item_owned(0x8D));
+        g.add_item(0x42, 1);
+        assert!(g.owns_magatama(3) && g.items[0x42] == 0);
     }
 
     #[test]

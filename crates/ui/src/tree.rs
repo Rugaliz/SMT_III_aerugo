@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::anim::{AnimatorState, ColorChannel, Property, crc32};
+use crate::anim::{AnimatorState, Binding, ColorChannel, Property, crc32};
 use crate::clip_player::ClipPlayer;
 use crate::color::Color;
 use crate::draw::Canvas;
@@ -650,33 +650,32 @@ impl UiTree {
             if !self.active_in_hierarchy(id) {
                 continue;
             }
-            let Some(a) = &mut self.node_mut(id).animator else { continue };
-            if !a.enabled {
-                continue;
+            let Some(mut a) = self.node_mut(id).animator.take() else { continue };
+            if a.enabled {
+                self.advance_layer(id, &mut a, dt);
             }
-            let def = a.def.clone();
-            let targets: Vec<Option<NodeId>> =
-                def.bindings.iter().map(|b| self.find_by_path_hash(id, b.path)).collect();
-            if self.node(id).animator.as_ref().is_some_and(|a| a.defaults.is_none()) {
-                // Values from before the animator first runs: what states with "write defaults" restore.
-                let d = def
-                    .bindings
-                    .iter()
-                    .zip(&targets)
-                    .map(|(b, t)| t.and_then(|t| self.property(t, b.property)).unwrap_or(0.0))
-                    .collect();
-                if let Some(a) = &mut self.node_mut(id).animator {
-                    a.defaults = Some(d);
-                }
+            self.node_mut(id).animator = Some(a);
+        }
+    }
+
+    /// Advance a layer of the animator of `id` and those above it, each writing over the one before.
+    fn advance_layer(&mut self, id: NodeId, a: &mut AnimatorState, dt: f32) {
+        let def = a.def.clone();
+        let targets: Vec<Option<NodeId>> =
+            def.bindings.iter().map(|b| self.find_by_path_hash(id, b.path)).collect();
+        if a.defaults.is_none() {
+            // Values from before the animator first runs: what states with "write defaults" restore.
+            let own = |(b, t): (&Binding, &Option<NodeId>)| t.and_then(|t| self.property(t, b.property));
+            a.defaults = Some(def.bindings.iter().zip(&targets).map(|x| own(x).unwrap_or(0.0)).collect());
+        }
+        a.advance(dt);
+        for ((b, t), v) in def.bindings.iter().zip(targets).zip(a.sample()) {
+            if let (Some(t), Some(v)) = (t, v) {
+                self.set_property(t, b.property, v);
             }
-            let Some(a) = &mut self.node_mut(id).animator else { continue };
-            a.advance(dt);
-            let values = a.sample();
-            for ((b, t), v) in def.bindings.iter().zip(targets).zip(values) {
-                if let (Some(t), Some(v)) = (t, v) {
-                    self.set_property(t, b.property, v);
-                }
-            }
+        }
+        for l in &mut a.above {
+            self.advance_layer(id, l, dt);
         }
     }
 
