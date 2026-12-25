@@ -6,7 +6,8 @@ use crate::camp::{GRIMOIRES_CONTENT, List as Window};
 use crate::config::Cursor;
 use crate::event::EventHost;
 use crate::facility::{
-    self, Goods, Keeper, Key, List, NO, Place, PlaceScreen, Rows, SAID, SE_PAY, Se, TALK, Visit, se,
+    self, Goods, Keeper, Key, List, NO, Place, PlaceKind, PlaceScreen, Rows, SAID, SE_PAY, Se, TALK, Visit,
+    se,
 };
 use crate::field::{VARIABLE_ITEM, variable_text};
 use crate::global::{GlobalWork, MOST_MACCA};
@@ -176,11 +177,11 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
 }
 
 /// The magatama an item is.
-fn magatama(item: u16) -> Option<u8> {
+pub(crate) fn magatama(item: u16) -> Option<u8> {
     MAGATAMA.contains(&item).then(|| (item - MAGATAMA.start() + 1) as u8)
 }
 
-fn owned(g: &GlobalWork, item: u16) -> bool {
+pub(crate) fn owned(g: &GlobalWork, item: u16) -> bool {
     magatama(item).is_some_and(|m| g.owns_magatama(m))
 }
 
@@ -206,7 +207,7 @@ fn room(g: &GlobalWork, item: u16, price: i32) -> i32 {
     if magatama(item).is_some() { most.min(1) } else { most }
 }
 
-fn give(g: &mut GlobalWork, item: u16, n: i32) {
+pub(crate) fn give(g: &mut GlobalWork, item: u16, n: i32) {
     match magatama(item) {
         Some(m) => {
             g.add_magatama(m.into());
@@ -557,7 +558,7 @@ impl Shop {
             (facility::entries(ctx, &ids, self.root.at), cursor)
         });
         let fee_shown = matches!(self.step, Step::HowMany | Step::Confirm | Step::Pay | Step::Thanks);
-        PlaceScreen { shop: true, entries, list, macca, fee: self.pay, fee_shown }
+        PlaceScreen { kind: PlaceKind::Shop, entries, list, macca, fee: self.pay, fee_shown }
     }
 
     fn list<C: EventHost>(&self, ctx: &mut C, macca: i32, title: String) -> List {
@@ -577,8 +578,7 @@ impl Shop {
             });
         }
         let item = self.item().unwrap_or(0);
-        let help = ctx.localized(&format!("<DATITEMHELP_L{item:04}>"));
-        let help = help.split("<AF_DEL>").next().unwrap_or_default();
+        let help = facility::item_help(ctx, item);
         let g = ctx.global();
         let have =
             if magatama(item).is_some() { owned(g, item).into() } else { g.items[usize::from(item)].into() };
@@ -592,7 +592,6 @@ impl Shop {
             let free = self.step == Step::HowMany;
             (self.count, [free && self.count < most, free && self.count > 1])
         });
-        let help = help.split('\n').map(str::to_string).collect();
         List {
             title,
             rows: Some(Rows::Goods { rows, selling: self.selling, help, held, count }),

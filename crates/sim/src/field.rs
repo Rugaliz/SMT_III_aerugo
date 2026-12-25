@@ -38,6 +38,7 @@ use crate::sky;
 use crate::talk::{self, Talk};
 use crate::terminal;
 use crate::title::color_tag;
+use crate::trade;
 use crate::treasure::{self, ItemBox, TreasureBox};
 use crate::walk::{self, MotionChange, Walk, WalkInput};
 
@@ -560,9 +561,9 @@ fn go_through<C: ScriptProcessHost>(
     call(s, entry);
 }
 
-/// The facilities doors lead to: a shop, a terminal, a small one, and a fountain (between them another shop, and the
-/// fusion).
+/// The facilities doors lead to: two kinds of shop, a terminal, a small one, and a fountain (between them the fusion).
 const TO_SHOP: i16 = 0;
+const TO_TRADE: i16 = 1;
 const TO_TERMINAL: i16 = 3;
 const TO_SMALL_TERMINAL: i16 = 4;
 const TO_FOUNTAIN: i16 = 5;
@@ -570,11 +571,15 @@ const TO_FOUNTAIN: i16 = 5;
 /// Go into the facility a door leads to.
 fn enter_facility<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, door: &Door) {
     let small = match door.field {
-        TO_SHOP | TO_FOUNTAIN => {
+        TO_SHOP | TO_TRADE | TO_FOUNTAIN => {
             let f = ctx.field();
             let visit = Visit { field: f.field, area: f.area, kind: door.field, number: door.area };
             fade_music_out(ctx);
-            let to = if door.field == TO_SHOP { shop::SEQUENCE } else { fountain::SEQUENCE };
+            let to = match door.field {
+                TO_SHOP => shop::SEQUENCE,
+                TO_TRADE => trade::SEQUENCE,
+                _ => fountain::SEQUENCE,
+            };
             return sequence::call(s, to, Some(Rc::new(visit) as CallData), 4, false);
         }
         TO_TERMINAL => false,

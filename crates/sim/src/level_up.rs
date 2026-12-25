@@ -1067,6 +1067,17 @@ impl StatusScreen {
     }
 }
 
+impl StatusScreen {
+    /// A unit that isn't of the party this tick, its model in the scene.
+    pub fn show_unit<C: EventHost>(&mut self, ctx: &mut C, u: &Unit) -> LevelScreen {
+        let k = ctx.global().party.len();
+        ctx.global().party.push(u.clone());
+        let screen = self.show(ctx, k);
+        ctx.global().party.truncate(k);
+        screen
+    }
+}
+
 /// The cells of a stat's bar: its own, the points just given, then the magatama's share (one it takes away is shown
 /// past the end).
 fn bar(v: i32, new: i32, adds: i32, lit: bool) -> [i32; CELLS] {

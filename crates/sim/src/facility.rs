@@ -78,9 +78,31 @@ pub struct Goods {
     pub price: Option<i32>,
 }
 
+/// A row of what gems are traded for; a demon's level, and whether it is above its kind's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub name: String,
+    pub color: u8,
+    pub level: Option<(i32, bool)>,
+}
+
+/// A gem an offer takes, how many, and how many there are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gem {
+    pub name: String,
+    pub takes: i32,
+    pub held: i32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Rows {
     Patients(Vec<Patient>),
+    /// An item is told about, with how many are there already.
+    Offers {
+        rows: Vec<Offer>,
+        help: Option<(Vec<String>, i32)>,
+        gems: Vec<Gem>,
+    },
     Goods {
         rows: Vec<Goods>,
         selling: bool,
@@ -104,10 +126,17 @@ pub struct List {
     pub more: [bool; 2],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaceKind {
+    Fountain,
+    Shop,
+    Trade,
+}
+
 /// The screen as it is one tick.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaceScreen {
-    pub shop: bool,
+    pub kind: PlaceKind,
     pub entries: Option<(Vec<Row>, Option<usize>)>,
     pub list: Option<List>,
     pub macca: i32,
@@ -193,6 +222,12 @@ pub fn entries<C: EventHost>(ctx: &C, ids: &[String], at: usize) -> Vec<Row> {
     ids.iter().enumerate().map(row).collect()
 }
 
+/// The help of an item, by lines.
+pub fn item_help<C: EventHost>(ctx: &C, item: u16) -> Vec<String> {
+    let help = ctx.localized(&format!("<DATITEMHELP_L{item:04}>"));
+    help.split("<AF_DEL>").next().unwrap_or_default().split('\n').map(str::to_string).collect()
+}
+
 /// Set up a place: its files, and what its scripts are told.
 pub fn enter<C: EventHost>(ctx: &mut C, place: &Place, visit: Visit) {
     ctx.scene().remove_sky_filter();
@@ -242,6 +277,10 @@ impl Keeper {
             ctx.field().facility.signals[SAID] = false;
             self.saying = script_process::start(ctx, s, SCRIPT_PRIORITY, script, n, 0);
         }
+    }
+
+    pub fn started(&self) -> bool {
+        self.started
     }
 
     /// Whether it is still being said.

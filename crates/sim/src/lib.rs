@@ -108,6 +108,8 @@ pub mod terminal;
 mod test_support;
 pub mod tick;
 pub mod title;
+pub mod trade;
+mod trade_tables;
 pub mod treasure;
 pub mod unit_models;
 mod unit_sound_table;

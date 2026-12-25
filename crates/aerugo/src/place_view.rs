@@ -1,7 +1,7 @@
 //! The screens of the healing fountains and the shops.
 
 use aerugo_sim::battle_panel::Gauge;
-use aerugo_sim::facility::{Goods, List, Patient, PlaceScreen, Rows};
+use aerugo_sim::facility::{Gem, Goods, List, Offer, Patient, PlaceKind, PlaceScreen, Rows};
 use aerugo_ui::{Color, NodeId, Sprite};
 
 use crate::battle_view::DIGITS;
@@ -13,11 +13,19 @@ const DIR: &str = "dds3data/UI";
 /// bundle.
 const FOUNTAIN: (&str, &str, &str) = ("e801+common", "recovUI", "rcv");
 const SHOP: (&str, &str, &str) = ("e802+common", "shopUI", "shop");
+const TRADE: (&str, &str, &str) = ("e803+common", "ragUI", "rag");
+/// Rows of the lists, and of the gems' one.
 const ROWS: usize = 9;
+const OFFERS: usize = 10;
+const GEMS: usize = 3;
 const HELP_LINES: usize = 3;
 /// The digits of what is held already.
 const HELD_DIGITS: &str = "Assets/AssetBundle/AssetData/dds3data/UI/tex/institutionUI_font01_ja.png";
 const HELD_LOOK: &str = "num_ins_s";
+const GEM_LOOK: &str = "num_ins_j";
+const GEM_COLOR: u8 = 0x12;
+/// The digits of a level above its kind's.
+const RAISED_LOOK: &str = "num_y";
 /// The size of the help's letters in some languages.
 const WESTERN_HELP: f32 = 30.0;
 const GREY: Color = Color { r: 0.5, g: 0.5, b: 0.5, a: 1.0 };
@@ -29,9 +37,17 @@ const NAMED: [(i32, i32); 4] = [(3, 1), (5, 3), (8, 4), (10, 5)];
 #[derive(Debug)]
 pub struct PlaceNodes {
     root: Option<NodeId>,
-    shop: bool,
+    kind: PlaceKind,
     digits: Vec<Sprite>,
     held_digits: Vec<Sprite>,
+}
+
+fn files(kind: PlaceKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        PlaceKind::Fountain => FOUNTAIN,
+        PlaceKind::Shop => SHOP,
+        PlaceKind::Trade => TRADE,
+    }
 }
 
 impl TitleScreens {
@@ -43,29 +59,29 @@ impl TitleScreens {
             }
             return;
         };
-        let nodes = nodes.unwrap_or_else(|| self.load_place(s.shop));
+        let nodes = nodes.unwrap_or_else(|| self.load_place(s.kind));
         self.fill_place(&nodes, s);
         self.place = Some(nodes);
     }
 
-    fn load_place(&mut self, shop: bool) -> PlaceNodes {
-        let (bundle, name, _) = if shop { SHOP } else { FOUNTAIN };
+    fn load_place(&mut self, kind: PlaceKind) -> PlaceNodes {
+        let (bundle, name, part) = files(kind);
         let root = self.instantiate(bundle, DIR, name);
         if let Some(n) = root {
             // Behind the messages.
             self.ui.move_first(n);
         }
         let mut forms = Self::menu_forms();
-        if !shop {
-            forms.push(("rcvtitle".into(), "rcvtitle_base".into()));
+        if kind != PlaceKind::Shop {
+            forms.push((format!("{part}title"), format!("{part}title_base")));
         }
         self.widen(root, forms);
         let [digits, held_digits] = [DIGITS, HELD_DIGITS].map(|t| self.load_digits(t));
-        PlaceNodes { root, shop, digits, held_digits }
+        PlaceNodes { root, kind, digits, held_digits }
     }
 
     fn fill_place(&mut self, nodes: &PlaceNodes, s: &PlaceScreen) {
-        let (root, (_, _, part)) = (nodes.root, if nodes.shop { SHOP } else { FOUNTAIN });
+        let (root, (_, _, part)) = (nodes.root, files(nodes.kind));
         let node = |v: &Self, name: &str| v.below(root, &format!("{part}{name}"));
         self.counter(&nodes.digits, self.below(node(self, "money"), "num_money"), s.macca.into());
         let fee = node(self, "fee");
@@ -83,16 +99,14 @@ impl TitleScreens {
             self.write(self.below(title, &format!("Text_{part}titleTM")), &l.title);
         }
         let rows = s.list.as_ref().and_then(|l| Some((l, l.rows.as_ref()?)));
-        for name in ["list", "bgcolor"] {
+        let list = if nodes.kind == PlaceKind::Trade { "itemlist" } else { "list" };
+        for name in [list, "bgcolor", "base", "jewel"] {
             self.turn_on(node(self, name), rows.is_some());
         }
-        if nodes.shop {
-            for name in ["base", "help"] {
-                self.turn_on(node(self, name), rows.is_some());
-            }
-        }
+        let help = rows.is_some_and(|r| !matches!(r.1, Rows::Offers { help: None, .. }));
+        self.turn_on(node(self, "help"), help);
         if let Some((l, rows)) = rows {
-            self.fill_place_list(nodes, node(self, "list"), part, l, rows);
+            self.fill_place_list(nodes, node(self, list), part, l, rows);
         }
     }
 
@@ -108,7 +122,8 @@ impl TitleScreens {
             let arrow = self.below(list, &format!("{part}scroll/{part}scroll_{name}"));
             self.animate(arrow, "scrollya", more.into());
         }
-        let row = |v: &Self, i: usize| v.below(list, &format!("{part}_row/{part}_row{:02}", i + 1));
+        let rows_of = if nodes.kind == PlaceKind::Trade { "ragitem" } else { part };
+        let row = |v: &Self, i: usize| v.below(list, &format!("{rows_of}_row/{rows_of}_row{:02}", i + 1));
         let chosen = row(self, l.row).filter(|_| l.cursor);
         self.place_cursor(self.below(list, "menu_cursur"), chosen);
         match rows {
@@ -120,6 +135,24 @@ impl TitleScreens {
                         self.fill_patient(nodes, node, p);
                     }
                 }
+            }
+            Rows::Offers { rows, help, gems } => {
+                let demons = help.is_none();
+                self.turn_on(self.below(list, "ragsumindex_base"), demons);
+                self.turn_on(self.below(list, "ragitemindex_base"), !demons);
+                for i in 0..OFFERS {
+                    let node = row(self, i);
+                    self.turn_on(node, i < rows.len());
+                    if let Some(o) = rows.get(i) {
+                        self.fill_offer(nodes, node, o);
+                    }
+                }
+                if let Some((lines, held)) = help {
+                    let node = self.below(nodes.root, "raghelp");
+                    self.fill_help_lines(node, lines);
+                    self.counter(&nodes.digits, self.below(node, "num_possess"), (*held).into());
+                }
+                self.fill_gems(nodes, gems);
             }
             Rows::Goods { rows, selling, help, held, count } => {
                 for (name, on) in [("buy", !selling), ("sell", *selling)] {
@@ -191,8 +224,42 @@ impl TitleScreens {
         }
     }
 
+    fn fill_offer(&mut self, nodes: &PlaceNodes, node: Option<NodeId>, o: &Offer) {
+        self.write(self.below(node, "Text_nameTM"), &colored(&o.name, o.color));
+        let level = self.below(node, "lvnum");
+        self.turn_on(level, o.level.is_some());
+        let Some((n, raised)) = o.level else { return };
+        let refused = o.color == REFUSED;
+        let look = if raised && !refused { RAISED_LOOK } else { "num_c" };
+        self.counter_in(&nodes.digits, look, level, n.into());
+        for slot in self.ui.links_of(level, "CounterCtr", "image") {
+            self.ui.set_image_color(slot, if refused { GREY } else { Color::WHITE });
+        }
+    }
+
+    fn fill_gems(&mut self, nodes: &PlaceNodes, gems: &[Gem]) {
+        for i in 0..GEMS {
+            let node = self.below(nodes.root, &format!("ragjewel/ragjewel_row{:02}", i + 1));
+            self.turn_on(node, i < gems.len());
+            let Some(g) = gems.get(i) else { continue };
+            self.write(self.below(node, "Text_nameTM"), &colored(&g.name, GEM_COLOR));
+            for (name, n) in [("num_jewel", g.takes), ("num_possess", g.held)] {
+                self.counter_in(&nodes.held_digits, GEM_LOOK, self.below(node, name), n.into());
+            }
+        }
+    }
+
     fn fill_help(&mut self, nodes: &PlaceNodes, lines: &[String], held: Option<i32>) {
         let help = self.below(nodes.root, "shophelp");
+        self.fill_help_lines(help, lines);
+        let number = self.below(help, "num_posses");
+        self.turn_on(number, held.is_some());
+        if let Some(n) = held {
+            self.counter_in(&nodes.held_digits, HELD_LOOK, number, n.into());
+        }
+    }
+
+    fn fill_help_lines(&mut self, help: Option<NodeId>, lines: &[String]) {
         let western = WESTERN.contains(&self.language());
         for i in 0..HELP_LINES {
             let line = self.below(help, &format!("Text{:02}TM", i + 1));
@@ -200,11 +267,6 @@ impl TitleScreens {
             if let Some(n) = line.filter(|_| western) {
                 self.ui.set_text_size(n, WESTERN_HELP);
             }
-        }
-        let number = self.below(help, "num_posses");
-        self.turn_on(number, held.is_some());
-        if let Some(n) = held {
-            self.counter_in(&nodes.held_digits, HELD_LOOK, number, n.into());
         }
     }
 }

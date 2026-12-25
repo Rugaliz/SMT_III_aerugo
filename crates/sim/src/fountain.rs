@@ -8,7 +8,7 @@ use crate::camp::{List as Window, gauge, unit_name};
 use crate::config::Cursor;
 use crate::event::EventHost;
 use crate::facility::{
-    self, Keeper, Key, List, NO, Patient, Place, PlaceScreen, Rows, SAID, Se, TALK, Visit, se,
+    self, Keeper, Key, List, NO, Patient, Place, PlaceKind, PlaceScreen, Rows, SAID, Se, TALK, Visit, se,
 };
 use crate::global::{GlobalWork, Unit};
 use crate::level_rules::SUMMONED;
@@ -376,7 +376,7 @@ impl Fountain {
             Step::List { .. } => self.ready,
             s => matches!(s, Step::Dispel | Step::Said(true)),
         };
-        PlaceScreen { shop: false, entries, list, macca, fee, fee_shown }
+        PlaceScreen { kind: PlaceKind::Fountain, entries, list, macca, fee, fee_shown }
     }
 }
 

@@ -123,6 +123,8 @@ pub(crate) struct List {
     len: usize,
     /// The rows of the window.
     rows: usize,
+    /// The window moves with the cursor this many rows from its ends.
+    push: usize,
     pub(crate) top: usize,
     /// The row of the window.
     pub(crate) row: usize,
@@ -142,7 +144,12 @@ impl List {
     }
 
     pub(crate) fn in_window(len: usize, rows: usize) -> Self {
-        Self { len, rows, top: 0, row: 0, stop: 0 }
+        Self { len, rows, push: PUSH, top: 0, row: 0, stop: 0 }
+    }
+
+    /// One whose cursor goes to the window's ends.
+    pub(crate) fn to_its_ends(len: usize, rows: usize) -> Self {
+        Self { push: 1, ..Self::in_window(len, rows) }
     }
 
     pub(crate) fn at(&self) -> usize {
@@ -165,12 +172,12 @@ impl List {
             if by < 0 {
                 match self.at() {
                     0 => (self.top, self.row) = (self.len - window, window - 1),
-                    _ if self.row < PUSH && self.top > 0 => self.top -= 1,
+                    _ if self.row < self.push && self.top > 0 => self.top -= 1,
                     _ => self.row -= 1,
                 }
             } else if self.at() == last {
                 (self.top, self.row) = (0, 0);
-            } else if self.row + PUSH >= window && self.top + window < self.len {
+            } else if self.row + self.push >= window && self.top + window < self.len {
                 self.top += 1;
             } else {
                 self.row += 1;
@@ -183,7 +190,7 @@ impl List {
     /// The list has `len` rows now.
     pub(crate) fn resize(&mut self, len: usize) {
         if self.len == 0 {
-            *self = Self::in_window(len, self.rows);
+            *self = Self { push: self.push, ..Self::in_window(len, self.rows) };
         } else if len != self.len {
             let window = self.window();
             if len >= window && len < self.len && len - self.top.min(len) < window {

@@ -400,6 +400,11 @@ impl UiTree {
         copy
     }
 
+    /// The same without those missing, for a node that may be missing itself.
+    pub fn links_of(&self, id: Option<NodeId>, class: &'static str, field: &str) -> Vec<NodeId> {
+        id.map(|n| self.links(n, class, field).iter().copied().flatten().collect()).unwrap_or_default()
+    }
+
     /// The nodes a script of `id` refers to in a field.
     pub fn links(&self, id: NodeId, class: &'static str, field: &str) -> &[Option<NodeId>] {
         self.node(id).links.get(&(class, field.to_string())).map_or(&[], Vec::as_slice)
