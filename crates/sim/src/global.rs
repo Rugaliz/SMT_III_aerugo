@@ -56,6 +56,8 @@ pub struct GlobalWork {
     /// Which variant of the battle music comes next (moves on with each result screen; not saved).
     pub battle_music: u32,
     pub talks: Talks,
+    /// How long the game was played (ticks).
+    pub play_time: i32,
 }
 
 /// Bytes of treasure bits, the first number of the second set, and the treasures whose taking also sets an event flag
@@ -246,6 +248,7 @@ impl Default for GlobalWork {
             encounters: crate::encounter::Counters::default(),
             battle_music: 0,
             talks: Talks::default(),
+            play_time: 0,
         }
     }
 }

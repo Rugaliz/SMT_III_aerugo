@@ -91,6 +91,11 @@ pub struct Prefab {
 const GLOW_SHADER: &str = "Atlus/AtlusMat_UI";
 const GLOW_COLOR_SCALE: f32 = 1.1;
 const GLOW_ALPHA_SCALE: f32 = 1.25;
+/// The shader of cursors behind masks (always added), and the one of glows with a color of the material's own, which
+/// is counted from this.
+const MASKED_SHADER: &str = "Atlus/AtlusMat_UI_MASK";
+const OWN_COLOR_SHADER: &str = "Atlus/AtlusMat_UI2";
+const OWN_COLOR_BASE: f32 = 0.5;
 /// Blend factors of materials.
 const BLEND_ONE: i32 = 1;
 const BLEND_SRC_ALPHA: i32 = 5;
@@ -498,7 +503,7 @@ impl<'a> Loader<'a> {
                         });
                     }
                     Some("UiHDConfig") => preview = cv["mType"].as_i64(),
-                    Some("RectMask2D") => self.prefab.nodes[index].mask = flag_of(&cv, "m_Enabled"),
+                    Some("RectMask2D" | "Mask") => self.prefab.nodes[index].mask = flag_of(&cv, "m_Enabled"),
                     Some("LanguagePosition") => {
                         self.prefab.nodes[index].language_position = Some(language_position(&cv));
                     }
@@ -650,19 +655,33 @@ impl<'a> Loader<'a> {
             None => String::new(),
         };
         let mut out = ImageMaterial::default();
-        if shader == GLOW_SHADER {
-            let float = |k: &str| -> Result<f32> {
-                let all = v["m_SavedProperties"]["m_Floats"].as_array().context("material floats")?;
-                let e = all.iter().find(|e| e["first"].as_str() == Some(k));
-                f32_of(&e.with_context(|| format!("material {name} has no {k}"))?["second"])
-            };
-            out.color_scale = GLOW_COLOR_SCALE * float("_RGB_Power")?;
-            out.alpha_scale = GLOW_ALPHA_SCALE * float("_BlendPower")? * 0.01;
+        let float = |k: &str| -> Result<f32> {
+            let all = v["m_SavedProperties"]["m_Floats"].as_array().context("material floats")?;
+            let e = all.iter().find(|e| e["first"].as_str() == Some(k));
+            f32_of(&e.with_context(|| format!("material {name} has no {k}"))?["second"])
+        };
+        let blended = |out: &mut ImageMaterial| -> Result<()> {
             match (float("_SrcBlend")? as i32, float("_DstBlend")? as i32) {
                 (BLEND_SRC_ALPHA, BLEND_ONE) => out.additive = true,
                 (BLEND_SRC_ALPHA, BLEND_ONE_MINUS_SRC_ALPHA) => {}
                 (s, d) => log::warn!("image material {name}: blend {s}, {d} is not drawn yet"),
             }
+            Ok(())
+        };
+        if shader == GLOW_SHADER {
+            out.color_scale = GLOW_COLOR_SCALE * float("_RGB_Power")?;
+            out.alpha_scale = GLOW_ALPHA_SCALE * float("_BlendPower")? * 0.01;
+            blended(&mut out)?;
+        } else if shader == MASKED_SHADER {
+            out.additive = true;
+        } else if shader == OWN_COLOR_SHADER && float("_AlfMaskOn").unwrap_or(0.0) == 0.0 {
+            let colors = v["m_SavedProperties"]["m_Colors"].as_array().context("material colors")?;
+            let own = colors.iter().find(|e| e["first"].as_str() == Some("_MainColor"));
+            let own = f32_of(&own.with_context(|| format!("material {name} has no color"))?["second"]["r"])?;
+            out.color_scale = (own + OWN_COLOR_BASE) * float("_Adj_Bright").unwrap_or(1.0);
+            out.alpha_scale = float("_BlendPower")? * 0.01 * float("_AlfPower").unwrap_or(1.0);
+            out.plain = true;
+            blended(&mut out)?;
         } else {
             log::debug!("image material {name}: shader {shader} is not drawn yet");
         }

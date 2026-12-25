@@ -115,6 +115,48 @@ fn decrypt_block(block: &[u8; BLOCK], keys: &[[u8; BLOCK]]) -> [u8; BLOCK] {
     b
 }
 
+fn encrypt_block(block: &[u8; BLOCK], keys: &[[u8; BLOCK]]) -> [u8; BLOCK] {
+    let t = &*TABLES;
+    let mut b = *block;
+    add(&mut b, &keys[0]);
+    for (round, key) in keys.iter().enumerate().skip(1) {
+        let mut shifted = [0; BLOCK];
+        for column in 0..WORDS {
+            for (row, shift) in SHIFTS.into_iter().enumerate() {
+                let from = (column + shift) % WORDS;
+                shifted[column * 4 + row] = t.sbox[b[from * 4 + row] as usize];
+            }
+        }
+        b = shifted;
+        if round < ROUNDS {
+            for c in b.chunks_exact_mut(4) {
+                let s = [c[0], c[1], c[2], c[3]];
+                let all = s[0] ^ s[1] ^ s[2] ^ s[3];
+                for (i, out) in c.iter_mut().enumerate() {
+                    *out = s[i] ^ all ^ multiply(s[i] ^ s[(i + 1) % 4], 2);
+                }
+            }
+        }
+        add(&mut b, key);
+    }
+    b
+}
+
+/// Encrypt `data`.
+pub fn encrypt(data: &[u8], key: &[u8; BLOCK], iv: &[u8; BLOCK]) -> Vec<u8> {
+    let keys = expand(key);
+    let pad = BLOCK - data.len() % BLOCK;
+    let mut out = data.to_vec();
+    out.resize(data.len() + pad, pad as u8);
+    let mut last = *iv;
+    for block in out.as_chunks_mut::<BLOCK>().0 {
+        add(block, &last);
+        *block = encrypt_block(block, &keys);
+        last = *block;
+    }
+    out
+}
+
 /// Decrypt `data`; `None` if it is not whole blocks or its padding is wrong.
 pub fn decrypt(data: &[u8], key: &[u8; BLOCK], iv: &[u8; BLOCK]) -> Option<Vec<u8>> {
     if data.is_empty() || !data.len().is_multiple_of(BLOCK) {
@@ -148,6 +190,17 @@ mod tests {
         assert_eq!(TABLES.sbox[0x01], 0x7C);
         assert_eq!(TABLES.sbox[0x53], 0xED);
         assert_eq!(TABLES.sbox[0xFF], 0x16);
+    }
+
+    #[test]
+    fn encrypted_data_comes_back() {
+        let (key, iv) = ([7; BLOCK], [9; BLOCK]);
+        for n in [0, 1, 31, 32, 100] {
+            let data: Vec<u8> = (0..n).map(|i| (i * 3) as u8).collect();
+            let hidden = encrypt(&data, &key, &iv);
+            assert_eq!(hidden.len(), n / BLOCK * BLOCK + BLOCK);
+            assert_eq!(decrypt(&hidden, &key, &iv), Some(data));
+        }
     }
 
     #[test]

@@ -73,6 +73,12 @@ impl Names {
         n
     }
 
+    /// Person `who`'s last name, given name and nickname as they are stored.
+    pub fn stored(&self, who: usize) -> [&[u16]; 3] {
+        let p = &self.people[who];
+        [&p.last, &p.given, &p.nick]
+    }
+
     /// Store person `who`'s last and given name.
     pub fn set_names(&mut self, who: usize, last: &[u16], given: &[u16]) {
         if let Some(p) = self.people.get_mut(who) {

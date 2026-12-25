@@ -56,6 +56,25 @@ pub fn made_at(u: &Unit) -> i32 {
     DEMONS.get(usize::from(u.id)).map_or(0, |d| d.level.into())
 }
 
+/// Experience for item use: a fifth of what its level takes in all (or all but one), short of the next level by one.
+/// Whether it takes any.
+pub fn study(u: &mut Unit, all: bool) -> bool {
+    let (level, next) = (i32::from(u.level), exp_at(u, i32::from(u.level) + 1));
+    let whole = next - exp_at(u, level);
+    if next - i64::from(u.exp) < 2 {
+        return false;
+    }
+    let more = if all { whole - 1 } else { (whole as f32 * 0.2).ceil() as i64 };
+    u.exp = (i64::from(u.exp) + more).min(next - 1) as u32;
+    true
+}
+
+/// The level a demon changes at, and the level of the demon it becomes (none: it never does).
+pub fn changes_at(u: &Unit) -> Option<(i32, i32)> {
+    let e = events(u).iter().find(|e| e.1 == CHANGE)?;
+    Some((e.0.into(), DEMONS.get(usize::from(e.2)).map_or(0, |d| d.level.into())))
+}
+
 /// The experience still missing for the next level.
 pub fn missing(u: &Unit) -> i64 {
     (exp_at(u, i32::from(u.level) + 1) - i64::from(u.exp)).max(0)

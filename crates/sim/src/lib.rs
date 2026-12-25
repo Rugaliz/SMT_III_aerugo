@@ -25,6 +25,8 @@ pub mod battle_turns;
 pub mod battle_units;
 pub mod blocks;
 mod bolt_table;
+pub mod camp;
+pub mod camp_rules;
 pub mod collision;
 pub mod config;
 mod config_tables;

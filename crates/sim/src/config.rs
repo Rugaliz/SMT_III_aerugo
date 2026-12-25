@@ -276,15 +276,15 @@ enum Change {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Cursor {
-    at: usize,
+pub(crate) struct Cursor {
+    pub at: usize,
     /// At an end of the list (1), and still being moved that way (2).
-    stop: i32,
+    pub stop: i32,
 }
 
 impl Cursor {
     /// `by` 0: the buttons are let go.
-    fn step(&mut self, by: i32, rows: usize) {
+    pub fn step(&mut self, by: i32, rows: usize) {
         if by == 0 {
             self.stop = 0;
         } else if self.stop == 0 {
@@ -309,6 +309,8 @@ impl Cursor {
 
 #[derive(Clone, Debug, Default)]
 pub struct Config {
+    /// Opened from the camp menu, which goes on after it.
+    over: bool,
     flag: u32,
     start_wait: i32,
     tab: usize,
@@ -343,7 +345,22 @@ pub fn hooks<C: ConfigHost>() -> SequenceHooks<C> {
 }
 
 fn start<C: ConfigHost>(ctx: &mut C, s: &mut Scheduler<C>, _back: bool, _data: Option<CallData>) -> i32 {
-    *ctx.config() = Config { start_wait: 1, ..Config::default() };
+    begin(ctx, s, false);
+    1
+}
+
+/// Open the options over what is running.
+pub fn open<C: ConfigHost>(ctx: &mut C, s: &mut Scheduler<C>) {
+    begin(ctx, s, true);
+}
+
+/// Whether the options are still open.
+pub fn is_open<C>(s: &Scheduler<C>) -> bool {
+    [PROCESS, DRAW_PROCESS, UPDATE_PROCESS].iter().any(|p| s.find_by_name(p.0).is_some())
+}
+
+fn begin<C: ConfigHost>(ctx: &mut C, s: &mut Scheduler<C>, over: bool) {
+    *ctx.config() = Config { over, start_wait: 1, ..Config::default() };
     ctx.settings().open = true;
     ctx.settings().sample = false;
     ctx.config_view().load();
@@ -356,7 +373,6 @@ fn start<C: ConfigHost>(ctx: &mut C, s: &mut Scheduler<C>, _back: bool, _data: O
     s.start(name, priority, 1, 1, Some(ProcessFn(draw::<C>)), None, None);
     let (name, priority) = UPDATE_PROCESS;
     s.start(name, priority, 1, 1, Some(ProcessFn(update::<C>)), Some(ProcessFn(leave::<C>)), None);
-    1
 }
 
 fn end<C: ConfigHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
@@ -369,7 +385,9 @@ fn end<C: ConfigHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
 /// The screen goes away.
 fn leave<C: ConfigHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<ProcessFn<C>> {
     ctx.settings().open = false;
-    sequence::call(s, title::SEQUENCE, Some(Rc::new(TITLE_MENU) as CallData), 4, false);
+    if !ctx.config().over {
+        sequence::call(s, title::SEQUENCE, Some(Rc::new(TITLE_MENU) as CallData), 4, false);
+    }
     ctx.config_view().unload();
     for (_, name) in TABLES {
         ctx.remove_messages(name);

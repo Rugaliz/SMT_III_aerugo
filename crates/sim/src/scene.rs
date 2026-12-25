@@ -1884,6 +1884,11 @@ impl SceneState {
         (self.place, self.bloom, self.map) = (Some(place), area_bloom(place), (place.0, place.1 - 1));
     }
 
+    /// Go on with another scene's random numbers.
+    pub fn take_generators(&mut self, from: &Self) {
+        (self.effect_rng, self.particle_rng, self.random) = (from.effect_rng, from.particle_rng, from.random);
+    }
+
     /// Begin an event's scene (0: end the scene).
     pub fn begin(&mut self, event: i32) {
         self.battle_shadows = None;

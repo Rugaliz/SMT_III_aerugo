@@ -54,6 +54,14 @@ impl Block {
         b.effect_animation.copy_from_slice(&d[10..10 + GROUPS]);
         b
     }
+
+    /// Write the state as [`Block::parse`] reads it.
+    pub fn write(&self, d: &mut [u8]) {
+        for (i, o) in [0, 2, 4, 6, 8, 26, 28].into_iter().enumerate() {
+            d[o..o + 2].copy_from_slice(&self.bits[i].to_le_bytes());
+        }
+        d[10..10 + GROUPS].copy_from_slice(&self.effect_animation);
+    }
 }
 
 /// Every field's and area's state.

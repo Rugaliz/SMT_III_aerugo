@@ -113,7 +113,9 @@ impl UiTree {
             && img.enabled
         {
             for mut q in self.image_quads(img, rect, n.transform.pivot, &m) {
-                if alpha != 1.0 {
+                if img.material.plain {
+                    q.color = Color32::from(Color::new(1.0, 1.0, 1.0, 1.0));
+                } else if alpha != 1.0 {
                     q.color =
                         Color32::from(Color::new(img.color.r, img.color.g, img.color.b, img.color.a * alpha));
                 }

@@ -1,5 +1,6 @@
 //! What the field shows on the interface: the title of a place on entering it.
 
+use aerugo_sim::camp::Shown;
 use aerugo_sim::field::FieldView;
 use aerugo_sim::picture::PicturePlace;
 use aerugo_ui::Color;
@@ -44,6 +45,10 @@ fn picture_node(pictures: &[NodeId], picture: i32) -> Option<NodeId> {
 }
 
 impl FieldView for TitleScreens {
+    fn show_camp(&mut self, shown: Option<Shown>) {
+        self.draw_camp(shown);
+    }
+
     fn show_prompt(&mut self, text: &str) {
         if self.prompt.is_none() {
             let root = self.instantiate_scene(&PROMPT);

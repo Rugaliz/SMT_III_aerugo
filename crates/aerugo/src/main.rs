@@ -11,6 +11,7 @@
 
 mod assets;
 mod battle_view;
+mod camp_view;
 mod config_view;
 mod credits_view;
 mod field_view;
@@ -24,6 +25,7 @@ mod messages;
 mod movie;
 mod name_view;
 mod player_files;
+mod saves_file;
 mod scene_view;
 mod settings_file;
 mod sound;
@@ -325,10 +327,18 @@ fn main() -> Result<()> {
             applied.display_changes = game.settings.display_changes;
         }
     }
+    game.saves_path = saves_file::path(game.settings_path.as_deref());
+    if let Some(path) = &game.saves_path {
+        match saves_file::load(path) {
+            Ok(saves) => (game.saves, game.suspended_own) = (saves.map(Rc::new), true),
+            Err(e) => log::error!("saved games: {e:#}"),
+        }
+    }
+    // A file asked for is only read.
     if let Some(path) = &args.save {
         let file = std::fs::read(path).with_context(|| path.display().to_string())?;
         let file = SaveFile::open(&file).with_context(|| path.display().to_string())?;
-        game.saves = Some(Rc::new(file));
+        (game.saves, game.suspended_own) = (Some(Rc::new(file)), false);
     }
     let mut kernel: Kernel<Game> = Kernel::new();
     if view.is_none() {

@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use crate::config::ConfigHost;
 use crate::field;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::script::Script;
@@ -23,7 +24,7 @@ const SPECIAL_TEXT_BASE: i32 = 5000;
 const SPECIAL_EVENT_LIMIT: i32 = 900;
 
 /// What events need from the game.
-pub trait EventHost: ScriptProcessHost {
+pub trait EventHost: ScriptProcessHost + ConfigHost {
     fn event(&mut self) -> &mut EventState;
     /// The language's bundle appendix (e.g. "_en") and whether the language is Japanese.
     fn language_appendix(&self) -> String;
@@ -41,6 +42,10 @@ pub trait EventHost: ScriptProcessHost {
     fn load_event_text(&mut self, key: &str, name: &str);
     /// Load text table `name` of bundle `key`, if there is one.
     fn load_more_text(&mut self, key: &str, name: &str);
+    /// Put the scene aside for another, or bring it back.
+    fn set_scene_aside(&mut self, aside: bool);
+    /// Keep the game as it is, suspended at `place`. Whether it was written.
+    fn suspend_game(&mut self, place: crate::save::Place) -> bool;
 }
 
 /// The event being loaded or run.

@@ -16,7 +16,7 @@ use aerugo_sim::movie::{MovieBackend, MovieHost, MovieManager};
 use aerugo_sim::name_entry::{NameEntry, NameEntryHost, NameEntryView};
 use aerugo_sim::names::{NameKind, Names};
 use aerugo_sim::party;
-use aerugo_sim::save::SaveFile;
+use aerugo_sim::save::{Place, SaveFile, Slot};
 use aerugo_sim::scene::{SceneHost, SceneState, SceneView};
 use aerugo_sim::script_process::ScriptProcessHost;
 use aerugo_sim::sequence::{self, SequenceHooks, SequenceHost};
@@ -32,6 +32,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use aerugo_ui::localize::Localize;
+use anyhow::Context;
 
 use crate::assets::Assets;
 use crate::fixed_texts::FixedTexts;
@@ -39,6 +40,7 @@ use crate::game_sound::{GameSound, load_sounds};
 use crate::input::KeyFrame;
 use crate::messages;
 use crate::movie::MoviePlayer;
+use crate::saves_file;
 use crate::scene_view::SceneScreen;
 use crate::settings_file;
 use crate::text_render::TextRenderer;
@@ -129,6 +131,13 @@ pub struct Game {
     pub store_requested: bool,
     /// The saved games.
     pub saves: Option<Rc<SaveFile>>,
+    /// The port's own file of saved games, and the slot the game went on from.
+    pub saves_path: Option<PathBuf>,
+    pub loaded_slot: Option<Slot>,
+    /// The suspended game is the one in that file.
+    pub suspended_own: bool,
+    /// The field's scene while the camp menu has another.
+    scene_aside: Option<Box<(SceneState, SceneScreen)>>,
     pub screens: TitleScreens,
     pub movie: MovieManager,
     pub movies: MoviePlayer,
@@ -203,6 +212,10 @@ impl Game {
             notice: Notice::default(),
             store_requested: false,
             saves: None,
+            saves_path: None,
+            loaded_slot: None,
+            suspended_own: false,
+            scene_aside: None,
             screens,
             movie: MovieManager::new(),
             movies,
@@ -247,6 +260,12 @@ impl Game {
         }
     }
 
+    /// Change the port's own file of saved games.
+    fn change_saves(&self, change: impl FnOnce(&mut SaveFile)) -> anyhow::Result<()> {
+        let path = self.saves_path.as_deref().context("no place for saved games")?;
+        saves_file::change(path, change)
+    }
+
     /// The keyboard's answer for `button` in the camera's context.
     fn key_held(&self, button: u32) -> bool {
         self.keyboard.pad_map(&self.keys, button, 1, Check::Press).0 != 0
@@ -265,6 +284,7 @@ impl Game {
         let saves = self.saves.clone()?;
         let slot = saves.slot(n.checked_sub(1)?)?;
         slot.restore(&mut self.global);
+        self.loaded_slot = Some(slot.clone());
         Some(slot.terminal())
     }
 
@@ -339,6 +359,7 @@ impl ProcessHost for Game {
 
 impl KernelHost for Game {
     fn tick_end(&mut self) {
+        self.global.play_time = self.global.play_time.saturating_add(1);
         // The message windows' own fades (once per frame in the original; the port runs them after each tick).
         self.message_manager.update_windows(&mut self.screens);
         // The sound system's fades likewise.
@@ -704,6 +725,40 @@ impl EventHost for Game {
     fn message_file(&mut self, n: usize) -> Option<Vec<u8>> {
         self.fixed(|t| t.message_file(n))
     }
+    fn set_scene_aside(&mut self, aside: bool) {
+        // The generators run on from scene to scene.
+        if aside && self.scene_aside.is_none() {
+            let mut scene = SceneState::default();
+            scene.take_generators(&self.scene);
+            let screen = SceneScreen::new(self.assets.clone());
+            let old = (
+                std::mem::replace(&mut self.scene, scene),
+                std::mem::replace(&mut self.scene_screen, screen),
+            );
+            self.scene_aside = Some(Box::new(old));
+        } else if !aside && let Some(old) = self.scene_aside.take() {
+            let mut old = *old;
+            old.0.take_generators(&self.scene);
+            (self.scene, self.scene_screen) = old;
+        }
+    }
+    fn suspend_game(&mut self, place: Place) -> bool {
+        let time = saves_file::now();
+        let difficulty = self.settings.asked(DIFFICULTY_NUMBER);
+        let slot = Slot::new(&self.global, self.loaded_slot.as_ref(), difficulty, time);
+        let mut saves = self.saves.as_deref().cloned().unwrap_or_else(SaveFile::empty);
+        saves.suspend(Some((slot.clone(), place.clone())));
+        match self.change_saves(|f| f.suspend(Some((slot, place)))) {
+            Ok(()) => {
+                (self.saves, self.suspended_own) = (Some(Rc::new(saves)), true);
+                true
+            }
+            Err(e) => {
+                log::error!("the game can't be suspended: {e:#}");
+                false
+            }
+        }
+    }
     fn load_enemy_texts(&mut self, edition: bool) {
         let (name, other) = if edition { ("AI_MSGD", "AI_MSG") } else { ("AI_MSG", "AI_MSGD") };
         self.messages.remove(other);
@@ -939,8 +994,19 @@ impl LoadHost for Game {
         let names = names.inspect_err(|e| log::error!("field names: {e:#}")).ok()?;
         names["_fldFieldNameTbl"].get(usize::try_from(field).ok()?)?.as_str().map(str::to_string)
     }
-    fn loaded_difficulty(&mut self, difficulty: i32) {
-        self.settings.set_difficulty(difficulty);
+    fn loaded(&mut self, slot: Slot, suspended: bool) {
+        self.settings.set_difficulty(slot.header.difficulty);
+        self.loaded_slot = Some(slot);
+        if suspended {
+            if let Some(saves) = &mut self.saves {
+                Rc::make_mut(saves).suspend(None);
+            }
+            if self.suspended_own
+                && let Err(e) = self.change_saves(|f| f.suspend(None))
+            {
+                log::error!("saved games: {e:#}");
+            }
+        }
     }
 }
 

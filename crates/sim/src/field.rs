@@ -5,6 +5,7 @@ use std::rc::Rc;
 use crate::automap;
 use crate::battle;
 use crate::blocks;
+use crate::camp;
 use crate::collision::Collision;
 use crate::demon_search::{self, Search};
 use crate::encounter;
@@ -236,6 +237,9 @@ pub struct FieldState {
     pub restoring: bool,
     left_at: Option<([f32; 3], [f32; 4], f32)>,
     restore_heading: Option<f32>,
+    /// The camp menu: the ticks before it opens, or that it is open; and the ticks before it can be asked for.
+    camp: CampState,
+    camp_wait: i32,
     pub panels: i32,
     /// The place panel: how far in it is (0 out, 1 in), the way it slides, and the lengths of the names of the
     /// field's places and areas (a name shows when its length is 2 or more).
@@ -320,6 +324,8 @@ impl Default for FieldState {
             restoring: false,
             left_at: None,
             restore_heading: None,
+            camp: CampState::Closed,
+            camp_wait: 0,
             panels: 0,
             panel_in: 0.0,
             panel_way: 0,
@@ -373,6 +379,8 @@ struct Prompt {
 
 /// The place title and the prompt on the interface.
 pub trait FieldView {
+    /// Show the camp menu as it is this tick, or put it away.
+    fn show_camp(&mut self, shown: Option<crate::camp::Shown>);
     /// Show the prompt; a prompt already shown keeps its text.
     fn show_prompt(&mut self, text: &str);
     fn hide_prompt(&mut self);
@@ -1169,6 +1177,9 @@ pub fn faces_area<C: ScriptProcessHost>(ctx: &mut C, id: ProcessId) -> bool {
 
 /// Show prompt `message` at the area whose script is running. Whether the player confirms.
 pub fn prompt<C: ScriptProcessHost>(ctx: &mut C, id: ProcessId, message: i32) -> bool {
+    if camp_holds(ctx) {
+        return false;
+    }
     if area_of(ctx, id).is_none() || !faces_area(ctx, id) {
         return false;
     }
@@ -1687,7 +1698,112 @@ fn start<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, back: bool, data: Opti
     1
 }
 
+/// The camp menu over a field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CampState {
+    #[default]
+    Closed,
+    Opening(i32),
+    Open,
+}
+
+/// Opening the menu: its button (in its own context), the ticks the picture takes to go dark and those until it
+/// opens, those the button rests, and those the field takes to come back.
+const MENU: (u32, i32) = (0, 1);
+const CAMP_SOUND: i32 = 0xE;
+const CAMP_DARK: u16 = 4;
+const CAMP_WAIT: i32 = 5;
+const CAMP_REST: i32 = 4;
+const CAMP_BACK: u16 = 8;
+
+/// The camp menu's button, and the field standing still while the menu is open. Whether it does.
+fn camp_menu<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> bool {
+    match ctx.field().camp {
+        CampState::Closed => {
+            let f = ctx.field();
+            f.camp_wait = (f.camp_wait - 1).max(0);
+            // Not while scripts or something looked at hold the player, nor before the Vortex World.
+            let free = f.phase == 6 && f.pad && f.camp_wait == 0 && f.battle.is_none() && f.look.is_none();
+            if !(free && vortex(f.field) && ctx.name_pad(MENU.0, MENU.1, Check::Trigger)) {
+                return false;
+            }
+            let (sounds, backend) = ctx.sounds();
+            sounds.play_effect(backend, CAMP_SOUND);
+            script_control(ctx, false);
+            ctx.fade().fade_out(0, 0, 0, CAMP_DARK);
+            let f = ctx.field();
+            (f.camp, f.camp_wait) = (CampState::Opening(CAMP_WAIT), CAMP_REST);
+        }
+        CampState::Opening(n) if n > 1 => ctx.field().camp = CampState::Opening(n - 1),
+        CampState::Opening(_) => {
+            ctx.field().camp = CampState::Open;
+            ctx.field_view().hide_prompt();
+            ctx.field_view().show_location(None, [0, 0]);
+            ctx.field_view().show_moon(None);
+            ctx.set_scene_aside(true);
+            ctx.fade().fade_in_from_current(CAMP_DARK);
+            camp::open(ctx, s);
+        }
+        CampState::Open => {
+            if camp::is_open(s) {
+                return true;
+            }
+            ctx.set_scene_aside(false);
+            ctx.field().camp = CampState::Closed;
+            if sequence::next_sequence(s) != -1 {
+                return true;
+            }
+            script_control(ctx, true);
+            ctx.fade().fade_out_from_current(0);
+            ctx.fade().fade_in_from_current(CAMP_BACK);
+        }
+    }
+    true
+}
+
+/// Whether the camp menu is open, or about to be.
+fn camp_holds<C: ScriptProcessHost>(ctx: &mut C) -> bool {
+    ctx.field().camp != CampState::Closed
+}
+
+/// A spell cast from the menu: its wearing off is no longer to be told.
+pub fn spell_cast<C: ScriptProcessHost>(ctx: &mut C, skill: u16) {
+    if let Some(bit) = crate::camp_rules::spell(skill) {
+        // The field's flags go the other way round.
+        ctx.field().spells_ended &= !(8 / bit);
+    }
+}
+
+/// Keep the game suspended where the player is. Whether it was written.
+pub fn suspend<C: EventHost>(ctx: &mut C) -> bool {
+    ctx.set_scene_aside(false);
+    let player = ctx.scene().player_unit().map(|u| (u.place.pos, u.place.rot));
+    ctx.set_scene_aside(true);
+    let Some((pos, rot)) = player else {
+        log::error!("no player to suspend the game with");
+        return false;
+    };
+    let f = ctx.field();
+    let place = f.overview.as_ref().map_or_else(|| f.walk.names(), |o| o.names()).0;
+    let camera = f.entry.camera.rsplit('_').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let place = Place {
+        field: f.field,
+        area: f.area,
+        music: f.music,
+        pos,
+        rot,
+        camera,
+        camera_mode: f.entry.camera_mode,
+        name: place.map_or(0, i32::from),
+    };
+    ctx.suspend_game(place)
+}
+
 fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
+    camp::close(ctx, s);
+    if std::mem::take(&mut ctx.field().camp) == CampState::Open {
+        ctx.set_scene_aside(false);
+    }
     // Where the player stood and how they faced, for rebuilding the field as it was.
     if let Some(u) = ctx.scene().player_unit() {
         let (pos, rot, heading) = (u.place.pos, scene::quat_normalized(u.place.rot), u.heading());
@@ -1723,7 +1839,9 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
     if sequence::next_sequence(s) != -1 {
         return None;
     }
-    // (The camp, which stops it, is not ported.)
+    if camp_menu(ctx, s) {
+        return None;
+    }
     ctx.scene().sky.breathe();
     if ctx.field().phase > 1 {
         tick_ride(ctx);
@@ -2600,6 +2718,9 @@ pub fn spell_ended<C: ScriptProcessHost>(ctx: &mut C, n: i32) -> bool {
 
 /// A prompt shown wherever the player stands; whether it was answered.
 pub fn prompt_anywhere<C: ScriptProcessHost>(ctx: &mut C, message: i32) -> bool {
+    if camp_holds(ctx) {
+        return false;
+    }
     let shown = ctx.walk_input().shown;
     let confirmed = shown && (ctx.field().look_exit || ctx.name_pad(CONFIRM, 0, Check::Trigger));
     ctx.field().prompt.message = message;
@@ -2622,7 +2743,10 @@ pub fn ladder<C: ScriptProcessHost>(ctx: &mut C, what: i32) -> i32 {
 }
 
 fn address<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Option<ProcessFn<C>> {
-    // The camp, the map, the save screen and encounters, which also hide it, are not ported.
+    if camp_holds(ctx) {
+        return None;
+    }
+    // The map, the save screen and encounters, which also hide it, are not ported.
     if s.find_by_name(TITLE_PROCESS).is_some() {
         ctx.field_view().show_location(None, [0, 0]);
     } else if ctx.field().ride.is_none() {
@@ -2705,7 +2829,7 @@ pub fn start_moon<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>) {
 
 fn moon<C: ScriptProcessHost>(ctx: &mut C, _: &mut Scheduler<C>, _: ProcessId) -> Option<ProcessFn<C>> {
     // (The save screen, which stops it too, is not ported.)
-    if !vortex(ctx.field().field) {
+    if !vortex(ctx.field().field) || camp_holds(ctx) {
         return None;
     }
     let m = ctx.global().moon;
@@ -2723,7 +2847,10 @@ const SKY_PROCESS: &str = "FieldSky";
 const SKY_PRIORITY: u32 = 11000;
 
 fn draw_sky<C: ScriptProcessHost>(ctx: &mut C, _: &mut Scheduler<C>, _: ProcessId) -> Option<ProcessFn<C>> {
-    // (Encounters and the camp, which stop it, are not ported.)
+    if ctx.field().camp == CampState::Open {
+        return None;
+    }
+    // (Encounters, which stop it, are not ported.)
     let picture = picture_darkens(ctx);
     ctx.scene().draw_sky(picture);
     None

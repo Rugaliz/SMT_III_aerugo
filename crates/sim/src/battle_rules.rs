@@ -944,7 +944,7 @@ pub fn hp_damage(
 /// The magic one hit of skill `skill` takes from `d` (`gives` false; at most what it has) or gives it (`gives`);
 /// -1: none. Kinds that attack draw once for their variance.
 #[allow(clippy::too_many_arguments)]
-fn mp_change(
+pub fn mp_change(
     b: &Battle,
     skill: usize,
     s: &Fighter,

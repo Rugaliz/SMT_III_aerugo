@@ -125,6 +125,8 @@ pub struct TitleScreens {
     pub(crate) macca: Option<(Option<NodeId>, Vec<Sprite>)>,
     pub(crate) results: Option<crate::battle_view::ResultsNodes>,
     pub(crate) levels: Option<crate::level_view::LevelNodes>,
+    /// The camp menu, while it is open.
+    pub(crate) camp: Option<crate::camp_view::CampNodes>,
     pub(crate) prompt: Option<NodeId>,
     pub(crate) location: Option<NodeId>,
     pub(crate) location_shown: bool,
@@ -163,6 +165,7 @@ impl TitleScreens {
             macca: None,
             results: None,
             levels: None,
+            camp: None,
             prompt: None,
             location: None,
             location_shown: false,

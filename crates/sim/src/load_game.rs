@@ -5,7 +5,7 @@ use std::rc::Rc;
 use crate::event::EventHost;
 use crate::field;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
-use crate::save::{ENDINGS, Header, SLOTS, SaveFile};
+use crate::save::{ENDINGS, Header, Place, SLOTS, SaveFile, Slot};
 use crate::sequence::{self, CallData, SequenceHooks};
 use crate::title::{self, NoticeFile, NoticeOp, TitleHost, color_tag};
 
@@ -130,8 +130,8 @@ pub trait LoadHost: EventHost + TitleHost {
     /// The text with a field's name.
     fn field_name(&self, field: i32) -> Option<String>;
     fn language(&self) -> usize;
-    /// The difficulty of the game just loaded.
-    fn loaded_difficulty(&mut self, difficulty: i32);
+    /// The game goes on from `slot` (the suspended one's place is emptied then).
+    fn loaded(&mut self, slot: Slot, suspended: bool);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -179,8 +179,9 @@ enum Select {
 
 #[derive(Clone, Debug, Default)]
 pub struct LoadGame {
-    /// The suspended game's screen.
+    /// The suspended game's screen, and where that game goes on once it is loaded.
     suspended: bool,
+    place: Option<Place>,
     step: Step,
     info: Info,
     select: Select,
@@ -248,8 +249,8 @@ fn end<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
     // Going on from a save starts the walk toward an encounter over (the saved counts are not used).
     crate::encounter::reset(ctx.global());
     if ctx.load_game().suspended {
-        if let Some(saves) = ctx.saves() {
-            field::call_place(ctx, s, &saves.suspended_at);
+        if let Some(place) = ctx.load_game().place.take() {
+            field::call_place(ctx, s, &place);
         }
         return 0;
     }
@@ -338,9 +339,12 @@ fn run<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<
             let slot = ctx
                 .saves()
                 .and_then(|f| if suspended { f.suspended().cloned() } else { f.slot(chosen).cloned() });
+            if suspended {
+                ctx.load_game().place = ctx.saves().map(|f| f.suspended_at.clone());
+            }
             if let Some(slot) = slot {
                 slot.restore(ctx.global());
-                ctx.loaded_difficulty(slot.header.difficulty);
+                ctx.loaded(slot, suspended);
             }
             ctx.load_game().step = Step::Read;
         }
@@ -350,7 +354,6 @@ fn run<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<
             (l.info, l.step) = (Info::Loaded, Step::AnyKey);
         }
         Step::AnyKey => {
-            // (The original empties the suspended game's place in the file; the port does not write it.)
             if ctx.load_game().suspended || ctx.pad_trigger(PAD_OK) || ctx.pad_trigger(PAD_CANCEL) {
                 let l = ctx.load_game();
                 (l.info, l.drawn, l.loaded) = (Info::Nothing, false, true);

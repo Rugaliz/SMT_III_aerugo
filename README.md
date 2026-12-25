@@ -53,9 +53,12 @@ leads into the changed hospital, where the place's name and the moon show on the
 
 LOAD GAME lists the saved games of the file given with `--save` (the original's `SMT3HDDATA.sav`, which is only
 read) and goes on from the terminal where one was saved, with its event flags, variables, items and names. CONTINUE goes on from
-the file's suspended game, which stays in the file. The party and the menus are not there yet. CONFIG has its six tabs: sound volumes, game options, graphics (render
+the suspended game, which is then gone from the port's own file. CONFIG has its six tabs: sound volumes, game options, graphics (render
 scale, shadows, antialiasing, brightness, contrast), display, and gamepad and keyboard bindings; settings are kept in
-`~/.config/aerugo-smt3/settings.txt` (`AERUGO_SETTINGS` names another file). DOWNLOADABLE CONTENTS
+`~/.config/aerugo-smt3/settings.txt` (`AERUGO_SETTINGS` names another file). In the field, the camp menu has items,
+skills, the party, stats and the system's entries; a game suspended from it is kept in `saves.sav` beside the settings
+(`AERUGO_SAVES` names another file), in the original's format. The magatama menu and loading from the menu are not
+ported yet. DOWNLOADABLE CONTENTS
 opens the game's page in Steam, and newly installed contents are announced once before the menu. The license
 information, the localization credits and EXIT work too.
 

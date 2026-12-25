@@ -1054,6 +1054,19 @@ impl LevelUp {
     }
 }
 
+/// The status screen of one unit, as the camp menu shows it.
+#[derive(Clone, Debug, Default)]
+pub struct StatusScreen(LevelUp);
+
+impl StatusScreen {
+    /// Unit `k` this tick, its model in the scene.
+    pub fn show<C: EventHost>(&mut self, ctx: &mut C, k: usize) -> LevelScreen {
+        (self.0.unit, self.0.state) = (k, State::Leaving);
+        self.0.show_model(ctx);
+        self.0.screen(ctx)
+    }
+}
+
 /// The cells of a stat's bar: its own, the points just given, then the magatama's share (one it takes away is shown
 /// past the end).
 fn bar(v: i32, new: i32, adds: i32, lit: bool) -> [i32; CELLS] {

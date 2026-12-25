@@ -27,6 +27,12 @@ const SYSTEM_BYTES: usize = 28;
 /// Among the system's: contents whose message was shown, and where that is noted.
 const CONTENT_FLAGS: [(i32, usize); 5] = [(1, 0), (2, 1), (9, 8), (10, 9), (11, 10)];
 const EXTRA_BYTES: usize = 5596;
+const LATER_SYSTEM_BYTES: usize = 300;
+/// The version slots are written with.
+const NEW_SLOT_VERSION: u16 = 7;
+/// Downloadable stories: the flag each has, by its number in a slot; and the flags of the endings seen.
+const STORY_FLAGS: [(u16, i32); 2] = [(1, 0xE80), (2, 0xE86)];
+const ENDING_FLAGS: i32 = 0x8A1;
 
 /// Places in a slot.
 mod at {
@@ -41,6 +47,8 @@ mod at {
     pub const NAME: usize = 0x15;
     pub const NAME_UNITS: usize = 16;
     pub const NAME_LENGTH: usize = 0x35;
+    /// The play time again, with the game's own state.
+    pub const STATE_PLAY_TIME: usize = 98;
     pub const STORY: usize = 0x55;
     pub const ENDINGS: usize = 0x57;
     pub const INTS: usize = 102;
@@ -213,6 +221,30 @@ impl Place {
             name: i32_at(d, 53),
         }
     }
+
+    /// Put it over what goes with the suspended game (what the port does not keep becomes 0).
+    fn write(&self, d: &mut [u8]) {
+        d.fill(0);
+        for (at, v) in [(0, self.field), (4, self.area), (12, self.music), (53, self.name)] {
+            put(d, at, &v.to_le_bytes());
+        }
+        // Points and rotations have four parts; a point's last is 1.
+        for (i, v) in self.pos.into_iter().chain([1.0]).chain(self.rot).enumerate() {
+            put(d, 20 + 4 * i, &v.to_le_bytes());
+        }
+        (d[52], d[61]) = (self.camera, self.camera_mode);
+    }
+}
+
+fn put(d: &mut [u8], at: usize, b: &[u8]) {
+    d[at..at + b.len()].copy_from_slice(b);
+}
+
+/// UTF-16 units, at most `n`, over the whole place.
+fn put_units(d: &mut [u8], at: usize, units: &[u16], n: usize) {
+    for i in 0..n {
+        put(d, at + 2 * i, &units.get(i).copied().unwrap_or(0).to_le_bytes());
+    }
 }
 
 /// A save file. `Debug` shows the slots' headers.
@@ -305,6 +337,60 @@ impl SaveFile {
         self.slots.get(i)
     }
 
+    /// A file without saves.
+    pub fn empty() -> Self {
+        let slot = Slot { header: Header::default(), data: Slot::blank(), extra: vec![0; EXTRA_BYTES] };
+        Self {
+            slots: vec![slot.clone(); SLOTS],
+            suspended: slot,
+            suspended_at: Place::default(),
+            contents: Vec::new(),
+        }
+    }
+
+    /// Keep a suspended game; none empties its place.
+    pub fn suspend(&mut self, game: Option<(Slot, Place)>) {
+        let empty = || {
+            let e = Self::empty();
+            (e.suspended, e.suspended_at)
+        };
+        (self.suspended, self.suspended_at) = game.unwrap_or_else(empty);
+    }
+
+    /// The file as the original writes it (its system settings empty but for the contents seen).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        cipher::encrypt(&self.plain(), KEY, IV)
+    }
+
+    fn plain(&self) -> Vec<u8> {
+        let mut d = VERSION.to_le_bytes().to_vec();
+        let slots = || self.slots.iter().chain([&self.suspended]);
+        for s in slots() {
+            let mut data = s.data.clone();
+            if data.len() < SLOT_BYTES {
+                // An old slot takes the newer form.
+                data.resize(SLOT_BYTES, 0);
+                put(&mut data, at::VERSION, &NEW_SLOT_VERSION.to_le_bytes());
+            }
+            d.extend(data);
+        }
+        let mut addition = [0; ADDITION_BYTES];
+        self.suspended_at.write(&mut addition);
+        d.extend(addition);
+        let mut system = [0; SYSTEM_BYTES];
+        for (_, at) in CONTENT_FLAGS.iter().filter(|c| self.contents.contains(&c.0)) {
+            system[*at] = 1;
+        }
+        d.extend(system);
+        for s in slots() {
+            let mut extra = s.extra.clone();
+            extra.resize(EXTRA_BYTES, 0);
+            d.extend(extra);
+        }
+        d.resize(d.len() + LATER_SYSTEM_BYTES, 0);
+        d
+    }
+
     /// The suspended game, if there is one.
     pub fn suspended(&self) -> Option<&Slot> {
         Some(&self.suspended).filter(|s| s.header.play_time > 0)
@@ -328,6 +414,144 @@ fn automap_blocks(d: &[u8], places: [usize; 3]) -> automap::Blocks {
     read(&mut b.high, places[1]);
     read(&mut b.extra, places[2]);
     b
+}
+
+/// Write a set of automap blocks to `places`, as [`automap_blocks`] reads them.
+fn put_automap(d: &mut [u8], b: &automap::Blocks, places: [usize; 3]) {
+    for (fields, at) in [&b.main, &b.high, &b.extra].into_iter().zip(places) {
+        for (i, w) in fields.iter().flatten().enumerate() {
+            if let Some(to) = d.get_mut(at + 4 * i..at + 4 * i + 4) {
+                to.copy_from_slice(&w.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn put_stats(d: &mut [u8], at: usize, stats: [i8; 6]) {
+    put(d, at, &stats.map(|s| s as u8));
+}
+
+/// Write the state [`Slot::restore`] reads.
+fn write_state(g: &GlobalWork, d: &mut [u8], extra: &mut [u8]) {
+    for i in 0..GLOBAL_VARIABLES {
+        put(d, at::INTS + i * 4, &g.ints[i].to_le_bytes());
+        put(d, at::FLOATS + i * 4, &g.floats[i].to_le_bytes());
+    }
+    for (i, w) in g.event_flags.iter().enumerate() {
+        put(d, at::FLAGS + i * 4, &w.to_le_bytes());
+    }
+    put(d, at::ITEMS, &g.items[..SAVED_ITEMS]);
+    put(d, at::MAGATAMA, &g.magatama);
+    put(d, at::MAGATAMA_GIVEN, &g.magatama_given);
+    for (h, (skills, raises)) in g.magatama_skills.iter().zip(&g.magatama_raises).enumerate() {
+        put_units(d, at::MAGATAMA_SKILLS + h * 2 * skills.len(), skills, skills.len());
+        put_stats(d, at::MAGATAMA_RAISES + h * 6, *raises);
+    }
+    (d[at::MAGATAMA_COUNT], d[at::MAGATAMA_WORN]) = (g.magatama_count, g.magatama_worn);
+    let m = &g.moon;
+    for (i, v) in [m.state, m.age, m.treasure, m.public, m.walked.to_bits() as i32].into_iter().enumerate() {
+        put(d, at::MOON + 4 * i, &v.to_le_bytes());
+    }
+    put(d, at::DIGGING, &m.digging.to_le_bytes());
+    put(d, at::MACCA, &g.macca.to_le_bytes());
+    put(d, at::SPELLS, &g.spells.to_le_bytes());
+    for (i, b) in g.blocks.0.iter().enumerate() {
+        b.write(&mut d[at::BLOCKS + i * blocks::BLOCK_BYTES..]);
+    }
+    put(d, at::TREASURE, &g.treasure);
+    put(d, at::TREASURE_HIGH, &g.treasure_high);
+    put_automap(d, &g.automap.low, [at::AUTOMAP, at::AUTOMAP_HIGH, at::AUTOMAP_EXTRA]);
+    let places = [at::EXTRA_AUTOMAP, at::EXTRA_AUTOMAP_HIGH, at::EXTRA_AUTOMAP_EXTRA];
+    put_automap(extra, &g.automap.high, places);
+    let nobody = Unit::default();
+    for n in 0..UNITS {
+        let at = at::UNITS + n * UNIT_BYTES;
+        write_unit(g.party.get(n).unwrap_or(&nobody), &mut d[at..at + UNIT_BYTES]);
+    }
+    put(d, at::MAX_STOCK, &g.max_stock.to_le_bytes());
+    for (i, s) in g.stock_list.iter().enumerate() {
+        put(d, at::STOCK_LIST + 4 * i, &s.to_le_bytes());
+    }
+    put(d, at::STOCK_COUNT, &g.stock_count.to_le_bytes());
+    put(d, at::LOANS, &g.talks.loans);
+    put(d, at::QUESTIONS, &g.talks.questions);
+    put(d, at::BELIEFS, &g.talks.beliefs);
+    put(d, at::ENCOUNTER_DISTANCE, &g.encounters.distance.to_le_bytes());
+    put(d, at::ENCOUNTER_COUNT, &g.encounters.count.to_le_bytes());
+    let known = &g.compendium.entries[..g.compendium.entries.len().min(COMPENDIUM_ENTRIES)];
+    put(d, at::COMPENDIUM, &(known.len() as i32).to_le_bytes());
+    for n in 0..COMPENDIUM_ENTRIES {
+        let at = at::COMPENDIUM + 16 + n * ENTRY_BYTES;
+        write_entry(known.get(n).unwrap_or(&nobody), &mut d[at..at + ENTRY_BYTES]);
+    }
+    for who in 0..PEOPLE {
+        let [last, given, nick] = g.names.stored(who);
+        put_units(d, at::NAMES + who * NAME_UNITS * 2, &[last, given].concat(), NAME_UNITS);
+        put(d, at::NAME_COUNTS + who * 2, &[last.len() as u8, given.len() as u8]);
+        put_units(d, at::NICKNAMES + who * NICKNAME_UNITS * 2, nick, NICKNAME_UNITS);
+        d[at::NICKNAME_COUNTS + who] = nick.len() as u8;
+    }
+}
+
+fn write_unit(u: &Unit, d: &mut [u8]) {
+    let (side, place) =
+        u.last.target.map_or((u16::MAX, u16::MAX), |(side, place)| (side as u16 + 1, place as u16));
+    for (at, v) in [
+        (unit::ID, u.id),
+        (unit::HP, u.hp),
+        (unit::MAX_HP, u.max_hp),
+        (unit::MP, u.mp),
+        (unit::MAX_MP, u.max_mp),
+        (unit::BAD_STATUS, u.bad_status),
+        (unit::LEVEL, u.level),
+        (unit::UNIQUE, u.unique),
+        (unit::BEFORE, u.before),
+        (unit::LAST_COMMAND, u.last.command as u16),
+        (unit::LAST_INDEX, u.last.index as u16),
+        (unit::LAST_SIDE, side),
+        (unit::LAST_PLACE, place),
+    ] {
+        put(d, at, &v.to_le_bytes());
+    }
+    for (at, v) in [(unit::FLAG, u.flag), (unit::EXP, u.exp), (unit::BEFORE_EXP, u.before_exp)] {
+        put(d, at, &v.to_le_bytes());
+    }
+    put_stats(d, unit::STATS, u.stats);
+    put_stats(d, unit::SKILL_STATS, u.skill_stats);
+    put_stats(d, unit::SPIRIT_STATS, u.spirit_stats);
+    put_stats(d, unit::LEVEL_STATS, u.level_stats);
+    let skills = &u.skills[..u.skills.len().min(unit::SKILL_SLOTS)];
+    put(d, unit::SKILL_COUNT, &(skills.len() as i32).to_le_bytes());
+    for i in 0..unit::SKILL_SLOTS {
+        put(d, unit::SKILLS + 4 * i, &skills.get(i).copied().unwrap_or(0).to_le_bytes());
+    }
+    put_units(d, unit::INHERITED, &u.inherited, unit::SKILL_SLOTS);
+    put(d, unit::INHERITED_KINDS, &u.inherited_kinds);
+}
+
+fn write_entry(u: &Unit, d: &mut [u8]) {
+    let skills = &u.skills[..u.skills.len().min(unit::SKILL_SLOTS)];
+    for (at, v) in [
+        (entry::ID, u.id),
+        (entry::MAX_HP, u.max_hp),
+        (entry::MAX_MP, u.max_mp),
+        (entry::LEVEL, u.level),
+        (entry::SKILL_COUNT, skills.len() as u16),
+        (entry::BEFORE, u.before),
+    ] {
+        put(d, at, &v.to_le_bytes());
+    }
+    for (at, v) in [(entry::EXP, u.exp), (entry::FLAG, u.flag), (entry::BEFORE_EXP, u.before_exp)] {
+        put(d, at, &v.to_le_bytes());
+    }
+    put_stats(d, entry::STATS, u.stats);
+    put_stats(d, entry::SKILL_STATS, u.skill_stats);
+    put_stats(d, entry::SPIRIT_STATS, u.spirit_stats);
+    put_stats(d, entry::LEVEL_STATS, u.level_stats);
+    let skills: Vec<u16> = skills.iter().map(|&s| s as u16).collect();
+    put_units(d, entry::SKILLS, &skills, unit::SKILL_SLOTS);
+    put_units(d, entry::INHERITED, &u.inherited, unit::SKILL_SLOTS);
+    put(d, entry::INHERITED_KINDS, &u.inherited_kinds);
 }
 
 impl Header {
@@ -355,6 +579,44 @@ impl Slot {
     /// The terminal it was saved at: whether it is a small one, and its number.
     pub fn terminal(&self) -> (bool, i32) {
         (i16_at(&self.data, at::SAVED_KIND) != 0, i16_at(&self.data, at::SAVED_TERMINAL))
+    }
+
+    /// An empty slot's bytes.
+    fn blank() -> Vec<u8> {
+        let mut d = vec![0; SLOT_BYTES];
+        put(&mut d, at::VERSION, &NEW_SLOT_VERSION.to_le_bytes());
+        d
+    }
+
+    /// The game's state as a slot. `over`: the slot the game went on from, whose parts the port does not know are
+    /// kept. `time`: now (100 ns steps); `difficulty`: the setting.
+    pub fn new(g: &GlobalWork, over: Option<&Slot>, difficulty: i32, time: i64) -> Self {
+        let full = over.filter(|s| s.data.len() == SLOT_BYTES);
+        let mut data = full.map_or_else(Self::blank, |s| s.data.clone());
+        let mut extra = full.map(|s| s.extra.clone()).unwrap_or_default();
+        extra.resize(EXTRA_BYTES, 0);
+        let d = &mut data[..];
+        put(d, 0, b"VER");
+        put(d, at::VERSION, &NEW_SLOT_VERSION.to_le_bytes());
+        // Where it was saved last is the terminal shown.
+        d.copy_within(at::SAVED_KIND..at::SAVED_KIND + 4, at::TERMINAL_KIND);
+        let level = g.party.first().map_or(0, |u| u.level);
+        put(d, at::LEVEL, &level.to_le_bytes());
+        put(d, at::DIFFICULTY, &(difficulty as u16).to_le_bytes());
+        put(d, at::PLAY_TIME, &g.play_time.to_le_bytes());
+        put(d, at::STATE_PLAY_TIME, &g.play_time.to_le_bytes());
+        let story = STORY_FLAGS.iter().find(|s| g.stored_flag(s.1)).map_or(0, |s| s.0);
+        put(d, at::STORY, &story.to_le_bytes());
+        for i in 0..ENDINGS {
+            d[at::ENDINGS + i] = u8::from(g.stored_flag(ENDING_FLAGS + i as i32));
+        }
+        let [_, _, nick] = g.names.stored(0);
+        put_units(d, at::NAME, nick, at::NAME_UNITS);
+        put(d, at::NAME_LENGTH, &(nick.len() as u16).to_le_bytes());
+        put(&mut extra, SAVE_TIME, &time.to_le_bytes());
+        put(&mut extra, NAME_LANGUAGE, &(g.names.language as i32).to_le_bytes());
+        write_state(g, d, &mut extra);
+        Self { header: Header::read(&data, Some(&extra)), data, extra }
     }
 
     /// Put the game's state back as it was saved.
@@ -390,6 +652,7 @@ impl Slot {
             walked: f32::from_bits(u32_at(d, at::MOON + 16)),
             digging: i32_at(d, at::DIGGING),
         };
+        g.play_time = i32_at(d, at::STATE_PLAY_TIME);
         (g.macca, g.spells) = (i32_at(d, at::MACCA), u32_at(d, at::SPELLS));
         g.blocks = Blocks(
             (0..blocks::FIELDS * blocks::AREAS)
@@ -577,6 +840,34 @@ mod tests {
         assert!(SaveFile::parse(&d).is_err());
         assert!(SaveFile::parse(&sample_bytes()[..1000]).is_err());
         assert!(SaveFile::open(&sample_bytes()[..1024]).is_err());
+    }
+
+    #[test]
+    fn a_game_comes_back_as_it_was() {
+        let (f, mut g) = (sample(), GlobalWork::default());
+        f.slot(1).unwrap().restore(&mut g);
+        g.play_time = 100;
+        g.party[0].skills = vec![3, 9];
+        g.party[2].inherited[5] = 7;
+        g.moon.walked = 2.5;
+        g.treasure_high[3] = 8;
+        g.compendium.entries = vec![Unit { id: 5, level: 9, skills: vec![4], ..Unit::default() }];
+        let slot = Slot::new(&g, f.slot(1), 2, 77);
+        let h = &slot.header;
+        assert_eq!((h.play_time, h.difficulty, h.time, h.name_language), (100, 2, 77, 1));
+        assert_eq!((h.small_terminal, h.terminal), (true, 40));
+        let mut back = GlobalWork::default();
+        slot.restore(&mut back);
+        assert_eq!(format!("{g:?}"), format!("{back:?}"));
+        // And through a file.
+        let mut f = SaveFile::empty();
+        let place = Place { field: 11, rot: [0.0, 1.0, 0.0, 0.5], camera: 3, name: 4, ..Place::default() };
+        f.suspend(Some((slot, place.clone())));
+        let f = SaveFile::open(&f.to_bytes()).unwrap();
+        assert_eq!((f.suspended().unwrap().header.time, &f.suspended_at), (77, &place));
+        let mut back = GlobalWork::default();
+        f.suspended().unwrap().restore(&mut back);
+        assert_eq!(format!("{g:?}"), format!("{back:?}"));
     }
 
     #[test]
