@@ -342,7 +342,7 @@ pub fn party_damage(g: &mut GlobalWork, mode: i32, difficulty: i32) {
 }
 
 /// Bring on bad status `status`: the kept-apart kind adds its bit; another kind replaces a weaker one.
-fn bad_status(u: &mut Unit, status: u16) {
+pub(crate) fn bad_status(u: &mut Unit, status: u16) {
     if status == BAD_APART {
         u.bad_status |= BAD_APART;
     } else if u.bad_status & BAD_KIND < status {

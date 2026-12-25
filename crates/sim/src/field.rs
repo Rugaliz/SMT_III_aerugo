@@ -232,11 +232,11 @@ pub struct FieldState {
     /// The encounter pack of the area entered, or the one a script chose (0: none). Encounter areas on the ground
     /// override it.
     pub encounter_pack: i32,
-    /// Encounters lead to battles (a development switch: battles are not ported far enough to play).
-    pub battles: bool,
     /// The battle the field is leaving for, and whether the last one came from walking.
     pub battle: Option<battle::Call>,
     pub random_battle: bool,
+    /// The event that follows the battle an event called.
+    pub after_battle: i32,
     /// The field is being rebuilt as it was left (after a battle), until the next ordinary entry; the player's
     /// place, rotation and heading when it was left; the heading to take once rebuilt.
     pub restoring: bool,
@@ -325,9 +325,9 @@ impl Default for FieldState {
             after: After::default(),
             encounters: false,
             encounter_pack: 0,
-            battles: false,
             battle: None,
             random_battle: false,
+            after_battle: 0,
             restoring: false,
             left_at: None,
             restore_heading: None,
@@ -1243,6 +1243,18 @@ pub fn faces_area<C: ScriptProcessHost>(ctx: &mut C, id: ProcessId) -> bool {
     let Some(i) = area_of(ctx, id) else { return false };
     let Some((pos, way)) = ctx.scene().player_unit().map(|u| (u.place.pos, u.way())) else { return false };
     ctx.field().areas[i].faced(pos, way)
+}
+
+/// The same with a prompt for an area only somewhere in front.
+pub fn prompt_loosely<C: ScriptProcessHost>(ctx: &mut C, id: ProcessId, message: i32) -> bool {
+    let Some(i) = area_of(ctx, id) else { return false };
+    let faced = ctx.field().overview.is_some()
+        || ctx
+            .scene()
+            .player_unit()
+            .map(|u| (u.place.pos, u.way()))
+            .is_some_and(|(pos, way)| ctx.field().areas[i].faced_loosely(pos, way));
+    faced && prompt_anywhere(ctx, message)
 }
 
 /// Show prompt `message` at the area whose script is running. Whether the player confirms.
@@ -2682,9 +2694,6 @@ fn count_steps<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>) {
     random_encounter(ctx, s, walked);
 }
 
-/// The skipped encounter's flash: from this grey, over these ticks.
-const SKIPPED_FLASH: u8 = 0x80;
-const SKIPPED_FLASH_TICKS: u16 = 6;
 /// On the easiest difficulty, walking counts this much toward encounters.
 const EASIEST_WALK: f32 = 0.3;
 
@@ -2704,15 +2713,6 @@ fn random_encounter<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, wal
     let rolled = encounter::roll(ctx.global(), &mut rng, pack, length);
     ctx.scene().random = rng;
     let Some(rolled) = rolled else { return };
-    // Battles are not ported far enough to play: unless they are asked for (a development switch), the port takes
-    // the original's way for encounters that are skipped (rolled and counted as usual, then started over with a
-    // grey flash).
-    if !ctx.field().battles {
-        log::warn!("encounter {} of pack {pack} (battles are not ported)", rolled.encounter);
-        encounter::reset(ctx.global());
-        ctx.fade().fade_in(SKIPPED_FLASH, SKIPPED_FLASH, SKIPPED_FLASH, SKIPPED_FLASH_TICKS);
-        return;
-    }
     log::info!("encounter {} of pack {pack}", rolled.encounter);
     // The player stops, the field's scripts end, and the field leaves for the battle.
     script_control(ctx, false);
@@ -2726,6 +2726,33 @@ fn random_encounter<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, wal
 
 /// The sound of a battle starting.
 const BATTLE_SOUND: i32 = 15;
+
+/// A battle a script calls. With `rebuilt` the field comes back after it, as it was left, and its music with it; with
+/// `event` that event follows; else the way on is the one the script gave before.
+pub fn script_battle<C: ScriptProcessHost>(
+    ctx: &mut C,
+    s: &mut Scheduler<C>,
+    encounter: i32,
+    event: i32,
+    rebuilt: bool,
+) {
+    log::info!("battle {encounter} called by a script");
+    if rebuilt {
+        let last = std::mem::take(&mut ctx.field().last_music);
+        if last != 0 {
+            let (sounds, backend) = ctx.sounds();
+            sounds.stop_music_number(backend, last);
+        }
+    } else {
+        end_music(ctx, false);
+    }
+    let (sounds, backend) = ctx.sounds();
+    sounds.play_effect(backend, BATTLE_SOUND);
+    ctx.scene().effects.encounter.start(false);
+    ctx.field().after_battle = event;
+    let call = battle::Call { pack: 0, encounter };
+    sequence::call(s, battle::SEQUENCE, Some(Rc::new(call)), 0, rebuilt || event > 0);
+}
 
 /// Leaving for a battle: the encounter's blur, the field's music paused with the battle's sound, then the battle.
 fn leave_for_battle<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) {

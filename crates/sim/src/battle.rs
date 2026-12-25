@@ -295,7 +295,8 @@ fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
     ctx.scene_view().1.hide_field();
     ctx.scene().begin(0);
     ctx.scene().blank = true;
-    0
+    // On to where a script that called it said, unless what called it comes back.
+    crate::field::after_event(ctx, s)
 }
 
 /// One tick of the battle: the preparation, the stage, then the main phases, in the original's order.

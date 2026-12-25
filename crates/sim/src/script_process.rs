@@ -21,6 +21,7 @@ use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::scene::{self, SceneHost};
 use crate::script::{GLOBAL_VARIABLES, Script, ScriptHost, ScriptWork, Trace};
 use crate::script_commands::COMMAND_ARGUMENTS;
+use crate::script_params as params;
 use crate::sequence;
 use crate::sound::{self, SoundBackend, Sounds};
 
@@ -28,6 +29,9 @@ use crate::sound::{self, SoundBackend, Sounds};
 pub const EVENT_SCRIPT_PRIORITY: u32 = 0x3EB;
 
 /// Script command numbers the port carries out.
+/// The sound of the party healed.
+const HEAL_SOUND: i32 = 0x10;
+
 mod cmd {
     pub const MESSAGE: u16 = 0;
     pub const OPEN_WINDOW: u16 = 1;
@@ -41,6 +45,7 @@ mod cmd {
     pub const SHOW_UNIT_NUMBERED: u16 = 21;
     pub const PROMPT: u16 = 94;
     pub const FACES_AREA: u16 = 95;
+    pub const PROMPT_LOOSELY: u16 = 539;
     pub const ADD_ITEM: u16 = 112;
     pub const ADD_MAGATAMA: u16 = 290;
     pub const WEAR_MAGATAMA: u16 = 32;
@@ -261,6 +266,51 @@ mod cmd {
     pub const WAIT_GROUP: u16 = 68;
     pub const GROUP_WAIT: u16 = 150;
     pub const CALL_NEXT: u16 = 151;
+    /// Battles: one the event or the field does not come back from, one an event follows, and one the field is
+    /// rebuilt after.
+    pub const BATTLE: u16 = 103;
+    pub const BATTLE_THEN_EVENT: u16 = 40;
+    pub const BATTLE_IN_FIELD: u16 = 358;
+    pub const BUTTON_PRESSED: u16 = 83;
+    pub const PLAY_SOUND: u16 = 11;
+    pub const CREDITS: u16 = 343;
+    /// Beliefs: points added, and asked for.
+    pub const ADD_BELIEF: u16 = 317;
+    pub const BELIEF: u16 = 318;
+    /// The party: macca there is, a full stock, a wider one, everyone healed (with and without its sound), macca by
+    /// percent.
+    pub const HAS_MACCA: u16 = 28;
+    pub const STOCK_FULL: u16 = 29;
+    pub const WIDEN_STOCK: u16 = 344;
+    pub const HEAL_PARTY: u16 = 374;
+    pub const HEAL_PARTY_SILENT: u16 = 390;
+    pub const CHANGE_MACCA: u16 = 387;
+    /// The hero: a stat raised, a stat, the level, and which way they lean.
+    pub const RAISE_STAT: u16 = 30;
+    pub const HERO_STAT: u16 = 348;
+    pub const HERO_LEVEL: u16 = 386;
+    pub const LEANING: u16 = 370;
+    /// Demons of the stock: whether there is one, one made like another, a stat, one struck down, whether one is the
+    /// first unique demon, and that demon's number.
+    pub const HAS_DEMON: u16 = 388;
+    pub const BECOME_LIKE: u16 = 375;
+    pub const DEMON_STAT: u16 = 369;
+    pub const STRIKE_DOWN: u16 = 371;
+    pub const IS_FIRST_UNIQUE: u16 = 372;
+    pub const FIRST_UNIQUE: u16 = 373;
+    /// What a puzzle's scripts keep.
+    pub const KEEP_PUZZLE: u16 = 400;
+    pub const PUZZLE: u16 = 401;
+    pub const MULTI_BLUR_SWAP: u16 = 295;
+    pub const MULTI_BLUR_OFF: u16 = 238;
+    pub const SKY_BLUR_OFF: u16 = 294;
+    pub const UNLINK_LIGHT: u16 = 197;
+    pub const PATH_SHARE: u16 = 185;
+    pub const PATH_BACK: u16 = 186;
+    /// Event packs: loaded, whether one is, and given up.
+    pub const READ_PACK: u16 = 247;
+    pub const PACK_READ: u16 = 248;
+    pub const DROP_PACK: u16 = 249;
     pub const FILTERS_OFF: u16 = 153;
     pub const STOP_EFFECT: u16 = 217;
     pub const FIX_CAMERA: u16 = 163;
@@ -427,7 +477,14 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
             *v = work.int_arg(self, n);
         }
         match index {
-            cmd::LOAD_PACK => {
+            cmd::DROP_PACK => {
+                self.ctx.scene().packs.remove(&i[0]);
+            }
+            cmd::PACK_READ => {
+                let there = self.ctx.scene().packs.contains_key(&i[0]);
+                work.set_return(i32::from(there));
+            }
+            cmd::LOAD_PACK | cmd::READ_PACK => {
                 let english = self.ctx.sounds().0.english();
                 scene::load_pack(self.ctx, i[0], english);
             }
@@ -488,6 +545,7 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
             }
             cmd::UNIT_LIGHT => self.ctx.scene().light_unit(i[0]),
             cmd::UNIT_SHADOW => self.ctx.scene().shade_unit(i[0], true),
+            cmd::UNLINK_LIGHT => self.ctx.scene().unlink_light(i[0], i[1]),
             cmd::PAUSE_PATH => self.ctx.scene().pause_path(i[0], true),
             cmd::RESUME_PATH => self.ctx.scene().pause_path(i[0], false),
             cmd::LIPS => self.ctx.scene().set_lips(i[0], i[1], i[2], true),
@@ -576,6 +634,8 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
             cmd::MOVE_PART => self.ctx.scene().move_part(i[0], i[1], i[2] != 0),
             cmd::WAIT_BLEND => self.ctx.scene().set_wait_blend(i[0], i[1] + i[2]),
             cmd::LIGHT_PERSON => self.ctx.scene().light_person(i[0]),
+            cmd::MULTI_BLUR_SWAP => self.ctx.scene().effects.multi_blur_swap(i[0]),
+            cmd::MULTI_BLUR_OFF => self.ctx.scene().effects.multi_blur_off(i[0]),
             cmd::DISTORTION_OFF => self.ctx.scene().effects.distortion_off(i[0]),
             cmd::DISTORTION_SWAP => self.ctx.scene().effects.distortion_swap(i[0]),
             cmd::FILTER_SWAP => self.ctx.scene().effects.filter_swap(i[0]),
@@ -606,7 +666,7 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
             cmd::RIPPLE_OFF => self.ctx.scene().effects.ripple_off(i[0]),
             cmd::RIPPLE_SWAP => self.ctx.scene().effects.ripple_swap(i[0]),
             // The sky's blur is not ported.
-            cmd::SKY_BLUR_ON => {}
+            cmd::SKY_BLUR_ON | cmd::SKY_BLUR_OFF => {}
             _ => return false,
         }
         true
@@ -838,6 +898,12 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 let (kind, number) = (work.int_arg(self, 0), work.int_arg(self, 1));
                 let id = scene::add_numbered_unit(self.ctx, kind, number);
                 work.set_return(id);
+                true
+            }
+            cmd::PROMPT_LOOSELY => {
+                let message = work.int_arg(self, 0);
+                let confirmed = field::prompt_loosely(self.ctx, self.me, message);
+                work.set_return(i32::from(confirmed));
                 true
             }
             cmd::PROMPT => {
@@ -1492,6 +1558,119 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 if let Some(p) = self.s.find_by_unique_id(unique) {
                     self.s.kill(self.ctx, p, 0);
                 }
+                true
+            }
+            cmd::BUTTON_PRESSED => {
+                let button = work.int_arg(self, 0).max(0) as u32;
+                let on = self.ctx.name_pad(button, 0, Check::Trigger);
+                work.set_return(i32::from(on));
+                true
+            }
+            cmd::PLAY_SOUND => {
+                let n = work.int_arg(self, 0);
+                let (sounds, backend) = self.ctx.sounds();
+                sounds.play_effect(backend, n);
+                true
+            }
+            cmd::CREDITS => {
+                sequence::call(self.s, crate::credits::SEQUENCE, None, 0, false);
+                true
+            }
+            cmd::BATTLE | cmd::BATTLE_THEN_EVENT | cmd::BATTLE_IN_FIELD => {
+                let encounter = work.int_arg(self, 0);
+                let event = if index == cmd::BATTLE_THEN_EVENT { work.int_arg(self, 1) } else { 0 };
+                field::script_battle(self.ctx, self.s, encounter, event, index == cmd::BATTLE_IN_FIELD);
+                self.s.request_end(self.me);
+                true
+            }
+            cmd::PATH_SHARE | cmd::PATH_BACK => {
+                let object = work.int_arg(self, 0);
+                let (name, at_end) = if index == cmd::PATH_SHARE {
+                    let share = work.float_arg(self, 1);
+                    (self.ctx.scene().place_on_path(object, share), share > 0.5)
+                } else {
+                    let back = work.int_arg(self, 1) != 0;
+                    (self.ctx.scene().turn_path(object, back), !back)
+                };
+                // The parts of a field stay where they came to.
+                let block = name.map_or(0, |n| crate::blocks::block_of(&n));
+                if block > 0 {
+                    let (field, area) = (self.ctx.field().field, self.ctx.field().area);
+                    let kind = crate::blocks::Kind::AtPathEnd;
+                    self.ctx.global().blocks.set(field, (field, area), kind, block, at_end);
+                }
+                true
+            }
+            cmd::HEAL_PARTY | cmd::HEAL_PARTY_SILENT => {
+                params::heal_party(self.ctx.global());
+                if index == cmd::HEAL_PARTY {
+                    let (sounds, backend) = self.ctx.sounds();
+                    sounds.play_effect(backend, HEAL_SOUND);
+                }
+                true
+            }
+            cmd::ADD_BELIEF
+            | cmd::WIDEN_STOCK
+            | cmd::CHANGE_MACCA
+            | cmd::RAISE_STAT
+            | cmd::BECOME_LIKE
+            | cmd::STRIKE_DOWN
+            | cmd::KEEP_PUZZLE => {
+                let n = work.int_arg(self, 0);
+                let two = !matches!(index, cmd::WIDEN_STOCK | cmd::CHANGE_MACCA | cmd::STRIKE_DOWN);
+                let m = if two { work.int_arg(self, 1) } else { 0 };
+                let at = usize::try_from(n).unwrap_or(usize::MAX);
+                let g = self.ctx.global();
+                match index {
+                    cmd::ADD_BELIEF => params::add_belief(g, at, m),
+                    cmd::WIDEN_STOCK => params::widen_stock(g, n),
+                    cmd::CHANGE_MACCA => params::change_macca(g, n),
+                    cmd::RAISE_STAT => params::raise_hero_stat(g, at, m),
+                    cmd::BECOME_LIKE => params::become_like(g, n, m),
+                    cmd::STRIKE_DOWN => params::strike_down(g, n),
+                    _ => {
+                        if let Some(p) = g.puzzle.get_mut(at) {
+                            *p = m;
+                        }
+                    }
+                }
+                true
+            }
+            cmd::HAS_MACCA | cmd::BELIEF | cmd::HERO_STAT | cmd::HAS_DEMON | cmd::IS_FIRST_UNIQUE => {
+                let n = work.int_arg(self, 0);
+                let at = usize::try_from(n).unwrap_or(usize::MAX);
+                let g = self.ctx.global();
+                work.set_return(match index {
+                    cmd::HAS_MACCA => i32::from(n <= g.macca),
+                    cmd::BELIEF => g.talks.beliefs.get(at).map_or(0, |&b| b.into()),
+                    cmd::HERO_STAT => params::hero_stat(g, at),
+                    cmd::HAS_DEMON => i32::from(crate::party::find_demon(g, n).is_some()),
+                    _ => i32::from(params::first_unique(g, Some(n)) != 0),
+                });
+                true
+            }
+            cmd::PUZZLE => {
+                let n = work.int_arg(self, 0);
+                let kept = usize::try_from(n).ok().and_then(|n| self.ctx.global().puzzle.get(n).copied());
+                if let Some(v) = kept {
+                    work.set_return(v);
+                }
+                true
+            }
+            cmd::DEMON_STAT => {
+                let (id, i) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                let v = params::demon_stat(self.ctx.global(), id, usize::try_from(i).unwrap_or(usize::MAX));
+                work.set_return(v);
+                true
+            }
+            cmd::STOCK_FULL | cmd::HERO_LEVEL | cmd::LEANING | cmd::FIRST_UNIQUE => {
+                let g = self.ctx.global();
+                work.set_return(match index {
+                    cmd::STOCK_FULL => i32::from(params::stock_full(g)),
+                    cmd::HERO_LEVEL => g.party.first().map_or(0, |u| u.level.into()),
+                    cmd::LEANING => params::leaning(g),
+                    _ => params::first_unique(g, None),
+                });
                 true
             }
             cmd::BUTTON_HELD => {

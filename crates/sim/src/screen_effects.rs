@@ -454,7 +454,10 @@ const FIELD_TIME_STEP: f32 = 0.01;
 pub struct ScreenEffects {
     pub screen_blur: ScreenBlur,
     multi: Switch,
+    /// The multiple blur shown, the one scripts set, and what a change started from.
     multi_params: MultiParams,
+    multi_target: MultiParams,
+    multi_base: MultiParams,
     distortion: Switch,
     /// The distortion shown, the one scripts set, and what a change started from.
     distortion_params: DistortionParams,
@@ -491,17 +494,31 @@ pub struct ScreenEffects {
 
 impl ScreenEffects {
     pub fn set_multi_blur(&mut self, rotation: f32, scale: f32, blend: i32) {
-        let p = &mut self.multi_params;
+        let p = &mut self.multi_target;
         (p.rotation, p.scale, p.blend) = (rotation, scale, Blend::from_script(blend));
     }
     pub fn set_multi_blur_color(&mut self, rgba: [u8; 4]) {
         self.multi.rgba = rgba;
     }
     pub fn set_multi_blur_area(&mut self, area: i32, pos: [i32; 2]) {
-        (self.multi_params.area, self.multi_params.pos) = (area, pos);
+        (self.multi_target.area, self.multi_target.pos) = (area, pos);
     }
     pub fn multi_blur_on(&mut self, ticks: i32) {
         self.multi.on(ticks);
+        if ticks == 0 {
+            self.multi_params = self.multi_target;
+        }
+    }
+    pub fn multi_blur_off(&mut self, ticks: i32) {
+        self.multi.off(ticks);
+    }
+    /// Change the multiple blur from what is shown to what scripts set, over `ticks`.
+    pub fn multi_blur_swap(&mut self, ticks: i32) {
+        self.multi_base = self.multi_params;
+        self.multi.swap(ticks);
+        if ticks == 0 {
+            self.multi_params = self.multi_target;
+        }
     }
     pub fn set_distortion(&mut self, width: i32, speed: f32, distortion: f32, blend: i32) {
         let p = &mut self.distortion_target;
@@ -693,7 +710,13 @@ impl ScreenEffects {
     /// One tick in `event`, seen from `camera`.
     pub fn tick(&mut self, event: i32, camera: Option<&str>) {
         self.screen_blur.step();
-        self.multi.step();
+        let m = self.multi.step();
+        if let Some(r) = m.swap {
+            self.multi_params = mix_multi(&self.multi_base, &self.multi_target, r);
+        }
+        if m.ramp {
+            self.multi_params = self.multi_target;
+        }
         let d = self.distortion.step();
         if let Some(r) = d.swap {
             self.distortion_params = mix_distortion(&self.distortion_base, &self.distortion_target, r);
@@ -1002,6 +1025,19 @@ impl ScreenEffects {
             alpha *= 0.5;
         }
         Filter { blend: self.filter_blend, color: [c[0], c[1], c[2], alpha.min(1.0)] }
+    }
+}
+
+/// A change of the multiple blur (its blend stays).
+fn mix_multi(a: &MultiParams, b: &MultiParams, r: f32) -> MultiParams {
+    let f = |x: f32, y: f32| x * (1.0 - r) + y * r;
+    let i = |x: i32, y: i32| f(x as f32, y as f32) as i32;
+    MultiParams {
+        rotation: f(a.rotation, b.rotation),
+        scale: f(a.scale, b.scale),
+        blend: a.blend,
+        area: i(a.area, b.area),
+        pos: [i(a.pos[0], b.pos[0]), i(a.pos[1], b.pos[1])],
     }
 }
 

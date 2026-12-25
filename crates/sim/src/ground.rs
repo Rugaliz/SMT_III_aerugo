@@ -158,6 +158,15 @@ impl Area {
         }
     }
 
+    /// The same more loosely: in front of the player at all, however near.
+    pub fn faced_loosely(&self, pos: Vec3, way: Vec3) -> bool {
+        match &self.shape {
+            Shape::Ball(centre, _) => dot([centre[0] - pos[0], 0.0, centre[2] - pos[2]], way) >= 0.0,
+            Shape::Wall(_) => self.crossed == 1,
+            Shape::Box { front, .. } => dot(way, *front) >= 0.0,
+        }
+    }
+
     /// Whether a player at `pos` looking along `way` (across the ground) faces the area.
     pub fn faced(&self, pos: Vec3, way: Vec3) -> bool {
         match &self.shape {

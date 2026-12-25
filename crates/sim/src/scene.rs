@@ -869,7 +869,7 @@ pub struct SceneState {
     pub place: Option<(i32, i32)>,
     /// The shadows of a battle: the party's and the enemies'.
     pub battle_shadows: Option<[Shadow; 2]>,
-    packs: HashMap<i32, (EventPack, Vec<ListEntry>)>,
+    pub(crate) packs: HashMap<i32, (EventPack, Vec<ListEntry>)>,
     pub field: Option<FieldModel>,
     objects: FieldObjects,
     ids: Vec<(i32, String, Object)>,
@@ -1174,6 +1174,24 @@ impl SceneState {
         if let Some(m) = self.path_motion(object) {
             m.paused = paused;
         }
+    }
+
+    /// Put an object at a share of its path (0 to 1); its name.
+    pub fn place_on_path(&mut self, object: i32, share: f32) -> Option<String> {
+        let path = self.path_motion(object)?.path;
+        let last = self.objects.paths[path].last_frame();
+        self.path_motion(object)?.frame = share.clamp(0.0, 1.0) * last;
+        self.object_name(object)
+    }
+
+    /// Which way an object runs along its path; its name.
+    pub fn turn_path(&mut self, object: i32, back: bool) -> Option<String> {
+        self.path_motion(object)?.back = back;
+        self.object_name(object)
+    }
+
+    fn object_name(&self, object: i32) -> Option<String> {
+        self.ids.iter().find(|o| o.0 == object).map(|o| o.1.clone())
     }
 
     /// Whether an object has come to the end of its path (or is on none).
@@ -2586,9 +2604,10 @@ fn shadow_from(p: [f32; 3], way: [f32; 2], back: f32) -> [f32; 3] {
     [(p[0] - way[0] * back) / 100.0, (SHADOW_UP - p[1]) / 100.0, (p[2] - way[1] * back) / 100.0]
 }
 
+const FIRST_BATTLE_STAGE: i32 = 200;
 const FIRST_EVENT_STAGE: i32 = 500;
-/// The events of fountains, shops and terminals, which have no list.
-const NO_LIST: std::ops::RangeInclusive<i32> = 801..=806;
+/// The events that have no list: some bosses', and those of fountains, shops and terminals.
+const NO_LIST: [std::ops::RangeInclusive<i32>; 2] = [740..=750, 801..=806];
 
 /// Load an event's pack and asset list. `english`: voices are English.
 pub fn load_pack<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, english: bool) {
@@ -2599,7 +2618,11 @@ pub fn load_pack<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, english: bool) 
         Some(Err(e)) => return log::error!("event pack {event}: {e:#}"),
         None => return log::error!("event pack {event} not found"),
     };
-    let list = if NO_LIST.contains(&event) { None } else { file(ctx, &format!("{bundle}list.bytes")) };
+    let list = if NO_LIST.iter().any(|r| r.contains(&event)) {
+        None
+    } else {
+        file(ctx, &format!("{bundle}list.bytes"))
+    };
     let list = list.map(|d| parse_list(&d)).unwrap_or_default();
     if list.iter().any(|e| e.kind == LIST_LIPS) {
         let name = format!("{bundle}kuti{}.bytes", if english { "_e" } else { "" });
@@ -2610,12 +2633,17 @@ pub fn load_pack<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, english: bool) 
     ctx.scene().packs.insert(event, (pack, list));
 }
 
-/// The model of an event stage in the bundle of its field's number (fields from 500 on).
+/// The model of a stage in the bundle of its field's number: fields, battle stages and event stages have folders of
+/// their own.
 fn own_stage(prefab: &str) -> Option<FieldModel> {
     let bundle = prefab.split_once('_')?.0.to_string();
-    let number: i32 = bundle.strip_prefix('f')?.parse().ok()?;
-    let dir = format!("field/e/{bundle}");
-    (number >= FIRST_EVENT_STAGE).then(|| FieldModel { bundle, dir, prefab: prefab.to_string() })
+    let kind = match bundle.strip_prefix('f')?.parse::<i32>().ok()? {
+        ..FIRST_BATTLE_STAGE => 'f',
+        FIRST_BATTLE_STAGE..FIRST_EVENT_STAGE => 'b',
+        _ => 'e',
+    };
+    let dir = format!("field/{kind}/{bundle}");
+    Some(FieldModel { bundle, dir, prefab: prefab.to_string() })
 }
 
 /// Show the field `id` of an event's pack and place its objects.
@@ -2649,7 +2677,10 @@ pub fn load_field<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, id: i32) {
             let word = |o: usize| Some(i32::from_le_bytes(number?.get(o..o + 4)?.try_into().ok()?));
             match word(0).zip(word(4)).and_then(|(f, a)| own_stage(&format!("f{f:03}_{a:03}"))) {
                 Some(f) => f,
-                None => return log::error!("event {event} lists no field"),
+                None => {
+                    let kinds: Vec<_> = pack.items.iter().map(|i| i.kind).collect();
+                    return log::error!("event {event} lists no field ({kinds:?})");
+                }
             }
         }
     };

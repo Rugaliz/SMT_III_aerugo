@@ -66,9 +66,10 @@ pub fn hooks<C: EventHost>() -> SequenceHooks<C> {
     SequenceHooks { start: Some(start::<C>), end: Some(end::<C>), check: Some(check::<C>) }
 }
 
-/// Entering: the call data is the event number.
-fn start<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, _back: bool, data: Option<CallData>) -> i32 {
-    let Some(no) = data.as_ref().and_then(|d| d.downcast_ref::<i32>()).copied() else {
+/// Entering: the call data is the event number; back from a battle, the event that follows it.
+fn start<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, back: bool, data: Option<CallData>) -> i32 {
+    let given = data.as_ref().and_then(|d| d.downcast_ref::<i32>()).copied();
+    let Some(no) = given.or_else(|| back.then(|| ctx.field().after_battle)) else {
         log::error!("event sequence entered without an event number");
         return 1;
     };

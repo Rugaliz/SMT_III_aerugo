@@ -90,6 +90,7 @@ pub mod scene_files;
 pub mod screen_effects;
 pub mod script;
 pub mod script_commands;
+pub mod script_params;
 pub mod script_process;
 pub mod sequence;
 pub mod settings;

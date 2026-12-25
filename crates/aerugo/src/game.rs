@@ -306,11 +306,6 @@ impl Game {
         self.rng.seed(BOOT_SEED);
         sequence::init(s);
         field::start_moon(self, s);
-        for flag in numbers("AERUGO_FLAGS") {
-            self.global.set_flag(flag);
-        }
-        // Development: encounters lead into the battle sequence.
-        self.field.battles = std::env::var("AERUGO_BATTLES").is_ok_and(|v| v == "1");
         // Development: start with a battle (`AERUGO_BATTLE=<encounter>`). With a place or a slot to start from, the
         // field leaves for it as soon as it runs and is rebuilt after it.
         let mut battle = None;
@@ -331,13 +326,17 @@ impl Game {
             (.., Some((small, terminal))) => field::call_terminal(self, s, small, terminal),
             _ => sequence::call(s, BOOT_SEQUENCE, None, 0, false),
         }
+        for flag in numbers("AERUGO_FLAGS") {
+            if flag < 0 { self.global.clear_flag(-flag) } else { self.global.set_flag(flag) }
+        }
         if battle.is_some() {
-            (self.field.battles, self.field.battle) = (true, battle);
+            self.field.battle = battle;
         }
     }
 }
 
-/// The numbers in an environment variable, for development: `AERUGO_FLAGS=<flag>,...` sets event flags,
+/// The numbers in an environment variable, for development: `AERUGO_FLAGS=<flag>,...` sets event flags
+/// (clears those given as negative),
 /// `AERUGO_EVENT=<event>,<field to go on in>` starts with an event.
 fn numbers(variable: &str) -> Vec<i32> {
     let v = std::env::var(variable).unwrap_or_default();
