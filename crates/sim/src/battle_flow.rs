@@ -13,7 +13,7 @@ use crate::battle_ai::{self, Choice, Place, Situation};
 use crate::battle_events::{self, FallScene};
 use crate::battle_menu::{self, Menu, Pad, Targets};
 use crate::battle_panel::{
-    self, Banner, Icons, Label, Rising, WORD_BLOCK, WORD_CRITICAL, WORD_MISS, WORD_WEAK,
+    self, About, Banner, Icons, Label, Rising, WORD_BLOCK, WORD_CRITICAL, WORD_MISS, WORD_WEAK,
 };
 use crate::battle_rewards::{Rewards, Terms};
 use crate::battle_rule_tables::{DEMON_RULES, SPECIAL_VALUES};
@@ -344,6 +344,59 @@ const CHANGED_SOUNDS: u16 = 0xFF;
 const TALK_DRAIN_AT: i32 = 0x2D;
 const TALK_FALL_AT: i32 = 0x4B;
 const SHOT_BUTT_IN: u8 = SHOT_MOVE_IN;
+/// What happens, on the banner. (Each message has a second wording, one further, for the enemies' turn.)
+const K_MESSAGE: u8 = 0x23;
+const SAYS_FLED: u8 = 0xA;
+const SAYS_DODGED: u8 = 2;
+const SAYS_DODGED_BY_ENEMY: u8 = 4;
+const SAYS_CALLED: u8 = 8;
+const SAYS_CALLED_BY_ENEMY: u8 = 0x40;
+const SAYS_SCATTERED: u8 = 0x2C;
+const SAYS_CONFUSED: u8 = 0x2E;
+const SAYS_DUMBFOUNDED: u8 = 0x30;
+const SAYS_RETURNED: u8 = 0x32;
+const SAYS_WANDERED: u8 = 0x34;
+const SAYS_TURNED: u8 = 0x36;
+const SAYS_STRANGE: u8 = 0x38;
+const SAYS_STONE: u8 = 0x3A;
+const SAYS_NOTHING: u8 = 0x3E;
+const SAYS_LIMIT: u8 = 0x44;
+const SAYS_REVIVED: u8 = 0x4E;
+/// The message comes this long after a unit starts to rave.
+const RAVES_SAID_AT: u32 = 5;
+/// Skills that raise the fallen: their message comes later, and holds the user.
+const REVIVALS: [usize; 2] = [0x31, 0x32];
+const REVIVED_SAID_AT: i32 = 0x14;
+const REVIVED_TICKS: i32 = 0x28;
+/// A skill that says it pierced, and one that says it took the enemies' raises away, when it hits.
+const PIERCING: usize = 0x111;
+const CLEARING: usize = 0x11A;
+/// What skills say once used.
+const SKILL_SAYS: [(usize, u8); 23] = [
+    (0x34, 0x10),
+    (0x35, 0x14),
+    (0x36, 0x12),
+    (0x39, 0x16),
+    (0x40, 0x18),
+    (0x41, 0x1A),
+    (0x42, 0x1C),
+    (0x43, 0x1E),
+    (0x44, 0x20),
+    (0x45, 0x24),
+    (0x46, 0x22),
+    (0x4D, 0x5C),
+    (0xCB, 0x50),
+    (0xCC, 0x52),
+    (0xCD, 0x54),
+    (0xCE, 0x56),
+    (0x109, 0x54),
+    (0x110, 0x60),
+    (PIERCING, 0x64),
+    (0x112, 0x5C),
+    (0x114, 0x62),
+    (CLEARING, 0x16),
+    (0xE0, 0x58),
+];
 /// A skill's name on the banner.
 const K_NAME: u8 = 0x31;
 const K_APART: u8 = 0x1B;
@@ -656,6 +709,10 @@ struct Action {
     talk_paid: bool,
     /// Whether a panic or a curse was checked for.
     minded: bool,
+    /// It acts out of its mind.
+    raves: bool,
+    /// What the banner is to say of it.
+    message: Option<(u8, About)>,
     /// Auto battle chose for it; its attack plays faster; Analyze's panel waits to be closed.
     auto: bool,
     fast: bool,
@@ -686,6 +743,8 @@ struct Packet {
     f: f32,
     v: [f32; 3],
     time: u32,
+    /// What a message speaks of.
+    about: About,
     /// A number's second value, and which copy shows it.
     c: i32,
     copy: usize,
@@ -1448,6 +1507,46 @@ impl Fight {
         self.banner.tick();
     }
 
+    /// The banner is to say `n` of action `k`, in the wording of the side whose turn it is.
+    fn say(&mut self, k: usize, n: u8, about: About) {
+        self.actions[k].message = Some((n + u8::from(self.state & ENEMY_TURN != 0), about));
+    }
+
+    /// What a skill says once used on its targets, at tick `at` of the action.
+    fn say_skill(&mut self, k: usize, skill: usize, at: i32, hit: bool, pierced: bool) {
+        let (actor, id, select) = (self.actions[k].actor, self.actions[k].id, self.actions[k].select);
+        let says = SKILL_SAYS.iter().find(|s| s.0 == skill).filter(|_| match skill {
+            PIERCING => hit && pierced,
+            CLEARING => hit,
+            _ => true,
+        });
+        if let Some(&(_, n)) = says {
+            let about = if skill == 0xE0 { self.speaks_of(actor) } else { About::Nothing };
+            self.say(k, n, about);
+        }
+        let on: Vec<_> =
+            (0..PLACES).filter(|i| select & 1 << i != 0).map(|i| &self.places[i].counters).collect();
+        if battle_rules::at_limit(skill, &on) {
+            self.say(k, SAYS_LIMIT, About::Nothing);
+        }
+        let Some((mut n, about)) = self.actions[k].message.take() else { return };
+        // A unit out of its mind helps the other side.
+        if self.actions[k].raves {
+            n ^= 1;
+        }
+        let mut at = at;
+        if REVIVALS.contains(&skill) {
+            at += REVIVED_SAID_AT;
+            tl_set(&mut self.actions[k].times[actor], at, REVIVED_TICKS, REVIVED_TICKS);
+        }
+        let p = self.add(at, 0, K_MESSAGE, id, actor, n.into(), 0);
+        self.packets[p].about = about;
+    }
+
+    fn speaks_of(&self, i: usize) -> About {
+        About::Unit(self.places[i].unit.id)
+    }
+
     /// What an action under way is called.
     fn name_action(&mut self, k: usize) {
         let a = &self.actions[k];
@@ -1669,7 +1768,7 @@ impl Fight {
             }
             (ALL_UNABLE, STONE_VIEW_AT) => self.shot(battle_shots::PLAYER_SIDE),
             (ALL_UNABLE, STONE_MESSAGE_AT) => {
-                log::warn!("the message of a party turned to stone is not ported")
+                self.banner.show(Label::Message(SAYS_STONE, self.speaks_of(0)));
             }
             (HERO_FELL, HERO_WHITE_AT) | (ALL_UNABLE, STONE_WHITE_AT) => ev.push(Event::WhiteOut(END_WHITE)),
             _ => {}
@@ -1987,8 +2086,15 @@ impl Fight {
             }
             BAD => self.lose_turn(k),
             OUT_OF_MIND => {
+                if let Some((n, about)) = a.message.filter(|_| a.seqtime == RAVES_SAID_AT) {
+                    self.banner.show(Label::Message(n, about));
+                }
                 let ticks = if a.command == C_DAZED { DAZED_TICKS } else { WHIM_TICKS };
-                a.seqtime >= ticks && self.go(k, READY)
+                if a.seqtime < ticks {
+                    return false;
+                }
+                self.actions[k].message = None;
+                self.go(k, READY)
             }
             COMM => {
                 if self.auto && !a.auto {
@@ -2152,6 +2258,9 @@ impl Fight {
                     C_TALK => TALKING,
                     _ => WAIT,
                 };
+                if let Some((n, about)) = self.actions[k].message.take() {
+                    self.banner.show(Label::Message(n, about));
+                }
                 self.go(k, next)
             }
             SKILL | WAIT | LEAVE => self.go(k, CHECK1),
@@ -3153,6 +3262,16 @@ impl Fight {
                 self.listen(id, actor, select);
             }
             if command == C_LEAVE {
+                let raves = self.actions[k].raves;
+                let says = match (self.places[actor].flag & ENEMY_SIDE != 0, raves) {
+                    (true, false) => Some(SAYS_FLED),
+                    (true, true) => Some(SAYS_WANDERED),
+                    (false, true) => Some(SAYS_RETURNED),
+                    (false, false) => None,
+                };
+                if let Some(n) = says {
+                    self.say(k, n, self.speaks_of(actor));
+                }
                 self.add(0, LEAVE_EFFECT_TICKS, K_HIT_EFFECT, id, actor, LEAVE_EFFECT, 0);
                 self.add_se(0, id, actor, SE_FALL);
             }
@@ -3160,6 +3279,7 @@ impl Fight {
         }
         if select == 0 {
             log::debug!("battle: place {actor} attacks with no target");
+            self.say(k, SAYS_NOTHING, About::Nothing);
         }
         let own = match &self.actions[k] {
             a if a.stock.is_some() => Some(HERO_SUMMON_MOTION),
@@ -3368,6 +3488,7 @@ impl Fight {
         let mut on_user = false;
         let mut returned = false;
         let mut more_icons = 0;
+        let (mut hit, mut pierced) = (false, false);
         for &(d, count) in &list {
             let start = base.max(self.actions[k].times[d].lock);
             let (su, du) = (self.places[actor].unit.clone(), self.places[d].unit.clone());
@@ -3384,6 +3505,9 @@ impl Fight {
                 frame += c.react[1];
             }
             last = frame;
+            // (Repelled and nulled skills do not count.)
+            hit |= matches!(r.hit, Hit::Hit | Hit::Drain | Hit::Null);
+            pierced |= r.hit == Hit::Hit && battle_rules::pierced(&rules, skill, &s, &t);
             base += ORDER_GAPS[usize::from(look.order)];
             on_user |= !matches!(r.hit, Hit::Repel | Hit::Drain);
             returned |= matches!(r.hit, Hit::Repel | Hit::Drain);
@@ -3435,6 +3559,10 @@ impl Fight {
                 if r.hit == Hit::Evaded {
                     self.add(frame, 0, K_EVADE, id, d, 0, 0);
                     self.add_se(frame, id, d, SE_EVADE);
+                    if battle_rules::rule(skill).is_some_and(|r| r.target_kind == 0) {
+                        let enemy = self.places[d].flag & ENEMY_SIDE != 0;
+                        self.say(k, if enemy { SAYS_DODGED_BY_ENEMY } else { SAYS_DODGED }, About::Nothing);
+                    }
                 } else {
                     self.add_word(frame, id, d, WORD_MISS);
                 }
@@ -3566,6 +3694,9 @@ impl Fight {
             if kind == 0 && about.kind == 0 && r.hit == Hit::Hit && !r.damage.is_empty() {
                 self.strike_back(k, d, rng);
             }
+            if REVIVALS.contains(&skill) {
+                self.say(k, SAYS_REVIVED, self.speaks_of(taker));
+            }
             let (hp, mp) = r.drained;
             if hp > 0 || mp > 0 {
                 self.gains(after + DRAIN_AT, id, actor, hp, mp);
@@ -3584,6 +3715,7 @@ impl Fight {
             self.add(last + MORE_ICONS_AFTER, 0, K_PRESS, id, actor, dp, dt);
         }
         self.returned = returned;
+        self.say_skill(k, skill, last, hit, pierced);
         // The skill's colour ends (and with it its shot) when every effect has; the attacker stays locked for most
         // of that.
         let e = self.actions[k].times.iter().map(|t| t.end).max().unwrap_or(0);
@@ -3935,6 +4067,8 @@ impl Fight {
         self.add(frame + CALL_COLOUR_AT, 0, K_COLOUR, id, d, CALL_COLOUR, OWN_COLOUR);
         tl_set(&mut self.actions[k].times[actor], frame, CALL_LOCK, CALL_END);
         self.actions[k].times[d].hp = hp;
+        let enemy = self.places[actor].flag & ENEMY_SIDE != 0;
+        self.say(k, if enemy { SAYS_CALLED_BY_ENEMY } else { SAYS_CALLED }, About::Unit(demon));
         log::debug!("battle: place {actor} calls demon {demon} to place {d}");
     }
 
@@ -4001,6 +4135,7 @@ impl Fight {
         }
         self.macca_change += n;
         tl_set(&mut self.actions[k].times[actor], frame, SCATTER_TICKS, SCATTER_TICKS);
+        self.say(k, SAYS_SCATTERED, About::Number(n.abs()));
         log::debug!("battle: place {actor} scatters macca ({n})");
     }
 
@@ -4066,6 +4201,14 @@ impl Fight {
         (a.command, a.index, a.select, a.summon) = (c.command, c.index, c.select, 0);
         (a.item, a.stock) = (None, None);
         a.why = if c.command == C_TALK { Why::Panicking } else { Why::Asked };
+        a.raves = true;
+        let says = match (self.places[actor].unit.bad_status & STATUS == CHARM, c.command == C_DAZED) {
+            (false, false) => SAYS_CONFUSED,
+            (false, true) => SAYS_DUMBFOUNDED,
+            (true, false) => SAYS_TURNED,
+            (true, true) => SAYS_STRANGE,
+        };
+        self.say(k, says, self.speaks_of(actor));
         true
     }
 
@@ -4353,6 +4496,7 @@ impl Fight {
                 let look = SKILL_LOOKS[p.a as usize];
                 ev.extend((if p.b != 0 { look.target_sound } else { look.sound }).map(Event::SkillSe));
             }
+            K_MESSAGE => self.banner.show(Label::Message(p.a as u8, p.about)),
             K_NAME => self.banner.show(Label::Skill(p.a as u16)),
             K_LET_GO => ev.push(Event::Release(d)),
             K_SKILL_EFFECT if p.time == 0 => {
@@ -5354,6 +5498,43 @@ mod tests {
             }
         }
         panic!("the talk never ends (phase {}, held {})", f.phase, f.held);
+    }
+
+    #[test]
+    fn a_party_of_stone_is_told_of() {
+        let mut f = fight(100, 100);
+        f.end = ALL_UNABLE;
+        f.ending_tick(STONE_MESSAGE_AT - 1, &mut Vec::new());
+        assert_eq!(f.banner.shown, None);
+        f.ending_tick(STONE_MESSAGE_AT, &mut Vec::new());
+        assert_eq!(f.banner.shown, Some(Label::Message(SAYS_STONE, About::Unit(f.places[0].unit.id))));
+    }
+
+    #[test]
+    fn messages_name_what_happened() {
+        let mut f = fight(100, 100);
+        let a = Action { id: 3, actor: 0, select: 1 << 4, ..Action::default() };
+        f.actions.push(a);
+        f.state &= !ENEMY_TURN;
+        let said = |f: &Fight| f.packets.iter().rev().find(|p| p.kind == K_MESSAGE).map(|p| p.a);
+        // A skill that lowers the enemies' defence, then once more at the limit.
+        f.say_skill(0, 0x36, 5, true, false);
+        assert_eq!(said(&f), Some(0x12));
+        let c = &mut f.places[4].counters;
+        battle_rules::add_support(c, battle_rules::rule(0x36).unwrap().support, 4);
+        f.say_skill(0, 0x36, 5, true, false);
+        assert_eq!(said(&f), Some(0x44));
+        // The enemies' turn has the other wording; a raving unit's act turns it round.
+        f.state |= ENEMY_TURN;
+        f.say_skill(0, 0x40, 5, true, false);
+        assert_eq!(said(&f), Some(0x19));
+        f.actions[0].raves = true;
+        f.say_skill(0, 0x40, 5, true, false);
+        assert_eq!(said(&f), Some(0x18));
+        // A piercing skill tells only when it pierced.
+        let n = f.packets.len();
+        f.say_skill(0, PIERCING, 5, true, false);
+        assert_eq!(f.packets.len(), n);
     }
 
     #[test]

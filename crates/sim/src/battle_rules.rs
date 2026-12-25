@@ -458,6 +458,37 @@ pub fn affinity_rate(b: &Battle, skill: usize, s: &Fighter, d: &Fighter) -> f32 
     rate
 }
 
+/// Whether the user's skill goes through what would lessen a physical skill on the target.
+pub fn pierced(b: &Battle, skill: usize, s: &Fighter, d: &Fighter) -> bool {
+    let attr = attr_of(skill as i32);
+    let through = rule(skill).is_some_and(|r| pierces(s, r));
+    if !through || attr == -1 || (TALK..=SUPPORT).contains(&attr) {
+        return false;
+    }
+    let v = affinity(b, skill as i32, d, attr);
+    let frozen = status(d.unit) == FREEZE;
+    if b.difficulty != HARDEST && !frozen && v & REPEL == 0 && v & (DRAIN | NULL) != 0 {
+        return true;
+    }
+    let p = if v & (REPEL | DRAIN) != 0 && v & PERCENT == 0 { 100 } else { v & PERCENT };
+    !frozen && p < 100
+}
+
+/// Skills whose supports may all be at their limit already.
+fn has_limit(skill: usize) -> bool {
+    matches!(skill, 0x34..=0x36 | 0x40..=0x43 | 0xCB..=0xCE | 0x109 | 0x114)
+}
+
+/// Whether every support skill `skill` changes is at its limit for all its targets.
+pub fn at_limit(skill: usize, targets: &[&[i16; COUNTERS]]) -> bool {
+    let Some(r) = rule(skill).filter(|_| has_limit(skill) && !targets.is_empty()) else { return false };
+    targets.iter().all(|t| {
+        let mut c = **t;
+        add_support(&mut c, r.support, r.support_steps);
+        c == **t
+    })
+}
+
 /// How a skill fell on one target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {

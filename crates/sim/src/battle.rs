@@ -15,6 +15,7 @@ use crate::battle_units::{self, Form, Load};
 use crate::encounter_tables::{ENCOUNTERS, PACKS};
 use crate::event::EventHost;
 use crate::field_files;
+use crate::message_text::{self, TextContext, TextStart};
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::scene::{self, FieldModel};
 use crate::scene_files::FieldObjects;
@@ -334,7 +335,8 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
 }
 
 /// The text tables the battle's interface reads: names of commands and what commands and skills do.
-const PANEL_TEXTS: [(&str, &str); 4] = [
+const PANEL_TEXTS: [(&str, &str); 5] = [
+    ("battle", "DATJYOKYOHELP"),
     ("battle", "MISCACTION"),
     ("battle", "DATACTIONMISCHELP"),
     ("common", "DATSKILLHELP"),
@@ -490,6 +492,42 @@ fn item_name<C: EventHost>(ctx: &mut C, item: u16) -> String {
     crate::field::variable_text(ctx, crate::field::VARIABLE_ITEM, item.into()).unwrap_or_default()
 }
 
+/// The text of one message and what it speaks of.
+struct Words {
+    text: String,
+    about: String,
+}
+
+impl TextContext for Words {
+    fn localize(&self, _id: &str) -> String {
+        self.text.clone()
+    }
+    fn western(&self) -> bool {
+        false
+    }
+    fn chinese_or_korean(&self) -> bool {
+        false
+    }
+    fn in_facility(&self) -> bool {
+        false
+    }
+    fn field_id(&self) -> i32 {
+        0
+    }
+    fn western_speed_scale(&self) -> f32 {
+        1.0
+    }
+    fn name(&self, _kind: crate::names::NameKind, _who: i32) -> String {
+        String::new()
+    }
+    fn variable(&self, _n: i32) -> String {
+        self.about.clone()
+    }
+    fn word_wrap(&self, text: String, _spaces: bool) -> String {
+        text
+    }
+}
+
 /// What the banner says of `l`.
 fn label<C: EventHost>(ctx: &mut C, l: battle_panel::Label) -> String {
     use battle_panel::Label;
@@ -508,6 +546,21 @@ fn label<C: EventHost>(ctx: &mut C, l: battle_panel::Label) -> String {
             ]
             .map(|(kind, n)| crate::field::variable_text(ctx, kind, n).unwrap_or_default());
             format!("{race}\u{3000}{name}")
+        }
+        Label::Message(n, about) => {
+            use battle_panel::About;
+            let about = match about {
+                About::Nothing => String::new(),
+                About::Unit(0) => {
+                    crate::field::variable_text(ctx, crate::field::VARIABLE_NICKNAME, 0).unwrap_or_default()
+                }
+                About::Unit(n) => crate::field::variable_text(ctx, crate::field::VARIABLE_DEMON, n.into())
+                    .unwrap_or_default(),
+                About::Number(n) => n.to_string(),
+            };
+            let words = Words { text: ctx.localized(&format!("<DATJYOKYOHELP_L{n:04}>")), about };
+            let start = TextStart { style: 0, color: 0, tp: 0, speed: message_text::SPEED_INSTANT };
+            message_text::analyze(b"<DATJYOKYOHELP>", start, &words, true).plain()
         }
     }
 }
@@ -999,6 +1052,7 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 b.stored = true;
                 b.results = Some(Results::new(g, f.rewards, b.call.parts().0));
                 ctx.load_more_text("battle", "MISCACTION");
+                ctx.load_more_text("battle", "DATJYOKYOHELP");
             }
             // The next shot sets the camera and the units shown.
             Event::ViewBack => b.old_view = None,

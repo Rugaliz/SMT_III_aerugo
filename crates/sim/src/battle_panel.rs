@@ -252,11 +252,24 @@ pub enum Label {
     Command(u8),
     /// An enemy or ally aimed at.
     Demon(u16),
+    /// What happens in the battle, by the number of its message, and what the message speaks of.
+    Message(u8, About),
+}
+
+/// What a message of the battle speaks of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum About {
+    #[default]
+    Nothing,
+    /// A demon; 0 is the hero.
+    Unit(u16),
+    Number(i32),
 }
 
 /// Ticks the banner stays, for actions and for targets (renewed each tick), and how long the next one waits.
 const BANNER_TICKS: u32 = 30;
 const TARGET_TICKS: u32 = 2;
+const MESSAGE_TICKS: u32 = 45;
 const BANNER_WAIT: u8 = 2;
 
 /// The banner naming what is done or aimed at.
@@ -271,8 +284,12 @@ pub struct Banner {
 
 impl Banner {
     pub fn show(&mut self, label: Label) {
-        (self.most, self.frame) =
-            (if matches!(label, Label::Demon(_)) { TARGET_TICKS } else { BANNER_TICKS }, 0);
+        self.most = match label {
+            Label::Demon(_) => TARGET_TICKS,
+            Label::Message(..) => MESSAGE_TICKS,
+            _ => BANNER_TICKS,
+        };
+        self.frame = 0;
         // A skill's or item's name waits for the one before it to go.
         if matches!(label, Label::Skill(_) | Label::Item(_))
             && self.shown.is_some_and(|s| s != label)
