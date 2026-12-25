@@ -24,6 +24,9 @@ pub const TALK_HELP: u8 = 16;
 pub const PLAYER_SIDE: u8 = 20;
 pub const ENEMY_SIDE: u8 = 21;
 pub const ENEMY_BAD: u8 = 25;
+/// No shot: something else moves the camera. The enemies once their boss has split (a number of the port's own).
+pub const NONE: u8 = 0;
+pub const AFTER_SPLIT: u8 = 0x40;
 
 /// Angles (radians) and the slopes distances are reckoned with.
 const DEG_10: f32 = 0.174_532_92;
@@ -277,6 +280,11 @@ fn sphere(b: &[Body], enemy: bool) -> (f32, V) {
     (0.25 * r + 0.5 * size, [(low[0] + high[0]) * 0.5, -h * 0.5, (low[1] + high[1]) * 0.5])
 }
 
+/// The middle of a side.
+pub fn side_middle(b: &[Body], enemy: bool) -> V {
+    sphere(b, enemy).1
+}
+
 /// The heights of some bodies: the least (and whose middle), and the most.
 fn heights<'a>(b: impl Iterator<Item = &'a Body>) -> Option<(f32, V, f32)> {
     b.fold(None, |m: Option<(f32, V, f32)>, f| {
@@ -466,6 +474,10 @@ impl Shots {
             TALK_BOTH => self.both_start(b, i),
             TALK_ONE => self.one_start(b, i),
             TALK_HELP => self.help_start(b, i),
+            AFTER_SPLIT => {
+                let round = if self.dice.next() & 1 == 0 { DEG_15 } else { -DEG_15 };
+                self.whole_side(b, true, -DEG_20, round);
+            }
             ENEMY_BAD => {
                 self.whole_side(b, true, DEG_10, DEG_10);
                 let c = i.commander.map_or(self.target, |c| b[c].middle());

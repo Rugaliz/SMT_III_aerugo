@@ -54,6 +54,7 @@ pub struct SurfaceParams {
     pub shadow_view_proj: [[f32; 4]; 4],
     pub shadow: [f32; 4],
     pub shadow_clip: [f32; 4],
+    pub ripple: [f32; 4],
 }
 
 /// How a surface is rasterized and blended. Blend factors and the operation use the assets' numbers.

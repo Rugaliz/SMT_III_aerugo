@@ -359,8 +359,9 @@ fn show_panels<C: EventHost>(ctx: &mut C, b: &Battle) {
     ctx.battle_view().show_analysis(analysis.as_ref());
     let macca = b.fight.as_ref().and_then(|f| f.macca_shown).map(|_| ctx.global().macca);
     ctx.battle_view().show_macca(macca);
+    let banner = b.fight.as_ref().and_then(|f| f.banner.shown).map(|l| label(ctx, l));
     let Some(p) = b.fight.as_ref().filter(|_| b.phase >= 3).and_then(Fight::panel) else {
-        return ctx.battle_view().show_battle(None);
+        return ctx.battle_view().show_battle(None, banner.as_deref());
     };
     let mut rising = Vec::new();
     let mut screen = battle_panel::BattleScreen { icons: p.icons, auto: p.auto, ..Default::default() };
@@ -399,8 +400,7 @@ fn show_panels<C: EventHost>(ctx: &mut C, b: &Battle) {
         rising.extend(battle_panel::on_canvas(p, eye, direction, fovy).map(|at| (r, at)));
     }
     screen.hits = battle_panel::hit_marks(&rising);
-    screen.banner = b.fight.as_ref().and_then(|f| f.banner.shown).map(|l| label(ctx, l));
-    ctx.battle_view().show_battle(Some(&screen));
+    ctx.battle_view().show_battle(Some(&screen), banner.as_deref());
 }
 
 /// What Analyze tells of a unit; bosses keep all but their name and race to themselves.
@@ -527,6 +527,9 @@ impl TextContext for Words {
         text
     }
 }
+
+/// Scripts set it when the player's side goes next after a boss has split.
+const PLAYERS_NEXT_FLAG: i32 = 3056;
 
 /// What the banner says of `l`.
 fn label<C: EventHost>(ctx: &mut C, l: battle_panel::Label) -> String {
@@ -1027,6 +1030,40 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 b.old_view = None;
                 b.camera.look(target, direction, 1.0);
             }
+            Event::LookFrom { target, direction, distance } => {
+                b.old_view = None;
+                b.camera.look(target, direction, distance);
+            }
+            Event::Split { from, to, copies, demon } => {
+                b.forms.swap(from, to);
+                for place in copies {
+                    b.forms[place] = Form::called(demon, None);
+                    let form = &b.forms[place];
+                    let form = battle_flow::Form::new(form.visual, form.pos, form.rot, false, None);
+                    f.copy_boss(place, form);
+                }
+                prepare_enemies(ctx, f);
+            }
+            Event::LineUp { without } => {
+                let away = |i: usize| without & 1 << i != 0;
+                let absent: Vec<usize> = (0..b.forms.len().min(16)).filter(|&i| away(i)).collect();
+                let used: Vec<bool> = absent.iter().map(|&i| std::mem::take(&mut b.forms[i].used)).collect();
+                b.enemy_gap = battle_units::line_up(&mut b.forms, true, b.enemy_gap);
+                for (i, form) in b.forms.iter().enumerate().filter(|(_, form)| form.used && form.enemy) {
+                    (f.forms[i].home, f.forms[i].pos) = (form.pos, form.pos);
+                }
+                for (i, was) in absent.into_iter().zip(used) {
+                    b.forms[i].used = was;
+                }
+            }
+            Event::Room { place, size } => {
+                for v in [&mut b.forms[place].visual, &mut f.forms[place].visual].into_iter().flatten() {
+                    v.size = size;
+                }
+            }
+            Event::SplitOver => {
+                f.players_next = ctx.global().flag(PLAYERS_NEXT_FLAG);
+            }
             Event::MoveIn(place) => {
                 b.old_view = None;
                 b.camera.move_in(place);
@@ -1131,6 +1168,7 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 if !b.playground.colors(i) {
                     u.color = Some([f32::from(form.colour) / 128.0; 3]);
                 }
+                u.ripple = form.ripple;
                 u.transparency = (form.alpha < 128).then_some(f32::from(form.alpha) / 128.0);
             }
         }

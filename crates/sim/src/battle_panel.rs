@@ -301,6 +301,11 @@ impl Banner {
         }
     }
 
+    /// `label` at once, for this long.
+    pub fn show_for(&mut self, label: Label, ticks: u32) {
+        (self.shown, self.most, self.frame) = (Some(label), ticks, 0);
+    }
+
     pub fn tick(&mut self) {
         if self.wait > 0 {
             self.wait -= 1;
@@ -333,8 +338,6 @@ pub struct Analysis {
 /// All of it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BattleScreen {
-    /// What the banner says.
-    pub banner: Option<String>,
     pub hits: Vec<HitMark>,
     pub menu: Option<MenuScreen>,
     pub party: Vec<Member>,
@@ -348,8 +351,8 @@ pub struct BattleScreen {
 
 /// What draws it.
 pub trait BattleView {
-    /// Show the battle's interface as it is this tick, or hide it.
-    fn show_battle(&mut self, screen: Option<&BattleScreen>);
+    /// Show the battle's interface as it is this tick, or hide it; what the banner says comes even without it.
+    fn show_battle(&mut self, screen: Option<&BattleScreen>, banner: Option<&str>);
     /// Show the party's macca beside a talk, or put it away.
     fn show_macca(&mut self, macca: Option<i32>);
     /// Show what Analyze tells, or put it away.

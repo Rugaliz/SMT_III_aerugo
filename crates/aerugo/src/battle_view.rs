@@ -587,11 +587,11 @@ impl TitleScreens {
 }
 
 impl BattleView for TitleScreens {
-    fn show_battle(&mut self, screen: Option<&BattleScreen>) {
-        let mut nodes = match (self.battle.take(), screen) {
-            (None, None) => return,
-            (Some(n), _) => n,
-            (None, Some(_)) => self.load_battle(),
+    fn show_battle(&mut self, screen: Option<&BattleScreen>, banner: Option<&str>) {
+        let mut nodes = match self.battle.take() {
+            Some(n) => n,
+            None if screen.is_none() && banner.is_none() => return,
+            None => self.load_battle(),
         };
         self.draw_menu(&nodes, screen.and_then(|s| s.menu.as_ref()));
         self.turn_on(nodes.party, screen.is_some());
@@ -608,7 +608,7 @@ impl BattleView for TitleScreens {
             }
             nodes.gauge = gauge;
         }
-        self.draw_banner(nodes.banner, screen.and_then(|s| s.banner.as_deref()));
+        self.draw_banner(nodes.banner, banner);
         self.draw_hits(&mut nodes, screen.map_or(&[], |s| s.hits.as_slice()));
         self.draw_cursors(&mut nodes, screen.map_or(&[], |s| s.cursors.as_slice()));
         self.battle = Some(nodes);

@@ -25,4 +25,5 @@ layout(set = 0, binding = 0, std140) uniform Surface {
     mat4 shadow_view_proj;
     vec4 shadow;        // strength, fading with height, only in front, ground height
     vec4 shadow_clip;   // where the caster stands (x, z), the way the shadow falls (x, z)
+    vec4 ripple;        // how far it ripples sideways, and where the wave is
 } s;

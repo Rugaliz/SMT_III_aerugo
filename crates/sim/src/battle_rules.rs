@@ -63,7 +63,9 @@ const SUMMONED: u32 = 2;
 /// damage is not taken from life.
 const ALL_REPELLED: u32 = 1 << 30;
 const ALL_HIT: u32 = 1 << 27;
-const STAGED: u32 = 0x400;
+pub const STAGED: u32 = 0x400;
+/// How a skill falls on a copy.
+pub const COPY_STRUCK: u8 = 0xB;
 const NO_HP_LOSS: u32 = 0x20000;
 /// The battle state bit and encounter the first melody skill needs.
 const MELODY_STATE: u32 = 1;
@@ -102,7 +104,7 @@ pub const MIND: i32 = 10;
 pub const SELF_DESTRUCT: i32 = 11;
 pub const TALK: i32 = 12;
 /// The last attribute support skills use.
-const SUPPORT: i32 = 14;
+pub const SUPPORT: i32 = 14;
 
 /// Affinity value bits.
 pub const PERCENT: u32 = 0xFFFF;
@@ -223,6 +225,8 @@ pub struct Battle {
     pub state: u32,
     /// The encounter number.
     pub encounter: i32,
+    /// How many enemies there are.
+    pub enemies: i32,
 }
 
 /// One fighter in an action: its place, unit, counters, its affinity row as it entered (see `entry_affinities`), its
@@ -236,6 +240,8 @@ pub struct Fighter<'a> {
     pub bits: u32,
     pub state: u32,
     pub hp: i32,
+    /// A copy of the real one.
+    pub copy: bool,
 }
 
 impl<'a> Fighter<'a> {
@@ -249,6 +255,7 @@ impl<'a> Fighter<'a> {
             bits: 0,
             state: 0,
             hp: i32::from(unit.hp),
+            copy: false,
         }
     }
 }
@@ -458,6 +465,11 @@ pub fn affinity_rate(b: &Battle, skill: usize, s: &Fighter, d: &Fighter) -> f32 
     rate
 }
 
+/// The attribute of a skill.
+pub fn attribute(skill: usize) -> i32 {
+    attr_of(skill as i32)
+}
+
 /// Whether the user's skill goes through what would lessen a physical skill on the target.
 pub fn pierced(b: &Battle, skill: usize, s: &Fighter, d: &Fighter) -> bool {
     let attr = attr_of(skill as i32);
@@ -628,7 +640,13 @@ pub fn hit_roll(b: &Battle, skill: usize, s: &Fighter, d: &Fighter, rng: &mut Rn
         }
     }
     if b.state & STAGED != 0 && enemy(d.unit) {
-        log::warn!("skill {skill}: the staged battle's blocked skills are not ported");
+        if r.target_kind == 0 {
+            if d.copy {
+                return Hit::Special(COPY_STRUCK);
+            }
+        } else if attr != SUPPORT && b.enemies != 1 {
+            return Hit::Missed;
+        }
     }
     if (r.program == 6 && status(d.unit) != SLEEP) || (r.program == 0xF && status(d.unit) != POISON) {
         return Hit::Missed;
@@ -1433,7 +1451,8 @@ mod tests {
 
     #[test]
     fn healing_follows_level_and_magic() {
-        let b = Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1 };
+        let b =
+            Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1, enemies: 1 };
         let mut u = Unit { flag: 1, id: 61, hp: 10, max_hp: 400, level: 20, ..Unit::default() };
         u.stats = [5, 0, 10, 5, 5, 5];
         let s = Fighter::new(4, &u, None, 2);
@@ -1773,7 +1792,8 @@ mod tests {
         // Skill 0x37 mutes: its level is the share of tries that take on a plain target.
         let skill = 55;
         let level = f64::from(rule(skill).unwrap().ailment_level);
-        let b = Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1 };
+        let b =
+            Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1, enemies: 1 };
         let u = Unit { flag: 1, id: 61, hp: 40, max_hp: 40, level: 10, ..Unit::default() };
         let mut d = Fighter::new(0, &u, None, 2);
         d.affinities = [100; 16];
@@ -1786,7 +1806,8 @@ mod tests {
 
     #[test]
     fn drains_take_life_and_magic_for_the_user() {
-        let b = Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1 };
+        let b =
+            Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1, enemies: 1 };
         let su = Unit { flag: 0x21, id: 61, hp: 50, max_hp: 50, level: 20, stats: [5; 6], ..Unit::default() };
         let du = Unit { flag: 7, hp: 300, max_hp: 300, mp: 3, max_mp: 60, level: 20, ..Unit::default() };
         let (s, d) = (Fighter::new(4, &su, None, 2), Fighter::new(0, &du, None, 2));
@@ -1819,7 +1840,8 @@ mod tests {
 
     #[test]
     fn cures_and_useless_skills() {
-        let b = Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1 };
+        let b =
+            Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1, enemies: 1 };
         let mut u = Unit { flag: 1, id: 61, hp: 10, max_hp: 10, level: 20, stats: [5; 6], ..Unit::default() };
         let none = [0; COUNTERS];
         let healthy = |u: &Unit| pointless(0x2E, &[(u, &none)]);
@@ -1839,7 +1861,8 @@ mod tests {
 
     #[test]
     fn endure_holds_out_once() {
-        let b = Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1 };
+        let b =
+            Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1, enemies: 1 };
         let su =
             Unit { flag: 0x21, id: 61, hp: 90, max_hp: 90, level: 90, stats: [40; 6], ..Unit::default() };
         let mut du = Unit { flag: 7, hp: 9, max_hp: 300, level: 2, ..Unit::default() };

@@ -652,6 +652,8 @@ pub struct Unit {
     pub half_turn: bool,
     /// Alpha (0..1) while the unit is drawn transparent.
     pub transparency: Option<f32>,
+    /// How much the model ripples sideways (0: not at all).
+    pub ripple: f32,
     alpha: f32,
     alpha_move: Option<Move<1>>,
     /// The model's color (1 = as made), and its change over time.
@@ -2789,6 +2791,7 @@ fn place_model(
         shown: true,
         half_turn: true,
         transparency: None,
+        ripple: 0.0,
         alpha: 1.0,
         alpha_move: None,
         model_color: MODEL_COLOR,
@@ -2983,6 +2986,7 @@ mod tests {
             shown: true,
             half_turn: true,
             transparency: None,
+            ripple: 0.0,
             alpha: 1.0,
             alpha_move: None,
             model_color: MODEL_COLOR,

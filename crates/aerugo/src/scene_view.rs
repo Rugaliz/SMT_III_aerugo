@@ -64,6 +64,8 @@ const SKY_BRIGHTEN: f32 = 1.1;
 const SKY_COLOR_SCALE: f32 = (0.501_960_8 + 0.5) * 1.5;
 /// Where shadows begin, and how far over the ground they reach before they fade.
 const SHADOW_NEAR: f32 = 0.2;
+/// How many waves of a rippling model pass each second.
+const RIPPLE_SPEED: f32 = 0.5;
 const GROUND: f32 = 0.5;
 /// The part of a unit's name of its skin.
 const SKIN: &str = "_skin";
@@ -120,6 +122,8 @@ struct Builder<'a> {
     camera_rot: [f32; 4],
     fovy: f32,
     shadow: Option<(Shadow, Mat4)>,
+    /// Seconds the game has run.
+    time: f32,
     scene: &'a SceneState,
 }
 
@@ -144,6 +148,8 @@ pub struct Look {
     /// 0: as it is.
     pub contrast: f32,
     pub shadows: bool,
+    /// Seconds the game has run.
+    pub time: f32,
 }
 
 impl SceneScreen {
@@ -396,6 +402,7 @@ impl SceneScreen {
             camera_rot,
             fovy,
             shadow,
+            time: look.time,
             scene,
         };
         let (light, dir, ambient) = (scene.light_color.now, scene.light_dir.now, scene.ambient.now);
@@ -441,7 +448,12 @@ impl SceneScreen {
                 if let Some(o) = u.light {
                     (l.color, l.dir, l.ambient, l.ramp) = (o.color, o.dir, o.ambient, o.ramp);
                 }
-                let look = UnitLook { transparency: u.transparency, color: u.color, ..UnitLook::default() };
+                let look = UnitLook {
+                    transparency: u.transparency,
+                    color: u.color,
+                    ripple: u.ripple,
+                    ..UnitLook::default()
+                };
                 self.add_model(gfx, &mut b, &mut m.instance, l, look, Some(m.flip_ticks));
             }
             self.units.insert(u.id, m);
@@ -612,6 +624,9 @@ impl SceneScreen {
             if let Some([r, g, b]) = look.color {
                 params.all = [r, g, b, 1.0];
                 params.main_color[3] = 0.0;
+            }
+            if look.ripple != 0.0 {
+                params.ripple = [look.ripple, (b.time * RIPPLE_SPEED).fract(), 0.0, 0.0];
             }
             if let Some(a) = look.transparency.filter(|_| !shiny) {
                 if state.src != 5 {
@@ -1147,6 +1162,7 @@ fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
             let (sin, cos) = s.turn[1].to_radians().sin_cos();
             [s.caster[0] / UNIT, s.caster[1] / UNIT, sin, cos]
         }),
+        ripple: [0.0; 4],
     }
 }
 
@@ -1154,6 +1170,8 @@ fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
 #[derive(Clone, Copy, Debug, Default)]
 struct UnitLook {
     transparency: Option<f32>,
+    /// How far it ripples.
+    ripple: f32,
     color: Option<[f32; 3]>,
     /// What its materials' colors are multiplied by, in place of their own.
     tint: Option<[f32; 3]>,

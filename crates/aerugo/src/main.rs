@@ -343,7 +343,8 @@ fn main() -> Result<()> {
     };
     let mut capture_path: Option<PathBuf> = None;
     let mut clock = FixedTimestep::new();
-    let mut last_frame = Instant::now();
+    let started = Instant::now();
+    let mut last_frame = started;
     let (mut frames, mut fps_t) = (0u32, Instant::now());
     'main: loop {
         if exit_tick.is_some_and(|t| kernel.frame_count() >= t)
@@ -409,6 +410,7 @@ fn main() -> Result<()> {
             brightness: BRIGHTNESS_LEVELS[levels(false)[0]],
             contrast: CONTRAST_LEVELS[levels(false)[1]],
             shadows: game.settings.graphics[SHADOWS] == SETTING_ON,
+            time: started.elapsed().as_secs_f32(),
         };
         let mut scene = if view.is_some() || game.name_entry.running() {
             None

@@ -7,6 +7,8 @@
 //! the camera's shot changes as far as they move units, winning and escaping. The battle holds with a log line where
 //! it needs what is not ported yet (other skills and actions, some statuses, events at a fall, game over).
 
+mod copies;
+
 use std::rc::Rc;
 
 use crate::battle_ai::{self, Choice, Place, Situation};
@@ -191,6 +193,8 @@ const NAME_DISMISS: u8 = 4;
 /// How far aside of the last unit a called one is to stand while its place is chosen (besides that one's size).
 const CALL_ASIDE: f32 = 150.0;
 const C_DAZED: i32 = 8;
+/// Nothing but asking for a scene.
+const C_SCENE: i32 = -1;
 /// What a unit out of its mind may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Whim {
@@ -346,6 +350,8 @@ const TALK_FALL_AT: i32 = 0x4B;
 const SHOT_BUTT_IN: u8 = SHOT_MOVE_IN;
 /// What happens, on the banner. (Each message has a second wording, one further, for the enemies' turn.)
 const K_MESSAGE: u8 = 0x23;
+/// A copy fades away.
+const K_COPY_FADES: u8 = 0x2A;
 const SAYS_FLED: u8 = 0xA;
 const SAYS_DODGED: u8 = 2;
 const SAYS_DODGED_BY_ENEMY: u8 = 4;
@@ -612,6 +618,30 @@ pub enum Event {
         target: [f32; 3],
         direction: [f32; 3],
     },
+    /// The camera looks at a point along a direction, from this far.
+    LookFrom {
+        target: [f32; 3],
+        direction: [f32; 3],
+        distance: f32,
+    },
+    /// The boss at place `from` goes to `to`, and copies of it come to these places.
+    Split {
+        from: usize,
+        to: usize,
+        copies: Vec<usize>,
+        demon: u16,
+    },
+    /// The enemies stand in line anew, as if some (bit per place) were not there.
+    LineUp {
+        without: u16,
+    },
+    /// A place's unit takes this much room from now on.
+    Room {
+        place: usize,
+        size: f32,
+    },
+    /// The boss has split: whose side goes next is asked for.
+    SplitOver,
     /// Only this place's unit is shown.
     ShowOnly(usize),
     /// From where it is, the camera moves in on a place's unit.
@@ -801,6 +831,8 @@ pub struct Form {
     pub colour: u8,
     pub alpha: u8,
     pub tinted: bool,
+    /// How much it ripples (0: not at all).
+    pub ripple: f32,
     /// The unit of the party it stands for (the player's side).
     pub stock: Option<usize>,
     /// Its rotation and the one it was placed with; the direction it is turning toward.
@@ -959,6 +991,11 @@ pub struct Fight {
     /// The scene a fall leads to once the screen is white, and the one playing with its tick.
     coming: Option<FallScene>,
     scene: Option<(FallScene, i32)>,
+    /// The scene a script asked for (0: none), and the boss's splitting under way.
+    asked_scene: u16,
+    split: Option<copies::Split>,
+    /// The player's side goes next once the boss has split.
+    pub players_next: bool,
 }
 
 /// The camera's shot state as far as units are concerned: the shot, the one asked for, the ticks until the attacked
@@ -1235,7 +1272,7 @@ impl Fight {
             forms,
             setup,
             phase: 0,
-            state: setup.state,
+            state: setup.state | if setup.encounter == copies::ENCOUNTER { copies::STAGED } else { 0 },
             order: [-1; ORDER],
             order_index: -1,
             camera: PressCamera { through: true, ..PressCamera::default() },
@@ -1282,6 +1319,7 @@ impl Fight {
         }
         self.units_tick(rng, ev);
         self.scene_tick(ev);
+        self.split_tick(rng, ev);
         self.main_tick(rng, ev);
         self.shots_tick(rng, ev);
         if self.camera.run {
@@ -1356,15 +1394,16 @@ impl Fight {
                     | battle_shots::PLAYER_SIDE
                     | SHOT_ENEMY_SIDE
                     | SHOT_ENEMY_BAD
+                    | battle_shots::AFTER_SPLIT
         ) {
             self.run_shot(rng, ev);
         }
     }
 
-    /// One tick of the shot on, with the units it moves, turns, shows and hides.
-    fn run_shot(&mut self, rng: &mut Rng, ev: &mut Vec<Event>) {
+    /// The units as the camera sees them.
+    fn bodies(&self) -> Vec<Body> {
         let there = |f: &Form| f.stat & (F_USED | F_MODEL) == F_USED | F_MODEL;
-        let mut bodies: Vec<Body> = (0..PLACES)
+        (0..PLACES)
             .map(|i| {
                 let f = &self.forms[i];
                 let v = f.visual.unwrap_or(crate::unit_visuals::HERO);
@@ -1386,7 +1425,12 @@ impl Fight {
                     shown: None,
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    /// One tick of the shot on, with the units it moves, turns, shows and hides.
+    fn run_shot(&mut self, rng: &mut Rng, ev: &mut Vec<Event>) {
+        let mut bodies = self.bodies();
         let before = bodies.clone();
         let commander = usize::try_from(self.order_index)
             .ok()
@@ -1596,7 +1640,7 @@ impl Fight {
     fn main_tick(&mut self, rng: &mut Rng, ev: &mut Vec<Event>) {
         let mut next = None;
         match self.phase {
-            3 if self.scene.is_some() => {}
+            3 if self.scene.is_some() || self.split.is_some() => {}
             3 => next = Some(if matches!(self.end, WON | 8) { 11 } else { 5 }),
             5 if self.camera.frame >= PRESS_CAMERA_ON => next = Some(4),
             4 if !self.camera.run => next = Some(6),
@@ -1654,6 +1698,16 @@ impl Fight {
         }
     }
 
+    /// As a scene starts, units leaving leave now; of the rest only sounds and the screen's fades go on.
+    fn clear_packets(&mut self, ev: &mut Vec<Event>) {
+        let kept = |p: &Packet| matches!(p.kind, K_SE | K_VOICE | K_FADE_OUT | K_FADE_IN);
+        let (keep, gone): (Vec<_>, Vec<_>) = self.packets.drain(..).partition(kept);
+        self.packets = keep;
+        for p in gone.iter().filter(|p| p.kind == K_RETURN) {
+            self.unit_returns(p.place, p.a != 0, ev);
+        }
+    }
+
     fn enter(&mut self, p: u8) {
         let mut ev = Vec::new();
         let mut rng = Rng::default();
@@ -1667,19 +1721,19 @@ impl Fight {
         log::debug!("battle: phase {p}");
         match p {
             3 => {
+                if std::mem::take(&mut self.asked_scene) == copies::SCENE {
+                    log::debug!("battle: the boss splits");
+                    self.end = 0;
+                    self.clear_packets(ev);
+                    self.split = Some(copies::Split::new());
+                }
                 if let Some(s) = self.coming.take() {
                     log::debug!("battle: scene {}", s.number);
                     self.panels = false;
                     self.shot(SHOT_SCENE);
                     self.end = 0;
                     self.scene = Some((s, 0));
-                    // Units leaving leave now; of the rest only sounds and the screen's fades go on.
-                    let kept = |p: &Packet| matches!(p.kind, K_SE | K_VOICE | K_FADE_OUT | K_FADE_IN);
-                    let (keep, gone): (Vec<_>, Vec<_>) = self.packets.drain(..).partition(kept);
-                    self.packets = keep;
-                    for p in gone.iter().filter(|p| p.kind == K_RETURN) {
-                        self.unit_returns(p.place, p.a != 0, ev);
-                    }
+                    self.clear_packets(ev);
                 }
             }
             5 => {
@@ -1859,6 +1913,9 @@ impl Fight {
             return 6;
         }
         self.stack.clear();
+        if self.asked_scene != 0 {
+            return 3;
+        }
         if self.press.left() {
             if self.state & KEEP_ORDER == 0 {
                 if self.order_index < 0 {
@@ -2176,6 +2233,10 @@ impl Fight {
                 self.go(k, GIVE_UP)
             }
             GIVE_UP => self.go(k, CHECK1),
+            AISCR if a.command == C_SCENE => {
+                self.actions[k].times = self.fresh_times();
+                self.go(k, CHECK1)
+            }
             AI | AISCR => self.running.is_none() && self.go(k, READY),
             TARSEL if self.auto && !a.auto => {
                 // Turned on over the targets: the menu chooses again.
@@ -2749,7 +2810,14 @@ impl Fight {
                 let k = self.actions.iter().position(|a| a.actor == me && a.seq == AISCR);
                 // (A fall's script has no action to give.)
                 let choice = self.accept(&run.s, choice);
-                if let (true, false, Some(k)) = (now.gave_up, self.held, k) {
+                if let (scene @ 1.., false, Some(k)) = (now.scene, self.held, k) {
+                    if scene == copies::SCENE {
+                        self.asked_scene = scene;
+                        self.actions[k].command = C_SCENE;
+                    } else {
+                        self.hold(&format!("scene {scene} of a battle"));
+                    }
+                } else if let (true, false, Some(k)) = (now.gave_up, self.held, k) {
                     self.actions[k].gives_up = true;
                 } else if let (Some(c), Some(k)) = (choice, k) {
                     self.take_choice(k, c);
@@ -3073,6 +3141,7 @@ impl Fight {
                     hardest_event: false,
                     state: 0,
                     encounter: self.setup.encounter,
+                    enemies: self.enemies,
                 };
                 let f = fighter(demon, u, u.hp.into(), &self.places[demon], None, self.setup.difficulty);
                 let v = battle_rules::affinity(&b, 0, &f, battle_rules::DARK);
@@ -3411,8 +3480,9 @@ impl Fight {
             difficulty: self.setup.difficulty,
             moon_age: self.setup.moon_age,
             hardest_event: false,
-            state: 0,
+            state: self.state & copies::STAGED,
             encounter: self.setup.encounter,
+            enemies: self.enemies,
         };
         let skill = if self.actions[k].command == C_SKILL { self.actions[k].index as usize } else { 0 };
         let look = SKILL_LOOKS[skill];
@@ -3495,7 +3565,8 @@ impl Fight {
             let times = self.actions[k].times;
             let dif = self.setup.difficulty;
             let s = fighter(actor, &su, times[actor].hp, &self.places[actor], magatama, dif);
-            let t = fighter(d, &du, times[d].hp, &self.places[d], magatama, dif);
+            let mut t = fighter(d, &du, times[d].hp, &self.places[d], magatama, dif);
+            t.copy = self.is_copy(d);
             let r = battle_rules::strike_target(&rules, skill, &s, &t, count, kept, rng);
             // The effect on the target: it reacts part of the way through (not when it sends the skill back or drains it).
             let shown = cut.filter(|_| !matches!(r.hit, Hit::Repel | Hit::Drain));
@@ -3549,6 +3620,11 @@ impl Fight {
             }
             if r.hit == Hit::Special(R_CALL) {
                 self.call(k, d, frame);
+                continue;
+            }
+            if r.hit == Hit::Special(battle_rules::COPY_STRUCK) {
+                self.copy_breaks(k, d, frame);
+                battle_rules::raise_outcome(&mut outcome, Outcome::Repel);
                 continue;
             }
             if r.hit == Hit::Special(R_SCATTER) {
@@ -3696,6 +3772,13 @@ impl Fight {
             }
             if REVIVALS.contains(&skill) {
                 self.say(k, SAYS_REVIVED, self.speaks_of(taker));
+            }
+            if self.state & copies::STAGED != 0
+                && r.hit == Hit::Hit
+                && ENEMY.contains(&d)
+                && battle_rules::attribute(skill) != battle_rules::SUPPORT
+            {
+                self.copies_fade(k, d, frame);
             }
             let (hp, mp) = r.drained;
             if hp > 0 || mp > 0 {
@@ -4496,6 +4579,7 @@ impl Fight {
                 let look = SKILL_LOOKS[p.a as usize];
                 ev.extend((if p.b != 0 { look.target_sound } else { look.sound }).map(Event::SkillSe));
             }
+            K_COPY_FADES => self.copy_fades(d, p.time),
             K_MESSAGE => self.banner.show(Label::Message(p.a as u8, p.about)),
             K_NAME => self.banner.show(Label::Skill(p.a as u16)),
             K_LET_GO => ev.push(Event::Release(d)),

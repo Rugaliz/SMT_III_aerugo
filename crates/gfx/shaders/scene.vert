@@ -17,6 +17,10 @@ layout(location = 7) out float v_shade;
 void main() {
     vec4 p = vec4(a_pos, 1.0);
     gl_Position = s.view_proj * p;
+    // (The wave runs down the picture.)
+    if (s.ripple.x != 0.0) {
+        gl_Position.x += sin((-gl_Position.y - s.ripple.y) * 6.283185482) * s.ripple.x;
+    }
     v_pos = a_pos;
     v_normal = normalize(a_normal);
     v_color = a_color;
