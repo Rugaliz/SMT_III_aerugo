@@ -27,6 +27,8 @@ pub const ENEMY_BAD: u8 = 25;
 /// No shot: something else moves the camera. The enemies once their boss has split (a number of the port's own).
 pub const NONE: u8 = 0;
 pub const AFTER_SPLIT: u8 = 0x40;
+/// The enemies calling each other to merge.
+pub const CALLING: u8 = 0x41;
 
 /// Angles (radians) and the slopes distances are reckoned with.
 const DEG_10: f32 = 0.174_532_92;
@@ -41,6 +43,7 @@ const DEG_27: f32 = 0.471_238_88;
 const DEG_28: f32 = 0.495_673_48;
 const DEG_30: f32 = std::f32::consts::FRAC_PI_6;
 const DEG_31: f32 = 0.541_052_04;
+const DEG_35: f32 = 0.610_865_24;
 const DEG_40: f32 = 0.698_131_7;
 const DEG_45: f32 = std::f32::consts::FRAC_PI_4;
 const FOVY: f32 = 0.698_131_7;
@@ -285,6 +288,34 @@ pub fn side_middle(b: &[Body], enemy: bool) -> V {
     sphere(b, enemy).1
 }
 
+/// The view of an enemy that lands: what it looks at, and the eye's way from over the hero's shoulder to behind the
+/// party.
+pub fn landing(b: &[Body]) -> (V, [V; 4]) {
+    let most = |enemy: bool, f: &dyn Fn(&Body) -> f32| side(b, enemy).map(f).fold(0.0f32, f32::max);
+    let tall = most(true, &Body::height);
+    let wide = side(b, true).map(|f| 2.0 * f.sr()).sum::<f32>().max(tall);
+    let target = [0.0, -tall * 0.5, LANDS_Z];
+    let k = atan(DEG_30);
+    let behind = [0.0, -most(false, &Body::height), -LANDS_Z];
+    let far = len(sub(target, behind)) + sphere(b, false).0.max(250.0) / k;
+    let near = (wide * 0.5).max(400.0) * 0.75 / k;
+    let hero = &b[0];
+    let mut from = hero.middle();
+    if side(b, false).count() < 4 {
+        from[0] = -550.0;
+    }
+    from[1] = target[1];
+    let eye = |way: V, d: f32| sub(target, way.map(|v| v * d));
+    let first = eye(unit(sub(target, from)), near);
+    from[1] = from[1].min(-hero.height());
+    let over = unit(sub(target, from));
+    let back = unit(sub(target, behind));
+    (target, [first, eye(over, far), eye(lerp(back, over, 0.5), far), eye(back, far)])
+}
+
+/// How far from the middle each side stands.
+const LANDS_Z: f32 = 400.0;
+
 /// The heights of some bodies: the least (and whose middle), and the most.
 fn heights<'a>(b: impl Iterator<Item = &'a Body>) -> Option<(f32, V, f32)> {
     b.fold(None, |m: Option<(f32, V, f32)>, f| {
@@ -474,6 +505,11 @@ impl Shots {
             TALK_BOTH => self.both_start(b, i),
             TALK_ONE => self.one_start(b, i),
             TALK_HELP => self.help_start(b, i),
+            CALLING => {
+                let round = if self.dice.next() & 1 == 0 { DEG_35 } else { -DEG_35 };
+                self.side_from(b, true, (DEG_35, round), 0.0);
+                self.floor();
+            }
             AFTER_SPLIT => {
                 let round = if self.dice.next() & 1 == 0 { DEG_15 } else { -DEG_15 };
                 self.whole_side(b, true, -DEG_20, round);
@@ -1251,12 +1287,16 @@ impl Shots {
 
     /// A side in place, from the front, for no skill.
     fn whole_side(&mut self, b: &mut [Body], enemy: bool, up: f32, round: f32) {
+        self.side_from(b, enemy, (up, round), 700.0);
+    }
+
+    fn side_from(&mut self, b: &mut [Body], enemy: bool, (up, round): (f32, f32), width: f32) {
         show_all(b, false);
         show_side(b, enemy);
         pop(b, true, true);
         let (s, v) = sphere(b, enemy);
         self.target = v;
-        let kept = std::mem::replace(&mut self.info, SkillShot { width: 700.0, ..SkillShot::default() });
+        let kept = std::mem::replace(&mut self.info, SkillShot { width, ..SkillShot::default() });
         let factor = if side(b, enemy).count() > 1 { 1.35 } else { 1.2 };
         self.stand_before(side_facing(enemy), s, factor, (up, round), true);
         self.info = kept;

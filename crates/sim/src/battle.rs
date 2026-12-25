@@ -4,6 +4,7 @@
 
 use crate::battle_camera::{self, BattleCamera, Seen};
 use crate::battle_effects::{ARRIVAL, Playground};
+use crate::battle_flow::merging;
 use crate::battle_flow::{self, Event, Fight};
 use crate::battle_menu;
 use crate::battle_panel::{self, Gauge};
@@ -211,6 +212,9 @@ struct Battle {
     skill_on: bool,
     /// The effects playing on units.
     playground: Playground,
+    /// The points a scene's units follow, and the scene's light.
+    path: Option<i32>,
+    path_light: Option<i32>,
     /// What the banner says before the turns start; the party stands further back until then.
     notice: battle_panel::Banner,
     stands_back: bool,
@@ -854,7 +858,7 @@ const HERO_FLAGS: u32 = 7;
 const IN_STOCK: u32 = 1;
 const IN_BATTLE: u32 = 2;
 /// The sound of an enemy's arrival.
-const ARRIVAL_SOUND: i32 = 0x10001;
+use merging::ARRIVAL_SOUND;
 /// The most macca the party carries.
 pub(crate) const MOST_MACCA: i32 = 9_999_999;
 
@@ -966,6 +970,13 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
         let (sounds, backend) = ctx.sounds();
         sounds.fall_plays(backend)
     };
+    if let Some(id) = b.path {
+        let (scene, view) = ctx.scene_view();
+        let unit = scene.units.iter().find(|u| u.id == id);
+        let point = |n: usize| view.bone_point(unit?, &format!("node{:03}", n + 1), [0.0; 3]);
+        let points: Vec<_> = (0..merging::POINTS).map_while(point).collect();
+        f.path_points = points.try_into().ok();
+    }
     f.loading = b.forms.iter().any(|f| f.used && !f.gone && f.load != Load::In);
     let mut rng = ctx.scene().random;
     let mut ev = Vec::new();
@@ -1072,6 +1083,52 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                     v.size = size;
                 }
             }
+            Event::PathStarts => {
+                scene::load_pack(ctx, merging::PACK, false);
+                let (bundle, dir, prefab) = merging::PATH;
+                let id = scene::add_unit_model(ctx, bundle, dir, prefab);
+                ctx.scene().start_motion(id, 0, 0, 0, 2);
+                b.path = Some(id);
+                let (item, _) = merging::EFFECT;
+                match ctx.scene().pack_item(merging::PACK, item) {
+                    Some(d) => {
+                        let name = format!("{}/{item}", merging::PACK);
+                        b.path_light = Some(ctx.scene().add_script_effect(&name, d, [0.0; 4]));
+                    }
+                    None => log::error!("the light of a merging scene is missing"),
+                }
+            }
+            Event::PathEnds => {
+                f.path_points = None;
+                if let Some(id) = b.path.take() {
+                    scene::remove_unit(ctx, id);
+                }
+            }
+            Event::PathLight => {
+                if let Some(n) = b.path_light {
+                    ctx.scene().start_script_effect(n, merging::EFFECT.1, 1.0);
+                }
+            }
+            Event::PathGone => {
+                if let Some(n) = b.path_light.take() {
+                    ctx.scene().remove_effect_object(n);
+                }
+            }
+            Event::Shake { ticks, range } => ctx.scene().quake.set(ticks, range),
+            Event::Follows(encounter) => {
+                for form in b.forms.iter_mut().filter(|f| f.enemy) {
+                    *form = Form::default();
+                }
+                for (i, form) in battle_units::enemies(encounter) {
+                    b.forms[i] = Form { load: Load::Asked, ..form };
+                }
+                b.enemy_gap = battle_units::line_up(&mut b.forms, true, b.enemy_gap);
+                for (i, form) in b.forms.iter().enumerate().filter(|(_, f)| f.used && f.enemy) {
+                    let unit = battle_flow::enemy_unit(ctx.global(), form.demon);
+                    f.follows(i, unit, battle_flow::Form::new(form.visual, form.pos, form.rot, false, None));
+                }
+                prepare_enemies(ctx, f);
+            }
             Event::SplitOver => {
                 f.players_next = ctx.global().flag(PLAYERS_NEXT_FLAG);
             }
@@ -1098,7 +1155,7 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 let g = ctx.global();
                 store_party(g, f);
                 b.stored = true;
-                b.results = Some(Results::new(g, f.rewards, b.call.parts().0));
+                b.results = Some(Results::new(g, f.rewards, f.setup.encounter));
                 ctx.load_more_text("battle", "MISCACTION");
                 ctx.load_more_text(MESSAGES.0, MESSAGES.1);
             }
@@ -1298,7 +1355,10 @@ fn prepare<C: EventHost>(ctx: &mut C, b: &mut Battle) {
             } else {
                 let (encounter, pack) = EVENT_PACKS[b.event_row];
                 if encounter != 0 && encounter == b.call.parts().0 && pack != 0 {
-                    log::warn!("battle event pack e{pack:03} is not ported");
+                    // (The port loads a scene's pack as the scene needs it: building the stage would drop it.)
+                    if pack != merging::PACK {
+                        log::warn!("battle event pack e{pack:03} is not ported");
+                    }
                     b.event_loading = true;
                 } else {
                     b.event_row += 1;
@@ -1453,9 +1513,10 @@ fn load_units<C: EventHost>(ctx: &mut C, b: &mut Battle) {
             Load::Model(n @ 0..=2) => f.load = Load::Model(n + 1),
             Load::Model(_) => {
                 let (demon, pos, rot) = (f.demon, f.pos, f.rot);
+                let size = f.visual.map_or(1.0, |v| v.scale);
                 let unit = scene::add_model_unit(ctx, DEMON_MODELS, i32::from(demon));
                 if let Some(u) = unit.and_then(|id| ctx.scene().unit_mut(id)) {
-                    (u.place.pos, u.place.rot) = (pos, rot);
+                    (u.place.pos, u.place.rot, u.place.scale) = (pos, rot, [size; 3]);
                     if b.stands_back && !b.forms[i].enemy {
                         u.place.pos[2] -= battle_camera::STEPS_BACK;
                     }

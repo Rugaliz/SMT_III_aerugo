@@ -187,7 +187,7 @@ impl Fight {
     }
 
     /// The enemies' statuses end as a scene starts.
-    fn end_ills(&mut self) {
+    pub(super) fn end_ills(&mut self) {
         for i in ENEMY {
             if self.forms[i].stat & F_USED != 0 && self.places[i].unit.bad_status & STATUS != 0 {
                 self.add_ill_end(0, 0, i);

@@ -8,6 +8,7 @@
 //! it needs what is not ported yet (other skills and actions, some statuses, events at a fall, game over).
 
 mod copies;
+pub mod merging;
 pub use copies::hides_shadow;
 
 use std::rc::Rc;
@@ -194,6 +195,9 @@ const NAME_DISMISS: u8 = 4;
 /// How far aside of the last unit a called one is to stand while its place is chosen (besides that one's size).
 const CALL_ASIDE: f32 = 150.0;
 const C_DAZED: i32 = 8;
+/// Hurt by its curse: this much of its most life (percent).
+const C_HURT: i32 = 10;
+const CURSE_HURTS: i32 = 15;
 /// Nothing but asking for a scene.
 const C_SCENE: i32 = -1;
 /// What a unit out of its mind may do.
@@ -206,9 +210,12 @@ enum Whim {
     Talk,
     Leave,
     Nothing,
+    /// The curse hurts it.
+    Hurt,
 }
 /// How likely each is (weights): charmed; panicking as the hero, as an enemy and as a demon of the party (talking not
 /// where the battle can't be left).
+const CURSED_WHIMS: [(Whim, u32); 2] = [(Whim::Attack, 50), (Whim::Hurt, 50)];
 const CHARMED: [(Whim, u32); 4] =
     [(Whim::Attack, 40), (Whim::Heal, 20), (Whim::Raise, 20), (Whim::Nothing, 20)];
 const HERO_PANICS: [(Whim, u32); 3] = [(Whim::Macca, 20), (Whim::Talk, 30), (Whim::Nothing, 20)];
@@ -370,6 +377,8 @@ const SAYS_STRANGE: u8 = 0x38;
 const SAYS_STONE: u8 = 0x3A;
 const SAYS_NOTHING: u8 = 0x3E;
 const SAYS_LIMIT: u8 = 0x44;
+const SAYS_CURSED: u8 = 0x4A;
+const SAYS_CURSE_HURTS: u8 = 0x4C;
 const SAYS_REVIVED: u8 = 0x4E;
 /// The message comes this long after a unit starts to rave.
 const RAVES_SAID_AT: u32 = 5;
@@ -642,6 +651,19 @@ pub enum Event {
     Room {
         place: usize,
         size: f32,
+    },
+    /// The points a scene's units follow start to move; they are gone.
+    PathStarts,
+    PathEnds,
+    /// The scene's effect starts; it is gone.
+    PathLight,
+    PathGone,
+    /// This encounter's enemies come in the place of those before.
+    Follows(i32),
+    /// The screen shakes.
+    Shake {
+        ticks: i32,
+        range: i32,
     },
     /// The boss has split: whose side goes next is asked for.
     SplitOver,
@@ -921,7 +943,7 @@ pub struct Fight {
     pressed: bool,
     pub places: Vec<Place>,
     pub forms: Vec<Form>,
-    setup: Setup,
+    pub setup: Setup,
     pub phase: u8,
     phasetime: u32,
     pub state: u32,
@@ -997,6 +1019,9 @@ pub struct Fight {
     /// The scene a script asked for (0: none), and the boss's splitting under way.
     asked_scene: u16,
     split: Option<copies::Split>,
+    merging: Option<merging::Merging>,
+    /// Where the points that lead a scene's units are.
+    pub path_points: Option<[[f32; 3]; merging::POINTS]>,
     /// The player's side goes next once the boss has split.
     pub players_next: bool,
 }
@@ -1323,6 +1348,7 @@ impl Fight {
         self.units_tick(rng, ev);
         self.scene_tick(ev);
         self.split_tick(rng, ev);
+        self.merging_tick(rng, ev);
         self.main_tick(rng, ev);
         self.shots_tick(rng, ev);
         if self.camera.run {
@@ -1398,6 +1424,7 @@ impl Fight {
                     | SHOT_ENEMY_SIDE
                     | SHOT_ENEMY_BAD
                     | battle_shots::AFTER_SPLIT
+                    | battle_shots::CALLING
         ) {
             self.run_shot(rng, ev);
         }
@@ -1643,7 +1670,7 @@ impl Fight {
     fn main_tick(&mut self, rng: &mut Rng, ev: &mut Vec<Event>) {
         let mut next = None;
         match self.phase {
-            3 if self.scene.is_some() || self.split.is_some() => {}
+            3 if self.scene.is_some() || self.split.is_some() || self.merging.is_some() => {}
             3 => next = Some(if matches!(self.end, WON | 8) { 11 } else { 5 }),
             5 if self.camera.frame >= PRESS_CAMERA_ON => next = Some(4),
             4 if !self.camera.run => next = Some(6),
@@ -1724,7 +1751,13 @@ impl Fight {
         log::debug!("battle: phase {p}");
         match p {
             3 => {
-                if std::mem::take(&mut self.asked_scene) == copies::SCENE {
+                let asked = std::mem::take(&mut self.asked_scene);
+                if asked == merging::SCENE {
+                    self.end = 0;
+                    self.clear_packets(ev);
+                    self.merging = Some(merging::Merging::new());
+                }
+                if asked == copies::SCENE {
                     log::debug!("battle: the boss splits");
                     self.end = 0;
                     self.clear_packets(ev);
@@ -2141,7 +2174,7 @@ impl Fight {
                 let ai = DEVIL_AI.get(usize::from(id));
                 self.go(k, if ai.is_none_or(|ai| ai.script == 0) { AI } else { AISCR })
             }
-            BAD if matches!(self.places[a.actor].unit.bad_status & STATUS, PANIC | CHARM) => {
+            BAD if a.minded || matches!(self.places[a.actor].unit.bad_status & STATUS, PANIC | CHARM) => {
                 self.whim(k, rng) && self.go(k, OUT_OF_MIND)
             }
             BAD => self.lose_turn(k),
@@ -2149,7 +2182,7 @@ impl Fight {
                 if let Some((n, about)) = a.message.filter(|_| a.seqtime == RAVES_SAID_AT) {
                     self.banner.show(Label::Message(n, about));
                 }
-                let ticks = if a.command == C_DAZED { DAZED_TICKS } else { WHIM_TICKS };
+                let ticks = if matches!(a.command, C_DAZED | C_HURT) { DAZED_TICKS } else { WHIM_TICKS };
                 if a.seqtime < ticks {
                     return false;
                 }
@@ -2510,6 +2543,7 @@ impl Fight {
                 self.add(LEAVE_PRESS_AT, 0, K_OLD_PRESS, id, actor, 0, 0);
                 self.add_press_at(LEAVE_PRESS_AT, id, actor, Outcome::Return);
             }
+            WAIT if self.actions[k].command == C_HURT => self.curse_hurts(k, rng),
             WAIT => {
                 let id = self.actions[k].id;
                 self.add(0, 0, K_OLD_PRESS, id, actor, 0, 0);
@@ -2814,7 +2848,7 @@ impl Fight {
                 // (A fall's script has no action to give.)
                 let choice = self.accept(&run.s, choice);
                 if let (scene @ 1.., false, Some(k)) = (now.scene, self.held, k) {
-                    if scene == copies::SCENE {
+                    if matches!(scene, copies::SCENE | merging::SCENE) {
                         self.asked_scene = scene;
                         self.actions[k].command = C_SCENE;
                     } else {
@@ -3313,6 +3347,7 @@ impl Fight {
                 C_TALK => "talks",
                 C_PASS => "passes",
                 C_DAZED => "does nothing",
+                C_HURT => "is hurt by its curse",
                 C_LEAVE => "leaves",
                 _ => "retreats",
             };
@@ -4235,10 +4270,7 @@ impl Fight {
                 return true;
             }
         }
-        if u.bad_status & CURSED != 0 && rng.below(CURSE_TAKES) == 0 {
-            self.hold("what a curse makes a unit do");
-        }
-        false
+        u.bad_status & CURSED != 0 && rng.below(CURSE_TAKES) == 0
     }
 
     /// A panicking or charmed unit picks something to do. False: the battle holds.
@@ -4247,6 +4279,8 @@ impl Fight {
         let u = &self.places[actor].unit;
         let mut list = if u.bad_status & STATUS == CHARM {
             CHARMED.to_vec()
+        } else if u.bad_status & STATUS != PANIC {
+            CURSED_WHIMS.to_vec()
         } else if u.flag & HERO != 0 {
             HERO_PANICS.to_vec()
         } else if u.flag & 0x20 != 0 {
@@ -4288,11 +4322,15 @@ impl Fight {
         (a.item, a.stock) = (None, None);
         a.why = if c.command == C_TALK { Why::Panicking } else { Why::Asked };
         a.raves = true;
-        let says = match (self.places[actor].unit.bad_status & STATUS == CHARM, c.command == C_DAZED) {
-            (false, false) => SAYS_CONFUSED,
-            (false, true) => SAYS_DUMBFOUNDED,
-            (true, false) => SAYS_TURNED,
-            (true, true) => SAYS_STRANGE,
+        let status = self.places[actor].unit.bad_status;
+        let says = match (status & STATUS, c.command) {
+            (_, C_HURT) => SAYS_CURSE_HURTS,
+            (CHARM, C_DAZED) => SAYS_STRANGE,
+            (_, C_DAZED) => SAYS_DUMBFOUNDED,
+            // (An attack tells of the curse first.)
+            (_, C_ATTACK) if status & CURSED != 0 => SAYS_CURSED,
+            (CHARM, _) => SAYS_TURNED,
+            _ => SAYS_CONFUSED,
         };
         self.say(k, says, self.speaks_of(actor));
         true
@@ -4329,6 +4367,7 @@ impl Fight {
                 return Some(Choice { command: C_TALK, index: battle_talk::TALK, select, summon: 0 });
             }
             Whim::Nothing => return Some(Choice { command: C_DAZED, ..Choice::default() }),
+            Whim::Hurt => return Some(Choice { command: C_HURT, ..Choice::default() }),
         };
         let (kind, area, rule) = battle_ai::target_kind(&self.places, me, command, index, turned);
         let mut valid = battle_ai::valid_targets(&self.places, me, kind, area, rule);
@@ -4378,6 +4417,38 @@ impl Fight {
         }
         tl_set(&mut self.actions[k].times[actor], 0, ILL_TICKS, ILL_TICKS);
         self.go(k, CHECK1)
+    }
+
+    /// The curse takes life from its unit instead of a turn's action.
+    fn curse_hurts(&mut self, k: usize, rng: &mut Rng) {
+        let (actor, id) = (self.actions[k].actor, self.actions[k].id);
+        let mut dmg = i32::from(self.places[actor].unit.max_hp) * CURSE_HURTS / 100;
+        let left = self.actions[k].times[actor].hp;
+        let p = &self.places[actor];
+        let once = p.flag & (battle_rules::HELD_OUT_NOW << 1) == 0;
+        let holds = battle_rules::ENDURE.into_iter().find(|&s| once && party::has_skill(&p.unit, s));
+        if let Some(skill) = holds.filter(|_| dmg > 0 && left <= dmg) {
+            dmg = left - 1;
+            self.add(0, 0, K_NAME, id, actor, skill, 0);
+            self.places[actor].flag |= battle_rules::HELD_OUT_NOW * 3;
+        }
+        log::debug!("battle: the curse takes {dmg} from place {actor}");
+        self.actions[k].times[actor].hp = (left - dmg).max(0);
+        let dead = battle_rules::can_fall(self.actions[k].times[actor].hp, &self.places[actor].unit);
+        if dead {
+            self.fall_visual(0, id, actor, false);
+        } else {
+            self.add(0, 0, K_HURT, id, actor, 0, 0);
+        }
+        self.add_se(0, id, actor, SE_HIT);
+        self.add_number(1, id, actor, battle_panel::LIFE_LOST, [dmg, 0]);
+        self.add(0, 0, K_HP, id, actor, -dmg, 0);
+        tl_set(&mut self.actions[k].times[actor], 0, FALL_TICKS, FALL_TICKS);
+        if dead {
+            self.fall(k, actor, rng);
+        }
+        self.add(0, 0, K_OLD_PRESS, id, actor, 0, 0);
+        self.add_press(id, actor, Outcome::Normal);
     }
 
     /// Poison hurts a unit once it has acted, while any opponent stands.
@@ -5152,6 +5223,31 @@ mod tests {
         // Freeze ends during the lost turn; a sleeper regains an eighth of its life.
         assert_eq!(run(FREEZE).places[0].unit.bad_status, 0);
         assert_eq!(run(SLEEP).places[0].unit.hp, 62);
+    }
+
+    #[test]
+    fn a_curse_hurts_or_turns_its_unit() {
+        let mut hurt = 0;
+        for seed in 0..40u32 {
+            let mut f = fight(100, 40);
+            f.places[0].unit.bad_status = CURSED;
+            let mut a = Action { id: 1, actor: 0, seq: BAD, minded: true, ..Action::default() };
+            a.times[0].hp = 100;
+            f.actions = vec![a];
+            let mut rng = Rng::seeded(seed.wrapping_mul(0x9E37_79B1));
+            assert!(f.whim(0, &mut rng) && !f.held);
+            let said = f.actions[0].message.map(|m| m.0 & !1);
+            if f.actions[0].command == C_HURT {
+                hurt += 1;
+                assert_eq!(said, Some(SAYS_CURSE_HURTS));
+                f.curse_hurts(0, &mut rng);
+                assert_eq!(f.actions[0].times[0].hp, 85);
+            } else if f.actions[0].command == C_ATTACK {
+                // Its own side is struck.
+                assert_eq!((said, f.actions[0].select & 0xFFF0), (Some(SAYS_CURSED), 0));
+            }
+        }
+        assert!(hurt > 8, "{hurt}");
     }
 
     #[test]
