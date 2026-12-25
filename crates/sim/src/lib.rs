@@ -101,6 +101,8 @@ pub mod tick;
 pub mod title;
 pub mod treasure;
 pub mod unit_models;
+mod unit_sound_table;
+pub mod unit_sounds;
 mod unit_visuals;
 pub mod walk;
 pub mod whirl;

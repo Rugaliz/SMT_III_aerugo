@@ -23,7 +23,7 @@ pub enum Load {
     #[default]
     None,
     Asked,
-    Sounds,
+    Sounds(usize),
     Model(u8),
     Waiting,
     In,

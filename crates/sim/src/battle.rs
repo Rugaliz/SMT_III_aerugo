@@ -19,6 +19,7 @@ use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::scene::{self, FieldModel};
 use crate::scene_files::FieldObjects;
 use crate::sequence::{self, CallData, SequenceHooks};
+use crate::unit_sounds;
 
 /// The battle's sequence.
 pub const SEQUENCE: i32 = 20;
@@ -855,6 +856,7 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
             boss_rush: battle_rewards::in_boss_rush(g, b.call.parts().0),
             remembers,
             area,
+            edition: g.flag(crate::name_tags::EDITION_FLAG),
         };
         // The flags the enemies' scripts keep for one battle.
         for n in SCRIPT_FLAGS {
@@ -893,6 +895,10 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
         }
     }
     f.marks = b.forms.iter().take(battle_flow::PLACES).map(|form| point(ctx, form, POINT_CLOSE_UP)).collect();
+    f.fall_plays = {
+        let (sounds, backend) = ctx.sounds();
+        sounds.fall_plays(backend)
+    };
     f.loading = b.forms.iter().any(|f| f.used && !f.gone && f.load != Load::In);
     let mut rng = ctx.scene().random;
     let mut ev = Vec::new();
@@ -934,6 +940,21 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 if let Some(id) = b.forms.get(place).and_then(|f| f.unit) {
                     ctx.scene().release_motion(id);
                 }
+            }
+            Event::Fall(demon) => {
+                let edition = ctx.global().flag(crate::name_tags::EDITION_FLAG);
+                let bundle = unit_sounds::bundle(demon, edition);
+                let (sounds, backend) = ctx.sounds();
+                // (Another shape's sounds come with it.)
+                bundle.iter().for_each(|key| sounds.load_effects(key));
+                if !sounds.fall_plays(backend) {
+                    sounds.play_effect_named(backend, &unit_sounds::fall(demon, edition));
+                }
+            }
+            Event::SkillSe(name) => {
+                let (sounds, backend) = ctx.sounds();
+                sounds.load_effect(name);
+                sounds.play_effect_named(backend, name);
             }
             Event::SeNamed(name) => {
                 let (sounds, backend) = ctx.sounds();
@@ -1303,16 +1324,26 @@ fn main<C: EventHost>(ctx: &mut C, b: &mut Battle) {
 /// One tick of model loading: one unit at a time, in place order.
 fn load_units<C: EventHost>(ctx: &mut C, b: &mut Battle) {
     for i in 0..b.forms.len() {
-        let busy = b.forms.iter().any(|f| matches!(f.load, Load::Sounds | Load::Model(_)));
+        let busy = b.forms.iter().any(|f| matches!(f.load, Load::Sounds(_) | Load::Model(_)));
         let f = &mut b.forms[i];
         if !f.used {
             continue;
         }
         match f.load {
             // Asked for, while no other is loading: its files.
-            Load::Asked if !busy => f.load = Load::Sounds,
-            // Its motion sounds (not ported).
-            Load::Sounds => f.load = Load::Model(0),
+            Load::Asked if !busy => {
+                let demon = f.demon;
+                let edition = ctx.global().flag(crate::name_tags::EDITION_FLAG);
+                let ticks = unit_sounds::bundle(demon, edition).map_or(0, |key| {
+                    let (sounds, _) = ctx.sounds();
+                    sounds.load_effects(&key);
+                    sounds.effect_count(&key) / unit_sounds::LOADED_A_TICK
+                });
+                b.forms[i].load = Load::Sounds(ticks);
+            }
+            // Its sounds, a few a tick.
+            Load::Sounds(0) => f.load = Load::Model(0),
+            Load::Sounds(n) => f.load = Load::Sounds(n - 1),
             Load::Model(n @ 0..=2) => f.load = Load::Model(n + 1),
             Load::Model(_) => {
                 let (demon, pos, rot) = (f.demon, f.pos, f.rot);

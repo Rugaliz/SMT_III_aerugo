@@ -34,6 +34,7 @@ use crate::item_tables::ITEMS;
 use crate::party;
 use crate::rng::Rng;
 use crate::script::Script;
+use crate::unit_sounds;
 use crate::unit_visuals::Visual;
 
 /// Places: the player's side (0 to 3) and the enemies' (4 to 13) of 16.
@@ -334,6 +335,11 @@ const TALK_ASKED_TICKS: u32 = 0x23;
 const SWAP_SPEED: f32 = 0.05;
 const SWAP_FADE: i32 = 5;
 const SWAP_FADE_AT: i32 = 4;
+/// The ticks the ending waits for the sound of a fall at most.
+const FALL_WAITED_MOST: u32 = 180;
+/// The status whose units have the sounds of another shape, and its number.
+const CHANGED: u16 = 0x200;
+const CHANGED_SOUNDS: u16 = 0xFF;
 /// A talk's blows: when life goes, and when one who has none left falls.
 const TALK_DRAIN_AT: i32 = 0x2D;
 const TALK_FALL_AT: i32 = 0x4B;
@@ -536,8 +542,12 @@ pub enum Event {
     Stop(usize),
     /// A place's held motion is let go of.
     Release(usize),
+    /// A demon's fall is heard, unless another's still is.
+    Fall(u16),
     /// Play the sound effect of this name.
     SeNamed(&'static str),
+    /// Play the sound effect of this name, a skill's (loaded for it).
+    SkillSe(&'static str),
     /// A place's unit leaves the battle.
     Hide(usize),
     /// The screen fades out to white over these ticks.
@@ -649,6 +659,8 @@ struct Action {
     /// Auto battle chose for it; its attack plays faster; Analyze's panel waits to be closed.
     auto: bool,
     fast: bool,
+    /// The sound its unit makes.
+    sound: Option<i32>,
     analyzing: bool,
     /// The side (own, other) and the place its target was chosen on.
     aimed: Option<(usize, usize)>,
@@ -773,6 +785,8 @@ pub struct Setup {
     pub remembers: [bool; 2],
     /// The battle's area.
     pub area: i32,
+    /// The edition with the other guest.
+    pub edition: bool,
 }
 
 /// A unit's skills for talking, each with the reason it is refused; and that reason for the plain talk.
@@ -858,6 +872,9 @@ pub struct Fight {
     macca_change: i32,
     /// A called enemy's model is still loading.
     pub loading: bool,
+    /// The sound of a fall plays; the ticks the ending has waited for it.
+    pub fall_plays: bool,
+    fall_waited: u32,
     /// The effect timings of the skills the enemies know.
     cuts: std::collections::BTreeMap<usize, CutTimes>,
     /// The enemies' scripts, and the step some of them count.
@@ -1518,7 +1535,12 @@ impl Fight {
                         self.after = Some(n - 1);
                     }
                     Some(_) => self.after = None,
-                    None if self.actions.is_empty() => next = Some(12),
+                    None if self.actions.is_empty() => {
+                        self.fall_waited += 1;
+                        if self.fall_waited > FALL_WAITED_MOST || !self.fall_plays {
+                            next = Some(12);
+                        }
+                    }
                     None => {}
                 }
             }
@@ -2097,7 +2119,12 @@ impl Fight {
                 }
             }
             READY => {
-                // A skill's sounds and effect are readied a step a tick.
+                // Its unit is heard; a skill's sounds and effect are readied a step a tick.
+                if a.seqcnt == 0
+                    && let Some(n) = a.sound
+                {
+                    self.add(0, 0, K_SE, a.id, a.actor, n, 0);
+                }
                 if a.seqcnt < 5 {
                     let look =
                         (a.command == C_SKILL).then(|| SKILL_LOOKS[a.index as usize]).filter(|l| l.effect);
@@ -2744,6 +2771,18 @@ impl Fight {
         }
     }
 
+    /// The demon whose sounds a unit has (0: the hero).
+    fn sounds_of(&self, i: usize) -> u16 {
+        let u = &self.places[i].unit;
+        if u.bad_status & STATUS == CHANGED {
+            CHANGED_SOUNDS
+        } else if u.flag & HERO != 0 {
+            0
+        } else {
+            u.id
+        }
+    }
+
     fn talk_motion(&self, i: usize, which: usize) -> i32 {
         let own = if self.hero(i) {
             crate::talk_tables::HERO_MOTIONS
@@ -2833,7 +2872,7 @@ impl Fight {
             Ask::Motion { place, yes, voice } => {
                 self.add(0, 0, K_TALK_MOTION, 0, place, self.talk_motion(place, if yes { 1 } else { 2 }), 0);
                 if voice {
-                    log::debug!("battle: the voice of demon {} is not ported", self.places[place].unit.id);
+                    self.add(0, 0, K_SE, 0, place, unit_sounds::answer(self.sounds_of(place), yes), 0);
                 }
             }
             Ask::Forward { place, to } => {
@@ -3136,6 +3175,9 @@ impl Fight {
         // In auto battle attacks play faster (but for one demon's motion).
         let fast = self.actions[k].auto && command == C_ATTACK;
         self.actions[k].fast = fast;
+        // (Fast attacks go without.)
+        let of = self.sounds_of(actor);
+        self.actions[k].sound = unit_sounds::strike(of, skill, m.sound, self.setup.edition).filter(|_| !fast);
         let speed =
             if fast && self.places[actor].unit.id != UNHURRIED { m.speed * FAST_MOTION } else { m.speed };
         self.packets[p].f = speed;
@@ -3790,7 +3832,8 @@ impl Fight {
     /// A falling unit's look: hurt, then dark, then clear; its voice and sound. An enemy with a script to run stays;
     /// one of stone that a blow brings down shatters.
     fn fall_visual(&mut self, f: i32, id: u32, d: usize, shatters: bool) {
-        let voice = i32::from(self.places[d].unit.id);
+        let changed = self.places[d].unit.bad_status & STATUS == CHANGED;
+        let voice = i32::from(if changed { CHANGED_SOUNDS } else { self.places[d].unit.id });
         if self.fall_script(d) != 0 {
             self.add_ill_end(f, id, d);
             self.add(f, 0, K_SCRIPTED_FALL, id, d, 0, 0);
@@ -4308,7 +4351,7 @@ impl Fight {
             }
             K_SKILL_SE => {
                 let look = SKILL_LOOKS[p.a as usize];
-                ev.extend((if p.b != 0 { look.target_sound } else { look.sound }).map(Event::SeNamed));
+                ev.extend((if p.b != 0 { look.target_sound } else { look.sound }).map(Event::SkillSe));
             }
             K_NAME => self.banner.show(Label::Skill(p.a as u16)),
             K_LET_GO => ev.push(Event::Release(d)),
@@ -4432,7 +4475,7 @@ impl Fight {
                 log::debug!("battle: {} {what} to place {d}", p.b)
             }
             K_HIT_EFFECT if p.time == 0 => ev.push(self.effect(p, Effect::Own(p.a))),
-            K_VOICE if p.time == 0 => log::debug!("battle: the fall voice of demon {} is not ported", p.a),
+            K_VOICE if p.time == 0 => ev.push(Event::Fall(p.a as u16)),
             _ => {}
         }
     }

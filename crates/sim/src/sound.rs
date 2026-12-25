@@ -267,15 +267,20 @@ impl Sounds {
         }
         let names: Vec<String> = self.effect_table.names(key).map(str::to_string).collect();
         for name in names {
-            let id = self.ids.find_name(Kind::SoundEffect, &name);
-            let id = self.english_id(id);
-            if self.ids.find_number(Kind::SoundEffect, id) == -1 {
-                continue;
-            }
-            if let Some(d) = self.ids.last().copied() {
-                let clip = self.effect_clip(d.file);
-                self.effects.entry(d.id).or_insert((d, clip));
-            }
+            self.load_effect(&name);
+        }
+    }
+
+    /// Load the effect named `name`.
+    pub fn load_effect(&mut self, name: &str) {
+        let id = self.ids.find_name(Kind::SoundEffect, name);
+        let id = self.english_id(id);
+        if id == -1 || self.effects.contains_key(&id) || self.ids.find_number(Kind::SoundEffect, id) == -1 {
+            return;
+        }
+        if let Some(d) = self.ids.last().copied() {
+            let clip = self.effect_clip(d.file);
+            self.effects.entry(d.id).or_insert((d, clip));
         }
     }
 
@@ -327,6 +332,23 @@ impl Sounds {
             return -1;
         }
         self.ids.last().map_or(-1, |d| d.key_id)
+    }
+
+    /// How many effects bundle `key` has.
+    pub fn effect_count(&self, key: &str) -> usize {
+        self.effect_table.names(key).count()
+    }
+
+    /// Whether the sound of a fall plays, but for its last second.
+    pub fn fall_plays(&self, b: &mut dyn SoundBackend) -> bool {
+        for c in &self.effect_channels {
+            let Some(p) = c.playing.filter(|&p| b.playing(p)) else { continue };
+            let Some((def, Some(clip))) = self.effects.get(&c.id) else { continue };
+            if crate::unit_sounds::is_fall(def.key_name) {
+                return b.time(p) <= b.length(clip) - 1.0;
+            }
+        }
+        false
     }
 
     /// Play the effect named `name`.
