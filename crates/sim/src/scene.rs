@@ -15,7 +15,7 @@ use crate::rings::PolygonRings;
 use crate::rng::{LocalTime, Rng};
 use crate::scene_files::{
     EventPack, FieldCamera, FieldFace, FieldLight, FieldObjects, FieldPath, LIST_FIELD, LIST_LIPS, ListEntry,
-    PACK_FIELD_MODEL, PACK_FIELD_OBJECTS, PACK_UNIT, Placement, parse_lights, parse_list,
+    PACK_FIELD_MODEL, PACK_FIELD_NUMBER, PACK_FIELD_OBJECTS, PACK_UNIT, Placement, parse_lights, parse_list,
 };
 use crate::screen_effects::ScreenEffects;
 use crate::sky::{self, SkyDraw, SkyFilter};
@@ -2586,6 +2586,10 @@ fn shadow_from(p: [f32; 3], way: [f32; 2], back: f32) -> [f32; 3] {
     [(p[0] - way[0] * back) / 100.0, (SHADOW_UP - p[1]) / 100.0, (p[2] - way[1] * back) / 100.0]
 }
 
+const FIRST_EVENT_STAGE: i32 = 500;
+/// The terminals' events, which have no list.
+const NO_LIST: std::ops::RangeInclusive<i32> = 804..=806;
+
 /// Load an event's pack and asset list. `english`: voices are English.
 pub fn load_pack<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, english: bool) {
     let bundle = format!("e{event:03}");
@@ -2595,7 +2599,8 @@ pub fn load_pack<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, english: bool) 
         Some(Err(e)) => return log::error!("event pack {event}: {e:#}"),
         None => return log::error!("event pack {event} not found"),
     };
-    let list = file(ctx, &format!("{bundle}list.bytes")).map(|d| parse_list(&d)).unwrap_or_default();
+    let list = if NO_LIST.contains(&event) { None } else { file(ctx, &format!("{bundle}list.bytes")) };
+    let list = list.map(|d| parse_list(&d)).unwrap_or_default();
     if list.iter().any(|e| e.kind == LIST_LIPS) {
         let name = format!("{bundle}kuti{}.bytes", if english { "_e" } else { "" });
         if let Some(d) = file(ctx, &name) {
@@ -2603,6 +2608,14 @@ pub fn load_pack<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, english: bool) 
         }
     }
     ctx.scene().packs.insert(event, (pack, list));
+}
+
+/// The model of an event stage in the bundle of its field's number (fields from 500 on).
+fn own_stage(prefab: &str) -> Option<FieldModel> {
+    let bundle = prefab.split_once('_')?.0.to_string();
+    let number: i32 = bundle.strip_prefix('f')?.parse().ok()?;
+    let dir = format!("field/e/{bundle}");
+    (number >= FIRST_EVENT_STAGE).then(|| FieldModel { bundle, dir, prefab: prefab.to_string() })
 }
 
 /// Show the field `id` of an event's pack and place its objects.
@@ -2628,15 +2641,23 @@ pub fn load_field<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, id: i32) {
         Some(Err(e)) => return log::error!("field {id} of event {event}: {e:#}"),
         None => Default::default(),
     };
-    let Some(entry) = list.iter().find(|e| e.kind == LIST_FIELD).cloned() else {
-        return log::error!("event {event} lists no field");
+    let field = match list.iter().find(|e| e.kind == LIST_FIELD).cloned() {
+        Some(e) => FieldModel { bundle: e.bundle, dir: e.dir, prefab: e.prefab },
+        // An event without a list: the pack says which field and area.
+        None => {
+            let number = pack.items.iter().find(|i| i.kind == PACK_FIELD_NUMBER).and_then(|i| pack.bytes(i));
+            let word = |o: usize| Some(i32::from_le_bytes(number?.get(o..o + 4)?.try_into().ok()?));
+            match word(0).zip(word(4)).and_then(|(f, a)| own_stage(&format!("f{f:03}_{a:03}"))) {
+                Some(f) => f,
+                None => return log::error!("event {event} lists no field"),
+            }
+        }
     };
     // The stage's field and area (from 1) are in its name.
-    let map = entry.prefab.strip_prefix('f').and_then(|n| n.split_once('_'));
+    let map = field.prefab.strip_prefix('f').and_then(|n| n.split_once('_'));
     if let Some((Ok(f), Ok(a))) = map.map(|(f, a)| (f.parse::<i32>(), a.parse::<i32>())) {
         ctx.scene().map = (f, a - 1);
     }
-    let field = FieldModel { bundle: entry.bundle, dir: entry.dir, prefab: entry.prefab };
     show_stage(ctx, event, objects, lights, field);
 }
 
@@ -2651,7 +2672,8 @@ pub fn load_stage<C: SceneHost + ?Sized>(
     let entry = ctx.scene().packs.get(&event).and_then(|(_, list)| {
         list.iter().find(|e| e.kind == LIST_FIELD && e.prefab.eq_ignore_ascii_case(prefab)).cloned()
     });
-    let Some(entry) = entry else {
+    let field = entry.map(|e| FieldModel { bundle: e.bundle, dir: e.dir, prefab: e.prefab });
+    let Some(field) = field.or_else(|| own_stage(prefab)) else {
         return log::error!("event {event} lists no stage {prefab}");
     };
     let objects = match FieldObjects::parse(objects) {
@@ -2662,7 +2684,6 @@ pub fn load_stage<C: SceneHost + ?Sized>(
         Ok(l) => l,
         Err(e) => return log::error!("stage {prefab}: {e:#}"),
     };
-    let field = FieldModel { bundle: entry.bundle, dir: entry.dir, prefab: entry.prefab };
     show_stage(ctx, event, objects, lights, field);
 }
 

@@ -1376,10 +1376,11 @@ impl Gfx {
                     &blur_params(&scene.blur),
                 )?;
                 cur = 1 - cur;
-                if scene.accumulate {
-                    let (target, sources) = accumulate(cur);
-                    add(self, "copy.frag", target, sources, &[])?;
-                }
+            }
+            // Without a blur too, so that the next one starts from the frame before it.
+            if scene.accumulate && !(scene.hold && !scene.blur.active()) {
+                let (target, sources) = accumulate(cur);
+                add(self, "copy.frag", target, sources, &[])?;
             }
         }
         let filled = t.filled || !scene.hold;

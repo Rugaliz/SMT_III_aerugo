@@ -1,12 +1,13 @@
 //! The camp menu, over the field: items, skills, the party, stats, and the system's entries.
 //!
-//! Not ported: the magatama and loading a game from here (both are refused), the panels' effects as a unit is healed,
-//! and choosing with the mouse.
+//! Not ported: loading a game from here (refused), the panels' effects as a unit is healed, and choosing with the
+//! mouse.
 
 use std::rc::Rc;
 
 use crate::battle_panel::{Gauge, status_sign};
 use crate::battle_rules::{CLOSE, DEAD};
+use crate::camp_magatama::{self, Magatama, MagatamaScreen};
 use crate::camp_rules::{self as rules, Area, ItemList, Units, who};
 use crate::config::{self, Cursor};
 use crate::event::EventHost;
@@ -14,7 +15,7 @@ use crate::field::{self, VARIABLE_DEMON, VARIABLE_ITEM, VARIABLE_NICKNAME, VARIA
 use crate::global::Unit;
 use crate::input::Check;
 use crate::level_rules::{self, HERO, SUMMONED};
-use crate::level_up::{LevelScreen, StatusScreen};
+use crate::level_up::{CURSE, LevelScreen, StatusScreen};
 use crate::message::Notice;
 use crate::party;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
@@ -41,6 +42,10 @@ const TEXTS: [&str; 9] = [
 const OWN_BUNDLE: &str = "common_STEAM";
 const OWN_TEXTS: [&str; 2] = ["CAMP_STEAM", "CMPMESDATA_STEAM"];
 
+const M_WORN: i32 = 0;
+const M_CURSED: i32 = 1;
+const M_INGEST: i32 = 2;
+const M_INGESTED: i32 = 3;
 const M_PART: i32 = 6;
 const M_PARTED: [i32; 2] = [7, 8];
 const M_DISCARD: i32 = 9;
@@ -62,6 +67,7 @@ const M_NOT_HERE: i32 = 0x27;
 const V_NAME: i32 = 0;
 const V_ITEM: i32 = 2;
 const V_COUNT: i32 = 11;
+const V_MAGATAMA: i32 = 12;
 const TIMES: &str = "×";
 
 const SE_CURSOR: &str = "COMSE_SE00";
@@ -75,6 +81,7 @@ const SE_SENT_BACK: i32 = 0x12;
 const SE_PARTED: i32 = 0x13;
 const SE_USED_ON_ALL: i32 = 0x16;
 const SE_RAISED: i32 = 0x17;
+const SE_INGESTED: i32 = 0x18;
 const SE_ESTOMA: i32 = 0x1A;
 const SE_RIBERAMA: i32 = 0x1B;
 /// The sound of leaving the game (the first answer's).
@@ -88,9 +95,9 @@ const ROWS: usize = 8;
 const PUSH: usize = 2;
 
 /// Texts' colours: plain, chosen, refused, fallen.
-const PLAIN: u8 = 0;
-const CHOSEN: u8 = 1;
-const REFUSED: u8 = 2;
+pub const PLAIN: u8 = 0;
+pub const CHOSEN: u8 = 1;
+pub const REFUSED: u8 = 2;
 const FALLEN: u8 = 5;
 
 /// The entries' texts, by number in the menu's table.
@@ -190,6 +197,13 @@ enum Step {
     SkillUser,
     Skills,
     SkillTarget,
+    Magatama,
+    /// One is worn for show, over the stats.
+    MagatamaStats,
+    MagatamaAsk,
+    /// A message tells why not.
+    MagatamaNot,
+    Ingested,
     Party,
     PartyUnit,
     Part,
@@ -226,6 +240,7 @@ struct Camp {
     targets: Units,
     target: Cursor,
     status: StatusScreen,
+    magatama: Magatama,
 }
 
 /// A row of a list.
@@ -288,6 +303,7 @@ pub struct ListScreen {
 pub enum Shown<'a> {
     Menu(&'a CampScreen),
     Status(&'a LevelScreen),
+    Magatama(&'a MagatamaScreen),
     /// Another screen is over it.
     Nothing,
 }
@@ -403,6 +419,15 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
         Step::StatsOpen => {
             let k = w.units.get(w.unit.at).unwrap_or(0);
             let screen = w.status.show(ctx, k);
+            ctx.field_view().show_camp(Some(Shown::Status(&screen)));
+        }
+        Step::Magatama => {
+            let cursor = !w.busy;
+            let screen = w.magatama.screen(ctx, cursor);
+            ctx.field_view().show_camp(Some(Shown::Magatama(&screen)));
+        }
+        Step::MagatamaStats | Step::MagatamaAsk | Step::MagatamaNot | Step::Ingested => {
+            let screen = w.status.show(ctx, 0);
             ctx.field_view().show_camp(Some(Shown::Status(&screen)));
         }
         Step::Config => ctx.field_view().show_camp(Some(Shown::Nothing)),
@@ -535,6 +560,9 @@ impl Camp {
                     _ if moved => se(ctx, SE_CURSOR),
                     _ => {}
                 }
+            }
+            Step::Magatama | Step::MagatamaStats | Step::MagatamaAsk | Step::MagatamaNot | Step::Ingested => {
+                self.magatama_step(ctx, k);
             }
             Step::Party => {
                 let moved = step(&mut self.party_root, k, PARTY.len(), held);
@@ -674,8 +702,8 @@ impl Camp {
             }
             5 => Step::System,
             _ => {
-                log::warn!("the magatama's menu is not ported");
-                return se(ctx, SE_REFUSED);
+                self.magatama = Magatama::new(ctx.global());
+                Step::Magatama
             }
         };
         se(ctx, SE_OK);
@@ -700,6 +728,65 @@ impl Camp {
             self.ask(ctx, n, Some(YES_SOUND));
         }
         self.step = to;
+    }
+
+    fn magatama_step<C: EventHost>(&mut self, ctx: &mut C, k: Option<Key>) {
+        match self.step {
+            Step::Magatama => match k {
+                Some(Key::Ok) => {
+                    if !self.magatama.try_on(ctx.global()) {
+                        return se(ctx, SE_REFUSED);
+                    }
+                    se(ctx, SE_OK);
+                    self.status = StatusScreen::default();
+                    self.step = Step::MagatamaStats;
+                }
+                Some(Key::Cancel) => self.back(ctx, Step::Root),
+                _ => {
+                    if let Some(way) = camp_magatama::arrow(ctx) {
+                        self.magatama.step(ctx.global(), way);
+                        se(ctx, SE_CURSOR);
+                    }
+                }
+            },
+            Step::MagatamaStats => match k {
+                Some(Key::Ok) => {
+                    let (id, before) = (self.magatama.id(), self.magatama.worn_before());
+                    let name = ctx.localized(&format!("<HEARTS_L{id:04}>"));
+                    self.set(ctx, V_MAGATAMA, name);
+                    let cursed = ctx.global().party[0].bad_status & CURSE != 0;
+                    se(ctx, SE_OK);
+                    self.step = Step::MagatamaNot;
+                    if before == id {
+                        self.say(ctx, M_WORN);
+                    } else if before != 0 && cursed {
+                        self.say(ctx, M_CURSED);
+                    } else {
+                        self.ask(ctx, M_INGEST, None);
+                        self.step = Step::MagatamaAsk;
+                    }
+                }
+                Some(Key::Cancel) => {
+                    se(ctx, SE_CANCEL);
+                    self.leave_stats(ctx);
+                }
+                _ => {}
+            },
+            Step::MagatamaAsk if self.answer == Some(0) => {
+                self.magatama.keep();
+                se_number(ctx, SE_INGESTED);
+                self.say(ctx, M_INGESTED);
+                self.step = Step::Ingested;
+            }
+            _ => self.leave_stats(ctx),
+        }
+    }
+
+    /// Back to the magatama; the one worn for show comes off.
+    fn leave_stats<C: EventHost>(&mut self, ctx: &mut C) {
+        self.magatama.put_back(ctx.global());
+        ctx.scene().begin(0);
+        self.step = Step::Magatama;
     }
 
     fn renew_items<C: EventHost>(&mut self, ctx: &mut C) {

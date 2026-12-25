@@ -26,6 +26,8 @@ fn name_at(d: &[u8], o: usize) -> Result<String> {
 }
 
 /// Kinds of event pack items.
+/// The numbers of the stage's field and area.
+pub const PACK_FIELD_NUMBER: u32 = 1;
 pub const PACK_FIELD_MODEL: u32 = 2;
 pub const PACK_FIELD_OBJECTS: u32 = 3;
 pub const PACK_UNIT: u32 = 5;

@@ -3,6 +3,7 @@
 use aerugo_sim::camp::Shown;
 use aerugo_sim::field::FieldView;
 use aerugo_sim::picture::PicturePlace;
+use aerugo_sim::terminal::TerminalScreen;
 use aerugo_ui::Color;
 use aerugo_ui::NodeId;
 use aerugo_ui::load_sprites;
@@ -47,6 +48,10 @@ fn picture_node(pictures: &[NodeId], picture: i32) -> Option<NodeId> {
 impl FieldView for TitleScreens {
     fn show_camp(&mut self, shown: Option<Shown>) {
         self.draw_camp(shown);
+    }
+
+    fn show_terminal(&mut self, screen: Option<&TerminalScreen>) {
+        self.draw_terminal(screen);
     }
 
     fn show_prompt(&mut self, text: &str) {

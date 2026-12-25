@@ -357,6 +357,13 @@ impl SaveFile {
         (self.suspended, self.suspended_at) = game.unwrap_or_else(empty);
     }
 
+    /// Keep a saved game in slot `i`.
+    pub fn save(&mut self, i: usize, slot: Slot) {
+        if let Some(s) = self.slots.get_mut(i) {
+            *s = slot;
+        }
+    }
+
     /// The file as the original writes it (its system settings empty but for the contents seen).
     pub fn to_bytes(&self) -> Vec<u8> {
         cipher::encrypt(&self.plain(), KEY, IV)
@@ -598,8 +605,10 @@ impl Slot {
         let d = &mut data[..];
         put(d, 0, b"VER");
         put(d, at::VERSION, &NEW_SLOT_VERSION.to_le_bytes());
-        // Where it was saved last is the terminal shown.
-        d.copy_within(at::SAVED_KIND..at::SAVED_KIND + 4, at::TERMINAL_KIND);
+        for (i, v) in [u16::from(g.terminal.0), g.terminal.1 as u16].into_iter().enumerate() {
+            put(d, at::TERMINAL_KIND + 2 * i, &v.to_le_bytes());
+            put(d, at::SAVED_KIND + 2 * i, &v.to_le_bytes());
+        }
         let level = g.party.first().map_or(0, |u| u.level);
         put(d, at::LEVEL, &level.to_le_bytes());
         put(d, at::DIFFICULTY, &(difficulty as u16).to_le_bytes());
@@ -652,6 +661,7 @@ impl Slot {
             walked: f32::from_bits(u32_at(d, at::MOON + 16)),
             digging: i32_at(d, at::DIGGING),
         };
+        g.terminal = self.terminal();
         g.play_time = i32_at(d, at::STATE_PLAY_TIME);
         (g.macca, g.spells) = (i32_at(d, at::MACCA), u32_at(d, at::SPELLS));
         g.blocks = Blocks(

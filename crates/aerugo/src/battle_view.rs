@@ -314,13 +314,18 @@ impl TitleScreens {
 
     /// A number over the digits a counter names (units first), without leading zeros.
     pub(crate) fn counter(&mut self, digits: &[Sprite], node: Option<NodeId>, value: i64) {
+        self.counter_in(digits, "num_c", node, value);
+    }
+
+    /// The same in the digits of one look.
+    pub(crate) fn counter_in(&mut self, digits: &[Sprite], look: &str, node: Option<NodeId>, value: i64) {
         let Some(node) = node else { return };
         let mut rest = value.max(0);
         for (i, slot) in self.ui.links(node, "CounterCtr", "image").to_vec().into_iter().enumerate() {
             let shown = i == 0 || rest > 0;
             self.turn_on(slot, shown);
             if let Some(n) = slot.filter(|_| shown) {
-                let sprite = format!("num_c{}", rest % 10);
+                let sprite = format!("{look}{}", rest % 10);
                 let now = self.ui.node(n).image.as_ref().and_then(|i| i.sprite);
                 if now.is_none_or(|i| self.ui.sprites[i].name != sprite)
                     && let Some(s) = digits.iter().find(|s| s.name == sprite)

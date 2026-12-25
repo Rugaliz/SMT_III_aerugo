@@ -153,6 +153,26 @@ impl Archive {
         })
     }
 
+    /// The files of `first` and then those of `second` as one, so that references from the one into the other are
+    /// found.
+    pub fn joined(first: &Archive, second: &Archive) -> Self {
+        let (mut nodes, mut data) = (Vec::new(), Vec::new());
+        for ar in [first, second] {
+            let start = data.len() as u64;
+            nodes.extend(ar.bundle.nodes.iter().map(|n| BundleNode {
+                path: n.path.clone(),
+                offset: n.offset + start,
+                size: n.size,
+                flags: n.flags,
+            }));
+            data.extend_from_slice(&ar.bundle.data);
+        }
+        let b = &first.bundle;
+        let bundle =
+            Bundle { format: b.format, unity_version: b.unity_version.clone(), flags: b.flags, nodes, data };
+        Self { bundle, container: first.container.clone(), dependencies: Vec::new(), loose: None }
+    }
+
     pub fn serialized(&self, node: usize) -> Result<SerializedFile<'_>> {
         let mut sf = SerializedFile::parse(self.bundle.node_data(&self.bundle.nodes[node]))?;
         if let Some((trees, _)) = &self.loose {

@@ -1222,6 +1222,16 @@ impl MessageManager {
         self.update_choices(view);
     }
 
+    /// Whether a message goes on when it is read; otherwise it stays, and so does what is chosen after it.
+    pub fn validate_next(&mut self, handle: i32, on: bool) {
+        let Some(i) = self.inst(handle) else { return };
+        if on {
+            i.stat &= !(END_MESSAGE | KEEP_CURSOR);
+        } else {
+            i.stat |= END_MESSAGE | KEEP_CURSOR;
+        }
+    }
+
     /// Put text in variable `n`.
     pub fn set_variable(&mut self, handle: i32, n: i32, text: String) {
         let Some(i) = self.inst(handle) else { return };

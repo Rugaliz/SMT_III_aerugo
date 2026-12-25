@@ -23,6 +23,9 @@ pub struct Assets {
     bundles: HashMap<String, Rc<Archive>>,
 }
 
+/// Between the names of two bundles taken as one.
+pub const JOINED: char = '+';
+
 impl Assets {
     /// `game` is the installation directory.
     pub fn new(game: &Path) -> Self {
@@ -39,6 +42,10 @@ impl Assets {
     }
 
     pub fn bundle(&mut self, name: &str) -> Result<&Archive> {
+        if let Some((first, second)) = name.split_once(JOINED).filter(|_| !self.bundles.contains_key(name)) {
+            let (first, second) = (self.shared_bundle(first)?, self.shared_bundle(second)?);
+            self.bundles.insert(name.to_string(), Rc::new(Archive::joined(&first, &second)));
+        }
         if !self.bundles.contains_key(name) {
             let ar = Archive::open(&self.dir.join(name)).with_context(|| format!("bundle {name}"))?;
             self.bundles.insert(name.to_string(), Rc::new(ar));

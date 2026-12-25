@@ -87,9 +87,35 @@ fn magatama(g: &GlobalWork) -> Option<(usize, &'static crate::level_tables::Maga
 
 /// What the worn magatama adds to each stat.
 pub fn magatama_adds(g: &GlobalWork) -> [i32; 6] {
-    magatama(g).map_or([0; 6], |(h, m)| {
-        std::array::from_fn(|i| i32::from(m.adds[i]) + i32::from(g.magatama_raises[h][i]))
-    })
+    magatama(g).map_or([0; 6], |(h, _)| adds_of(g, h))
+}
+
+/// What magatama `h` adds to each stat.
+pub fn adds_of(g: &GlobalWork, h: usize) -> [i32; 6] {
+    std::array::from_fn(|i| i32::from(MAGATAMA[h].adds[i]) + i32::from(g.magatama_raises[h][i]))
+}
+
+/// Whether magatama `h` is mastered.
+pub fn mastered(g: &GlobalWork, h: usize) -> bool {
+    g.magatama_given[h] & MASTERED != 0
+}
+
+/// How near the next skill of magatama `h` is: 2 at the hero's next level or before, 1 within four levels, else 0.
+pub fn next_skill_near(g: &GlobalWork, h: usize) -> i32 {
+    let Some(u) = g.party.first() else { return 0 };
+    let given = usize::from(g.magatama_given[h] & GIVEN);
+    let to_come = MAGATAMA[h].skills.iter().skip(given);
+    let to_come: Vec<_> = to_come.filter(|&&(_, s)| s != 0 && edition(g, s) && !holds(u, s)).collect();
+    let Some(&&(at, _)) = to_come.first() else { return 0 };
+    // The first magatama's last skill is a secret until its time.
+    if h == 1 && to_come.len() == 1 && !g.flag(PIERCE_FLAG) {
+        return 0;
+    }
+    match i32::from(at) - i32::from(u.level) {
+        ..=1 => 2,
+        2..=4 => 1,
+        _ => 0,
+    }
 }
 
 /// Stat `i` of party unit `k` that points are counted on: the hero's own without the magatama's share.

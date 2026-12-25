@@ -26,6 +26,7 @@ pub mod battle_units;
 pub mod blocks;
 mod bolt_table;
 pub mod camp;
+pub mod camp_magatama;
 pub mod camp_rules;
 pub mod collision;
 pub mod config;
@@ -98,6 +99,7 @@ pub mod sound;
 pub mod sound_ids;
 pub mod talk;
 pub mod talk_tables;
+pub mod terminal;
 #[cfg(test)]
 mod test_support;
 pub mod tick;

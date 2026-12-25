@@ -56,6 +56,8 @@ pub struct GlobalWork {
     /// Which variant of the battle music comes next (moves on with each result screen; not saved).
     pub battle_music: u32,
     pub talks: Talks,
+    /// The terminal used last: whether it is a small one, and its number.
+    pub terminal: (bool, i32),
     /// How long the game was played (ticks).
     pub play_time: i32,
 }
@@ -248,6 +250,7 @@ impl Default for GlobalWork {
             encounters: crate::encounter::Counters::default(),
             battle_music: 0,
             talks: Talks::default(),
+            terminal: (false, 0),
             play_time: 0,
         }
     }

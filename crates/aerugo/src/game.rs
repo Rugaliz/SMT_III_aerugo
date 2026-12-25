@@ -260,6 +260,12 @@ impl Game {
         }
     }
 
+    /// The game as it is, as a slot.
+    fn slot_now(&self) -> Slot {
+        let difficulty = self.settings.asked(DIFFICULTY_NUMBER);
+        Slot::new(&self.global, self.loaded_slot.as_ref(), difficulty, saves_file::now())
+    }
+
     /// Change the port's own file of saved games.
     fn change_saves(&self, change: impl FnOnce(&mut SaveFile)) -> anyhow::Result<()> {
         let path = self.saves_path.as_deref().context("no place for saved games")?;
@@ -396,12 +402,13 @@ impl FieldHost for Game {
     fn text_language(&self) -> usize {
         self.language as usize
     }
-    fn terminal_field(&mut self, small: bool, terminal: i32) -> Option<i32> {
+    fn terminal(&mut self, small: bool, terminal: i32) -> Option<(i32, i32)> {
         let data = self.assets.borrow_mut().object(TERMINALS_BUNDLE, TERMINALS);
         let data = data.inspect_err(|e| log::error!("terminals: {e:#}")).ok()?;
         let list = &data[if small { "_fldSaveSml" } else { "_fldSaveNml" }];
-        let field = list.get(usize::try_from(terminal).ok()?)?["_fld"].as_i64()?;
-        i32::try_from(field).ok()
+        let t = list.get(usize::try_from(terminal).ok()?)?;
+        let int = |k: &str| t[k].as_i64().and_then(|v| i32::try_from(v).ok());
+        Some((int("_fld")?, int(if small { "_jmp" } else { "_flg" })?))
     }
     fn person_kind(&mut self, n: u32) -> Option<aerugo_sim::people::PersonKind> {
         let data = self.assets.borrow_mut().object(TERMINALS_BUNDLE, TERMINALS);
@@ -743,9 +750,7 @@ impl EventHost for Game {
         }
     }
     fn suspend_game(&mut self, place: Place) -> bool {
-        let time = saves_file::now();
-        let difficulty = self.settings.asked(DIFFICULTY_NUMBER);
-        let slot = Slot::new(&self.global, self.loaded_slot.as_ref(), difficulty, time);
+        let slot = self.slot_now();
         let mut saves = self.saves.as_deref().cloned().unwrap_or_else(SaveFile::empty);
         saves.suspend(Some((slot.clone(), place.clone())));
         match self.change_saves(|f| f.suspend(Some((slot, place)))) {
@@ -788,6 +793,7 @@ impl SequenceHost for Game {
             credits::SEQUENCE => Some(credits::hooks()),
             config::SEQUENCE => Some(config::hooks()),
             load_game::SEQUENCE => Some(load_game::hooks()),
+            aerugo_sim::terminal::SEQUENCE => Some(aerugo_sim::terminal::hooks()),
             load_game::SEQUENCE_SUSPENDED => Some(load_game::suspended_hooks()),
             mode_select::SEQUENCE => Some(mode_select::hooks()),
             event::SEQUENCE => Some(event::hooks()),
@@ -993,6 +999,17 @@ impl LoadHost for Game {
         let names = self.assets.borrow_mut().object(TERMINALS_BUNDLE, FIELD_NAMES);
         let names = names.inspect_err(|e| log::error!("field names: {e:#}")).ok()?;
         names["_fldFieldNameTbl"].get(usize::try_from(field).ok()?)?.as_str().map(str::to_string)
+    }
+    fn save_game(&mut self, i: usize) -> bool {
+        let slot = self.slot_now();
+        if let Err(e) = self.change_saves(|f| f.save(i, slot.clone())) {
+            log::error!("the game can't be saved: {e:#}");
+            return false;
+        }
+        let saves = self.saves.get_or_insert_with(|| Rc::new(SaveFile::empty()));
+        Rc::make_mut(saves).save(i, slot.clone());
+        self.loaded_slot = Some(slot);
+        true
     }
     fn loaded(&mut self, slot: Slot, suspended: bool) {
         self.settings.set_difficulty(slot.header.difficulty);

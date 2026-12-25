@@ -13,7 +13,7 @@ const DIR: &str = "dds3data/UI/campUI";
 const FALLBACK_DIR: &str = "dds3data/UI";
 const SCREEN: &str = "campUI";
 /// Languages laid out with wider windows.
-const WESTERN: std::ops::RangeInclusive<usize> = 1..=5;
+pub(crate) const WESTERN: std::ops::RangeInclusive<usize> = 1..=5;
 const ROWS: usize = 8;
 const HELP_LINES: usize = 3;
 /// Rows of the party's panel and of the stock's.
@@ -23,15 +23,17 @@ const STOCK: usize = 12;
 #[derive(Debug)]
 pub struct CampNodes {
     root: Option<NodeId>,
-    background: Option<NodeId>,
-    digits: Vec<Sprite>,
+    pub(crate) background: Option<NodeId>,
+    pub(crate) digits: Vec<Sprite>,
+    /// The magatama's screen, while it is open.
+    pub(crate) magatama: Option<NodeId>,
 }
 
-fn row_name(first: &str, rest: &str, i: usize) -> String {
+pub(crate) fn row_name(first: &str, rest: &str, i: usize) -> String {
     if i == 0 { first.to_string() } else { format!("{rest}{:02}", i + 1) }
 }
 
-fn colored(text: &str, color: u8) -> String {
+pub(crate) fn colored(text: &str, color: u8) -> String {
     format!("<material=\"TMC{color:02}\">{text}")
 }
 
@@ -40,21 +42,30 @@ impl TitleScreens {
         let Some(shown) = shown else {
             self.draw_level_up(None);
             let nodes = self.camp.take();
-            for n in nodes.into_iter().flat_map(|n| [n.root, n.background]).flatten() {
+            for n in nodes.into_iter().flat_map(|n| [n.root, n.background, n.magatama]).flatten() {
                 self.ui.destroy(n);
             }
             return;
         };
-        let nodes = self.camp.take().unwrap_or_else(|| self.load_camp());
+        let mut nodes = self.camp.take().unwrap_or_else(|| self.load_camp());
         let menu = matches!(shown, Shown::Menu(_));
+        let magatama = matches!(shown, Shown::Magatama(_));
         self.turn_on(nodes.root, menu);
-        self.turn_on(self.below(nodes.background, "camp_bg"), menu);
+        self.turn_on(self.below(nodes.background, "camp_bg"), menu || magatama);
+        self.turn_on(nodes.magatama, magatama);
+        if menu && let Some(n) = nodes.magatama.take() {
+            self.ui.destroy(n);
+        }
         match shown {
             Shown::Menu(s) => {
                 self.draw_level_up(None);
                 self.fill_camp(&nodes, s);
             }
             Shown::Status(s) => self.draw_level_up(Some(s)),
+            Shown::Magatama(s) => {
+                self.draw_level_up(None);
+                self.draw_magatama(&mut nodes, s);
+            }
             Shown::Nothing => self.draw_level_up(None),
         }
         self.camp = Some(nodes);
@@ -103,7 +114,7 @@ impl TitleScreens {
                 self.turn_on(self.below(parent, wide), western);
             }
         }
-        CampNodes { root, background, digits: self.load_digits(DIGITS) }
+        CampNodes { root, background, digits: self.load_digits(DIGITS), magatama: None }
     }
 
     fn fill_camp(&mut self, nodes: &CampNodes, s: &CampScreen) {
@@ -163,7 +174,7 @@ impl TitleScreens {
     }
 
     /// Put a cursor on a row, or away.
-    fn place_cursor(&mut self, cursor: Option<NodeId>, row: Option<NodeId>) {
+    pub(crate) fn place_cursor(&mut self, cursor: Option<NodeId>, row: Option<NodeId>) {
         self.turn_on(cursor, row.is_some());
         if let Some((c, r)) = cursor.zip(row) {
             let at = self.ui.position(r);

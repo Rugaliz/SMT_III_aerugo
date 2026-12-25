@@ -45,6 +45,17 @@ mod cmd {
     pub const ADD_MAGATAMA: u16 = 290;
     pub const WEAR_MAGATAMA: u16 = 32;
     pub const SELECT_KEY: u16 = 316;
+    /// A terminal and the scripts in it: its menu, entries refused and none any longer, a signal, a value, and the
+    /// talk entry shown and hidden.
+    pub const TERMINAL: u16 = 282;
+    pub const REFUSE_ENTRY: u16 = 283;
+    pub const REFUSE_NONE: u16 = 284;
+    pub const SIGNAL: u16 = 285;
+    pub const VALUE: u16 = 286;
+    pub const SHOW_TALK: u16 = 287;
+    pub const HIDE_TALK: u16 = 288;
+    pub const VALIDATE_NEXT: u16 = 281;
+    pub const FACILITY_WINDOW: u16 = 315;
     pub const ENTER_DOOR: u16 = 514;
     pub const PRELOAD_DOOR: u16 = 515;
     pub const OPEN_DOOR: u16 = 516;
@@ -863,6 +874,47 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 let (key, index) = (work.int_arg(self, 0), work.int_arg(self, 1));
                 if handle >= 0 {
                     self.messages(|m, _| m.set_select_key(handle, key, index));
+                }
+                true
+            }
+            cmd::TERMINAL => {
+                let v = self.ctx.field().facility.ask();
+                work.set_return(v);
+                true
+            }
+            cmd::REFUSE_ENTRY | cmd::REFUSE_NONE => {
+                let n = (index == cmd::REFUSE_ENTRY).then(|| work.int_arg(self, 0) as usize);
+                self.ctx.field().facility.refuse(n);
+                true
+            }
+            cmd::SHOW_TALK | cmd::HIDE_TALK => {
+                self.ctx.field().facility.show_talk(index == cmd::SHOW_TALK);
+                true
+            }
+            cmd::SIGNAL => {
+                let n = work.int_arg(self, 0) as usize;
+                if let Some(v) = self.ctx.field().facility.signals.get_mut(n) {
+                    *v = true;
+                }
+                true
+            }
+            cmd::VALUE => {
+                let values = self.ctx.field().facility.values;
+                let n = work.int_arg(self, 0).clamp(0, values.len() as i32 - 1);
+                work.set_return(values[n as usize]);
+                true
+            }
+            cmd::VALIDATE_NEXT => {
+                let on = work.int_arg(self, 0) != 0;
+                if handle >= 0 {
+                    self.messages(|m, _| m.validate_next(handle, on));
+                }
+                true
+            }
+            cmd::FACILITY_WINDOW => {
+                let kind = work.int_arg(self, 0);
+                if handle >= 0 {
+                    self.messages(|m, _| m.window_type_command(handle, kind, 0));
                 }
                 true
             }

@@ -28,6 +28,8 @@ pub const LEADS_TO_FIELD: u8 = 0;
 pub const LEADS_TO_LIFT: u8 = 1;
 /// An event (the door's field is its number).
 pub const LEADS_TO_EVENT: u8 = 3;
+/// A facility: a shop, the fusion, a terminal (`field` is its kind, `area` its number).
+pub const LEADS_TO_FACILITY: u8 = 2;
 
 /// A way from one place to another.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

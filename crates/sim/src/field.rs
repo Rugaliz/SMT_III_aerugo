@@ -12,8 +12,8 @@ use crate::encounter;
 use crate::event::{self, EventHost};
 use crate::field_effects::{self, AreaEffectGroups};
 use crate::field_files::{
-    self, DOOR_AFTER_EVENT, Door, LEADS_TO_EVENT, LEADS_TO_FIELD, LEADS_TO_LIFT, Lift, Look, LookExtra,
-    LookPack, LookView, MESSAGE_LINES, Sky,
+    self, DOOR_AFTER_EVENT, Door, LEADS_TO_EVENT, LEADS_TO_FACILITY, LEADS_TO_FIELD, LEADS_TO_LIFT, Lift,
+    Look, LookExtra, LookPack, LookView, MESSAGE_LINES, Sky,
 };
 use crate::field_music::{self, Special};
 use crate::global::{MOON_MOVES, MOON_SHOWN};
@@ -33,6 +33,7 @@ use crate::script_process::{self, ScriptProcessHost};
 use crate::sequence::{self, CallData, SequenceHooks};
 use crate::sky;
 use crate::talk::{self, Talk};
+use crate::terminal;
 use crate::title::color_tag;
 use crate::treasure::{self, ItemBox, TreasureBox};
 use crate::walk::{self, MotionChange, Walk, WalkInput};
@@ -240,6 +241,8 @@ pub struct FieldState {
     /// The camp menu: the ticks before it opens, or that it is open; and the ticks before it can be asked for.
     camp: CampState,
     camp_wait: i32,
+    /// What the facility the player is in and its scripts tell each other.
+    pub facility: crate::terminal::Facility,
     pub panels: i32,
     /// The place panel: how far in it is (0 out, 1 in), the way it slides, and the lengths of the names of the
     /// field's places and areas (a name shows when its length is 2 or more).
@@ -326,6 +329,7 @@ impl Default for FieldState {
             restore_heading: None,
             camp: CampState::Closed,
             camp_wait: 0,
+            facility: crate::terminal::Facility::default(),
             panels: 0,
             panel_in: 0.0,
             panel_way: 0,
@@ -381,6 +385,8 @@ struct Prompt {
 pub trait FieldView {
     /// Show the camp menu as it is this tick, or put it away.
     fn show_camp(&mut self, shown: Option<crate::camp::Shown>);
+    /// Show a terminal's interface as it is this tick, or put it away.
+    fn show_terminal(&mut self, screen: Option<&crate::terminal::TerminalScreen>);
     /// Show the prompt; a prompt already shown keeps its text.
     fn show_prompt(&mut self, text: &str);
     fn hide_prompt(&mut self);
@@ -415,7 +421,8 @@ pub trait FieldHost {
     /// The pad as walking reads it.
     fn walk_input(&self) -> WalkInput;
     /// The field terminal `terminal` is in; small terminals are numbered apart.
-    fn terminal_field(&mut self, small: bool, terminal: i32) -> Option<i32>;
+    /// With it: the flag of a large one having been used, or the large one a small one leads to.
+    fn terminal(&mut self, small: bool, terminal: i32) -> Option<(i32, i32)>;
     /// What treasure number `n` holds.
     fn item_box(&mut self, n: u32) -> Option<ItemBox>;
     /// A kind of person, and the person a place sets for the point named `name` of an area.
@@ -515,6 +522,7 @@ fn go_through<C: ScriptProcessHost>(
         LEADS_TO_FIELD => {}
         LEADS_TO_LIFT => return enter_lift(ctx, s, door),
         LEADS_TO_EVENT => return start_event(ctx, s, door, field),
+        LEADS_TO_FACILITY => return enter_facility(ctx, s, door),
         k => return log::warn!("doors leading to {k} are not ported"),
     }
     let to = if door.field == 0 { field } else { i32::from(door.field) };
@@ -545,6 +553,27 @@ fn go_through<C: ScriptProcessHost>(
         ..Entry::default()
     };
     call(s, entry);
+}
+
+/// The facilities doors lead to: a terminal, and a small one (before them the shops and the fusion).
+const TO_TERMINAL: i16 = 3;
+const TO_SMALL_TERMINAL: i16 = 4;
+
+/// Go into the facility a door leads to.
+fn enter_facility<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, door: &Door) {
+    let small = match door.field {
+        TO_TERMINAL => false,
+        TO_SMALL_TERMINAL => true,
+        k => return log::warn!("facilities of kind {k} are not ported"),
+    };
+    let number = i32::from(door.area);
+    fade_music_out(ctx);
+    let flag = ctx.terminal(small, number).map_or(0, |t| t.1);
+    if !small && flag != 0 {
+        ctx.global().set_flag(flag);
+    }
+    ctx.global().terminal = (small, number);
+    sequence::call(s, terminal::SEQUENCE, Some(Rc::new((small, number)) as CallData), 4, false);
 }
 
 /// Go into the lift a door leads to.
@@ -756,7 +785,7 @@ pub fn call_terminal<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, small: boo
     let f = ctx.field();
     let (loaded, search, look_record, talk) = (f.loaded, f.search, f.look_record, f.talk.entering());
     *f = FieldState { loaded, search, look_record, talk, ..FieldState::default() };
-    let Some(field) = ctx.terminal_field(small, terminal).filter(|&f| f != 0) else {
+    let Some(field) = ctx.terminal(small, terminal).map(|t| t.0).filter(|&f| f != 0) else {
         return log::error!("no field has terminal {terminal} (small: {small})");
     };
     ctx.load_event_bundle(&key(field));

@@ -466,8 +466,9 @@ impl<'a> Loader<'a> {
                 "Animation" => {
                     let mut player = ClipPlayer::default();
                     for c in cv["m_Animations"].as_array().into_iter().flatten() {
-                        if let Some(id) = local_ref(c)? {
-                            player.clips.push(SimpleClip::load(&self.file.read(id)?.1)?);
+                        if let Some(r) = self.file.resolve(self.ar, c)? {
+                            let (_, clip) = self.file_of(r)?.read(r.path_id)?;
+                            player.clips.push(SimpleClip::load(&clip)?);
                         }
                     }
                     self.prefab.nodes[index].clips = Some(player);

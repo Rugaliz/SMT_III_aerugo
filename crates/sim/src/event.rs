@@ -5,6 +5,7 @@ use std::rc::Rc;
 use crate::config::ConfigHost;
 use crate::field;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
+use crate::scene;
 use crate::script::Script;
 use crate::script_process::{self, EVENT_SCRIPT_PRIORITY, ScriptProcessHost};
 use crate::sequence::{CallData, SequenceHooks};
@@ -107,6 +108,17 @@ pub fn start_event<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, no: i32) {
     e.path = format!("dds3data/event/e{no:03}{tag}/e{no:03}.bf");
     e.step = 0;
     s.start("EventLoad", LOADER_PRIORITY, 0, 0, Some(ProcessFn(load::<C>)), None, None);
+}
+
+/// End the event running: its loader, its script and its scene.
+pub fn stop<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) {
+    s.kill_by_name(ctx, "EventLoad", 0);
+    let no = ctx.event().number;
+    for part in ["main", "trm"] {
+        s.kill_by_name(ctx, &format!("e{no}_{part}"), 0);
+    }
+    scene::clear(ctx);
+    ctx.scene().begin(0);
 }
 
 /// The loader, one step per tick.

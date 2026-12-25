@@ -49,6 +49,8 @@ const TABLES: [(&str, &str); 4] = [
 ];
 /// A suspended game's field names, and what is between them and its place.
 const MIDDLE_MARK: &str = "SAVE_MIDDLEMARK";
+const SELECT_TO_LOAD: &str = "MC_MSGSELECTLOADFILE";
+const SELECT_TO_SAVE: &str = "MC_MSGSELECTSAVEFILE";
 /// The place named like the terminal.
 const AT_TERMINAL: (i32, i32) = (0x2D, 0xB);
 /// Fields of the added labyrinth.
@@ -57,6 +59,9 @@ const LABYRINTH_FIELDS: [i32; 2] = [0x3C, 0x3D];
 const ASK_MESSAGE: i32 = 4;
 const ASK_SELECTION: i32 = 5;
 const ASK_FADE: u16 = 15;
+/// The save screen's fade as it goes, and the ticks until it is gone.
+const SAVE_FADE: u16 = 15;
+const SAVE_WAIT: i32 = 20;
 /// Messages about what a save needs that is not installed.
 const NO_EASIEST: i32 = 0;
 const NO_CHRONICLE: i32 = 1;
@@ -132,6 +137,8 @@ pub trait LoadHost: EventHost + TitleHost {
     fn language(&self) -> usize;
     /// The game goes on from `slot` (the suspended one's place is emptied then).
     fn loaded(&mut self, slot: Slot, suspended: bool);
+    /// Save the game in slot `i`; whether it was written.
+    fn save_game(&mut self, i: usize) -> bool;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -142,6 +149,10 @@ enum Step {
     Headers,
     Select,
     Question,
+    /// Saving: write, wait for a key, and go away in so many ticks.
+    Write,
+    SavedKey,
+    Away(i32),
     /// Asked about the suspended game.
     Ask,
     /// Going on from it.
@@ -159,6 +170,8 @@ enum Info {
     Nothing,
     Checking,
     Loaded,
+    Writing,
+    Saved,
     /// The names are in another language.
     Language,
 }
@@ -179,6 +192,9 @@ enum Select {
 
 #[derive(Clone, Debug, Default)]
 pub struct LoadGame {
+    /// The screen saves the game instead; whether it did.
+    saving: bool,
+    pub saved: bool,
     /// The suspended game's screen, and where that game goes on once it is loaded.
     suspended: bool,
     place: Option<Place>,
@@ -228,6 +244,23 @@ fn begin<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>, suspended: bool) -> i32
     s.start(PROCESS, PRIORITY, 0, 0, Some(ProcessFn(run::<C>)), None, None);
     ctx.fade().fade_in(0, 0, 0, FADE_IN);
     1
+}
+
+/// Open the screen over what is running, to save the game.
+pub fn open_to_save<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>) {
+    begin(ctx, s, false);
+    ctx.load_game().saving = true;
+}
+
+/// Whether the screen is open.
+pub fn is_open<C>(s: &Scheduler<C>) -> bool {
+    s.find_by_name(PROCESS).is_some()
+}
+
+/// Put the screen away at once.
+pub fn close<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>) {
+    s.kill_by_name(ctx, PROCESS, 1);
+    leave(ctx);
 }
 
 fn check<C: LoadHost>(_: &mut C, s: &mut Scheduler<C>) -> i32 {
@@ -348,6 +381,35 @@ fn run<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<
             }
             ctx.load_game().step = Step::Read;
         }
+        Step::Write => {
+            let i = ctx.load_game().chosen.unwrap_or(0) as usize;
+            if ctx.save_game(i) {
+                let l = ctx.load_game();
+                (l.info, l.saved, l.step) = (Info::Saved, true, Step::SavedKey);
+                let header = ctx.saves().and_then(|f| f.slot(i).map(|s| s.header.clone()));
+                if let Some(h) = ctx.load_game().headers.get_mut(i) {
+                    *h = header;
+                }
+            } else {
+                // (Port design: the original tells of the error.)
+                ctx.play_se(SE_NO);
+                open_list(ctx);
+            }
+        }
+        Step::SavedKey => {
+            if ctx.pad_trigger(PAD_OK) || ctx.pad_trigger(PAD_CANCEL) {
+                fade_away(ctx);
+            }
+        }
+        Step::Away(n) => {
+            if n > 0 {
+                ctx.load_game().step = Step::Away(n - 1);
+            } else {
+                leave(ctx);
+                s.request_end(id);
+                return None;
+            }
+        }
         Step::Read => ctx.load_game().step = Step::Close,
         Step::Close => {
             let l = ctx.load_game();
@@ -368,6 +430,13 @@ fn run<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<
         leave(ctx);
     }
     None
+}
+
+/// The save screen goes dark and away.
+fn fade_away<C: LoadHost>(ctx: &mut C) {
+    ctx.fade().fade_out(0, 0, 0, SAVE_FADE);
+    let l = ctx.load_game();
+    (l.info, l.step) = (Info::Nothing, Step::Away(SAVE_WAIT));
 }
 
 /// The screen goes away.
@@ -408,7 +477,8 @@ fn read_header<C: LoadHost>(ctx: &mut C) {
 /// Choose from the list.
 fn open_list<C: LoadHost>(ctx: &mut C) {
     if !ctx.load_game().suspended {
-        let title = color_tag(&ctx.localize("MC_MSGSELECTLOADFILE"), 0);
+        let id = if ctx.load_game().saving { SELECT_TO_SAVE } else { SELECT_TO_LOAD };
+        let title = color_tag(&ctx.localize(id), 0);
         ctx.load_view().set_title(&title);
     }
     let l = ctx.load_game();
@@ -461,6 +531,12 @@ fn choose<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>) {
                 ctx.load_game().step = Step::Ask;
                 return;
             }
+            if ctx.load_game().saving && ctx.load_game().chosen_header().is_none() {
+                ctx.play_se(SE_OK);
+                let l = ctx.load_game();
+                (l.info, l.step) = (Info::Writing, Step::Write);
+                return;
+            }
             if ctx.load_game().chosen_header().is_none() {
                 ctx.play_se(SE_NO);
                 return open_list(ctx);
@@ -471,6 +547,9 @@ fn choose<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>) {
         }
         Select::Cancelled => {
             ctx.play_se(SE_CANCEL);
+            if ctx.load_game().saving {
+                return fade_away(ctx);
+            }
             ctx.load_game().back_to_title = true;
             sequence::call(s, title::SEQUENCE, Some(Rc::new(TITLE_MENU) as CallData), 4, false);
         }
@@ -522,6 +601,9 @@ fn move_cursor<C: LoadHost>(ctx: &mut C) {
 
 /// What choosing the row leads to.
 fn chosen<C: LoadHost>(ctx: &mut C) -> Select {
+    if ctx.load_game().saving {
+        return Select::Chosen;
+    }
     if let Some(message) = missing_content(ctx) {
         return Select::Missing(message);
     }
@@ -593,7 +675,9 @@ fn answer<C: LoadHost>(ctx: &mut C) {
 fn answered<C: LoadHost>(ctx: &mut C, yes: bool) {
     let l = ctx.load_game();
     l.question = None;
-    if yes {
+    if yes && l.saving {
+        (l.info, l.step) = (Info::Writing, Step::Write);
+    } else if yes {
         l.step = Step::Open;
     } else {
         l.wait = SELECT_WAIT;
@@ -711,6 +795,8 @@ fn draw_info<C: LoadHost>(ctx: &mut C) -> bool {
         i if ctx.load_game().suspended && i != Info::Language => return false,
         Info::Checking => (0, "MC_MSGNOWCHECKING"),
         Info::Loaded => (0, "MC_MSGLOADDONE"),
+        Info::Writing => (0, "MC_MSGWRITING"),
+        Info::Saved => (0, "MC_MSGSAVEDONE"),
         Info::Language => (1, "MC_MSGLANGUAGE"),
     };
     let text = color_tag(&ctx.localize(id), 0);
@@ -729,7 +815,8 @@ fn draw_question<C: LoadHost>(ctx: &mut C) -> bool {
     };
     let number = ctx.load_game().chosen.unwrap_or(0) + 1;
     let western = (1..=5).contains(&ctx.language());
-    let text = ctx.localize("MC_MSGQUERYLOADFILE");
+    let asked = if ctx.load_game().saving { "MC_MSGQUERYOVERWRITE" } else { "MC_MSGQUERYLOADFILE" };
+    let text = ctx.localize(asked);
     let text = color_tag(&text.replacen("<V 0>", &digits(number, western), 1), 0);
     let (yes, no) = (ctx.localize("MC_MSGYES"), ctx.localize("MC_MSGNO"));
     ctx.load_view().set_first_line(&text);

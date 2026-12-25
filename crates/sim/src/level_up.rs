@@ -82,7 +82,7 @@ const V_TURN: [i32; 2] = [15, 16];
 const V_CHANGED: [i32; 2] = [17, 18];
 /// What the whims that hurt do: poison, numbness, a curse; and the status bits healing leaves.
 const ILLS: [u16; 3] = [0x40, 0x100, 0x8000];
-const CURSE: u16 = 0x8000;
+pub(crate) const CURSE: u16 = 0x8000;
 const STATUS: u16 = 0xFFF;
 /// The hero's level skills may turn from.
 const TURNS_FROM: u16 = 7;
