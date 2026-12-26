@@ -5,6 +5,7 @@
 use std::rc::Rc;
 
 use crate::config_tables::{CAPTIONS, MOUSE_CHOICES, MOUSE_ROWS, PAD_PRESETS, PAD_ROWS};
+use crate::guide::GuideOp;
 use crate::input::{
     BUTTON_BITS, BUTTON_KEYS, BUTTONS, Check, KEY_PAD_MAP, KEYBOARD_PRESETS, common, key_rows,
 };
@@ -432,6 +433,10 @@ fn update<C: ConfigHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Op
         ctx.config().start_wait -= 1;
         return None;
     }
+    let (tab, cursors) = (ctx.config().tab, ctx.config().cursors);
+    let on_key = tab == PAD && cursors[PAD].at >= PAD_FIRST && !pad_fixed(cursors[PAD].at)
+        || tab == KEYBOARD && key_rows::is_key(cursors[KEYBOARD].at);
+    ctx.guide(GuideOp::Show { name: if on_key { "CFG03" } else { "CFG02" }, context: 0 });
     let key = input(ctx, KEYS_SCREEN);
     if ctx.config().flag & FLAG_DONE != 0 {
         s.request_end(id);

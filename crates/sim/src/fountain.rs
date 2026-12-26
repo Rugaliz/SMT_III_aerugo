@@ -11,6 +11,7 @@ use crate::facility::{
     self, Keeper, Key, List, NO, Patient, Place, PlaceKind, PlaceScreen, Rows, SAID, Se, TALK, Visit, se,
 };
 use crate::global::{GlobalWork, Unit};
+use crate::guide::GuideOp;
 use crate::level_rules::SUMMONED;
 use crate::level_up::CURSE;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
@@ -117,6 +118,7 @@ fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
 fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<ProcessFn<C>> {
     let mut w = s.data_mut(id)?.downcast_mut::<Fountain>()?.clone();
     if w.keeper.closed(ctx) {
+        ctx.guide(GuideOp::Off);
         w.keeper.say(ctx, s, None);
         ctx.field_view().show_place(None);
         s.request_end(id);
@@ -128,6 +130,10 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
     }
     if w.keeper.open(ctx, s, &PLACE) {
         w.tick(ctx, s);
+    }
+    if w.keeper.shows(ctx) {
+        let hint = w.hint();
+        w.keeper.hint(ctx, hint);
     }
     let screen = w.keeper.shows(ctx).then(|| w.screen(ctx));
     ctx.field_view().show_place(screen.as_ref());
@@ -182,6 +188,16 @@ fn heal(u: &mut Unit) {
 }
 
 impl Fountain {
+    /// The button hints of where it stands.
+    fn hint(&self) -> Option<&'static str> {
+        Some(match self.step {
+            Step::Root => "REC01",
+            Step::List { raise } if self.ready => ["REC02", "REC03"][usize::from(raise)],
+            Step::Dispel => "REC04",
+            _ => return None,
+        })
+    }
+
     fn tick<C: EventHost>(&mut self, ctx: &mut C, s: &mut Scheduler<C>) {
         match self.step {
             Step::Root => self.root(ctx, s),

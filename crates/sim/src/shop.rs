@@ -11,6 +11,7 @@ use crate::facility::{
 };
 use crate::field::{VARIABLE_ITEM, variable_text};
 use crate::global::{GlobalWork, MOST_MACCA};
+use crate::guide::GuideOp;
 use crate::item_tables::ITEMS;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::rng::Rng;
@@ -156,6 +157,7 @@ fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
 fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<ProcessFn<C>> {
     let mut w = s.data_mut(id)?.downcast_mut::<Shop>()?.clone();
     if w.keeper.closed(ctx) {
+        ctx.guide(GuideOp::Off);
         w.keeper.say(ctx, s, None);
         ctx.field_view().show_place(None);
         s.request_end(id);
@@ -167,6 +169,10 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
     }
     if w.keeper.open(ctx, s, &PLACE) {
         w.tick(ctx, s);
+    }
+    if w.keeper.shows(ctx) {
+        let hint = w.hint();
+        w.keeper.hint(ctx, hint);
     }
     let screen = w.keeper.shows(ctx).then(|| w.screen(ctx));
     ctx.field_view().show_place(screen.as_ref());
@@ -232,6 +238,17 @@ fn present(g: &GlobalWork, items: &[(u32, u16)], rng: &mut Rng) -> u16 {
 }
 
 impl Shop {
+    /// The button hints of where it stands.
+    fn hint(&self) -> Option<&'static str> {
+        Some(match self.step {
+            Step::Root => "SHOP01",
+            Step::What if self.ready => ["SHOP02", "SHOP05"][usize::from(self.selling)],
+            Step::HowMany if self.ready => ["SHOP03", "SHOP06"][usize::from(self.selling)],
+            Step::Confirm => "SHOP04",
+            _ => return None,
+        })
+    }
+
     fn item(&self) -> Option<u16> {
         self.items.get(self.at.at()).copied()
     }

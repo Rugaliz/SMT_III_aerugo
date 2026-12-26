@@ -12,6 +12,7 @@ use crate::event;
 use crate::facility::Visit;
 use crate::field;
 use crate::global::GlobalWork;
+use crate::guide::{GuideOp, StepHint};
 use crate::input::Check;
 use crate::load_game::{self, LoadHost};
 use crate::movie;
@@ -196,6 +197,7 @@ struct Terminal {
     at: List,
     /// The cuts travelling loaded: the first, and the arrival.
     cuts: [i32; 2],
+    hint: StepHint,
 }
 
 /// The list's window: the first row shown, the row chosen in it, and as a [`Cursor`]'s stop.
@@ -392,9 +394,22 @@ fn run<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<
     let over = w.tick(ctx, s, id);
     if over {
         w.say(ctx, s, None);
+        ctx.guide(GuideOp::Off);
         ctx.field_view().show_terminal(None);
         s.request_end(id);
         return None;
+    }
+    let hint = match w.step {
+        Step::Root => Some("TML01"),
+        Step::List => Some("TML02"),
+        Step::Confirm => Some("TML03"),
+        _ => None,
+    };
+    // (The save screen has hints of its own.)
+    if !matches!(w.step, Step::Saving)
+        && let Some(op) = w.hint.step(hint)
+    {
+        ctx.guide(op);
     }
     let screen = w.screen(ctx);
     ctx.field_view().show_terminal(screen.as_ref());

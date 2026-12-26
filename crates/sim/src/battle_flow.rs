@@ -891,6 +891,46 @@ struct Shake {
 }
 
 /// A place's figure: where it stands, its look, and what moves it.
+/// Stepping aside from a blow: quickly out along x, and back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Aside {
+    range: f32,
+    /// How far out it is (0 to 1), and its speed: negative on the way back.
+    part: f32,
+    speed: f32,
+}
+
+/// Its reach in radii and at most, how fast it starts, and how fast it comes back.
+const ASIDE_RADII: f32 = 0.9;
+const ASIDE_MOST: f32 = 100.0;
+const ASIDE_SPEED: f32 = 0.3;
+const ASIDE_BACK: f32 = 0.6;
+
+impl Aside {
+    fn new(radius: f32) -> Self {
+        Self { range: (radius * ASIDE_RADII).min(ASIDE_MOST), part: 0.0, speed: ASIDE_SPEED }
+    }
+
+    /// The offset of this tick; `None` once it is back.
+    fn tick(&mut self) -> Option<f32> {
+        let (x, v) = (self.part * self.range, self.speed);
+        if v >= 0.0 {
+            self.speed += 0.02;
+            self.part += (1.0 - self.part) * v;
+            if self.part >= 0.99 {
+                self.speed = -ASIDE_SPEED * ASIDE_BACK;
+            }
+        } else {
+            self.speed -= 0.01;
+            self.part += v * self.part;
+            if self.part <= 0.01 {
+                return None;
+            }
+        }
+        Some(x)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Form {
     pub stat: u32,
@@ -901,6 +941,9 @@ pub struct Form {
     pub pos: [f32; 3],
     /// The shake's offset along x.
     pub shake_x: f32,
+    /// A step aside from a blow.
+    aside: Option<Aside>,
+    pub aside_x: f32,
     /// The colour and alpha (bytes, 128 = the model's own), and whether effects have changed them.
     pub colour: u8,
     pub alpha: u8,
@@ -4850,7 +4893,10 @@ impl Fight {
             K_WORD if p.time == 0 && matches!(p.a, WORD_MISS | WORD_BLOCK) => {
                 log::debug!("battle: place {d} {}", if p.a == WORD_MISS { "is missed" } else { "blocks" });
             }
-            K_EVADE => log::debug!("battle: place {d} evades (its step aside is not ported)"),
+            K_EVADE => {
+                log::debug!("battle: place {d} evades");
+                self.forms[d].aside = Some(Aside::new(self.forms[d].visual.map_or(0.0, |v| v.size)));
+            }
             K_HURT => self.hurt(d, false, ev),
             K_SHAKE => {
                 self.forms[d].shake =
@@ -5033,6 +5079,12 @@ impl Fight {
                     f.mv = None;
                 }
             }
+            if let Some(a) = &mut f.aside {
+                match a.tick() {
+                    Some(x) => f.aside_x = x,
+                    None => (f.aside, f.aside_x) = (None, 0.0),
+                }
+            }
             if let Some(s) = &mut f.shake {
                 if s.time >= s.until {
                     f.shake_x = 0.0;
@@ -5147,6 +5199,16 @@ impl Fight {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_aside_goes_out_and_comes_back() {
+        assert_eq!(Aside::new(200.0).range, 100.0);
+        let mut a = Aside::new(50.0);
+        let path: Vec<f32> = std::iter::from_fn(|| a.tick()).collect();
+        let far = path.iter().copied().fold(0.0, f32::max);
+        assert!(path[0] == 0.0 && far > 40.0 && far <= 45.0, "{path:?}");
+        assert!(path.len() < 40 && path[path.len() - 1] < 3.0, "{path:?}");
+    }
 
     fn unit(flag: u32, id: u16, hp: u16, level: u16, stats: [i8; 6]) -> Unit {
         Unit { flag, id, hp, max_hp: hp, level, stats, ..Unit::default() }

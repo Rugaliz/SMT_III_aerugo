@@ -17,6 +17,7 @@ use crate::battle_units::{self, Form, Load};
 use crate::encounter_tables::{ENCOUNTERS, PACKS};
 use crate::event::EventHost;
 use crate::field_files;
+use crate::guide::GuideOp;
 use crate::message_text::{self, TextContext, TextStart};
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::scene::Casts;
@@ -189,6 +190,8 @@ struct Battle {
     enemy_gap: f32,
     /// The results screen, and whether the party's units have been handed back already.
     results: Option<Results>,
+    /// The button hint of the results or of a demon looked into.
+    hint: Option<&'static str>,
     stored: bool,
     /// It is over, and the level ups or the game over come next.
     leaving: bool,
@@ -328,6 +331,15 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
     }
     place_numbers(ctx, &mut b);
     show_panels(ctx, &b);
+    let hint = if b.results.is_some() {
+        Some("RSLT01")
+    } else {
+        b.fight.as_ref().and_then(|f| f.analyzed).map(|_| "BTL04")
+    };
+    if b.hint != hint {
+        ctx.guide(hint.map_or(GuideOp::Out, |name| GuideOp::Show { name, context: 0 }));
+        b.hint = hint;
+    }
     let leveling = over
         && !b.lost
         && !b.fight.as_ref().is_some_and(Fight::defeat)
@@ -1331,7 +1343,7 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
         let entering = b.forms[i].fading.is_some();
         if let Some(u) = ctx.scene().unit_mut(id) {
             if f.places[i].flag & 1 != 0 {
-                u.place.pos = [form.pos[0] + form.shake_x, form.pos[1], form.pos[2]];
+                u.place.pos = [form.pos[0] + form.shake_x + form.aside_x, form.pos[1], form.pos[2]];
                 u.place.rot = form.rot;
             }
             if form.tinted && !entering {

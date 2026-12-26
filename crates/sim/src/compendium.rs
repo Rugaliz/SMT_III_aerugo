@@ -212,6 +212,18 @@ impl Compendium {
         price(e, party::completion(ctx.global()) >= 100)
     }
 
+    /// The button hints of the page.
+    pub(crate) fn hint(&self) -> Option<&'static str> {
+        Some(match self.page {
+            Page::Register => "CMB11",
+            Page::RegisterAll => "CMB12",
+            Page::Compare { .. } => "CMB13",
+            Page::Read => "CMB15",
+            Page::Stats => "CMB16",
+            _ => return None,
+        })
+    }
+
     /// One tick; whether it was closed.
     pub(crate) fn tick<C: EventHost>(
         &mut self,

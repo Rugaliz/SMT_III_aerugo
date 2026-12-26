@@ -10,6 +10,7 @@ use crate::facility::{
 };
 use crate::field::{VARIABLE_DEMON, VARIABLE_ITEM, variable_text};
 use crate::global::{GlobalWork, Unit};
+use crate::guide::GuideOp;
 use crate::level_up::StatusScreen;
 use crate::party;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
@@ -130,6 +131,7 @@ fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
 fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<ProcessFn<C>> {
     let mut w = s.data_mut(id)?.downcast_mut::<Trade>()?.clone();
     if w.keeper.closed(ctx) {
+        ctx.guide(GuideOp::Off);
         w.keeper.say(ctx, s, None);
         ctx.field_view().show_place(None);
         s.request_end(id);
@@ -142,6 +144,10 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
     let first = !w.keeper.started();
     if w.keeper.open(ctx, s, &PLACE) {
         w.tick(ctx, s);
+    }
+    if w.keeper.shows(ctx) {
+        let hint = w.hint();
+        w.keeper.hint(ctx, hint);
     }
     if first {
         facility::se_named(ctx, SE_WELCOME);
@@ -215,6 +221,21 @@ pub(crate) fn stock_full(g: &GlobalWork) -> bool {
 }
 
 impl Trade {
+    /// The button hints of where it stands.
+    fn hint(&self) -> Option<&'static str> {
+        Some(match self.step {
+            Step::Root => "RAG01",
+            Step::List if self.ready => match self.kind {
+                Kind::Item => "RAG02",
+                Kind::Spirit => "RAG04",
+                Kind::Soul => "RAG06",
+            },
+            Step::Stats => "RAG05",
+            Step::Confirm => "RAG03",
+            _ => return None,
+        })
+    }
+
     fn list_items<C: EventHost>(&mut self, ctx: &mut C) {
         let g = ctx.global();
         self.items = OFFERED.iter().copied().filter(|&i| !owned(g, ITEMS[usize::from(i)].0)).collect();

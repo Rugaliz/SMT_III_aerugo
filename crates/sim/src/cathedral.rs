@@ -14,6 +14,7 @@ use crate::facility::{
 use crate::field::{VARIABLE_DEMON, VARIABLE_NICKNAME, VARIABLE_RACE, variable_text};
 use crate::fusion::{self, FIEND_ITEM, Fused, Way};
 use crate::global::{GlobalWork, Unit};
+use crate::guide::GuideOp;
 use crate::input::Check;
 use crate::level_up::{Extras, Picker, StatusScreen, skill_name};
 use crate::party;
@@ -233,6 +234,7 @@ fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
 fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<ProcessFn<C>> {
     let mut w = s.data_mut(id)?.downcast_mut::<Cathedral>()?.clone();
     if w.keeper.closed(ctx) {
+        ctx.guide(GuideOp::Off);
         w.keeper.say(ctx, s, None);
         ctx.field_view().show_place(None);
         s.request_end(id);
@@ -247,6 +249,10 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
     }
     if w.keeper.open(ctx, s, &Place { event: EVENT, bundle: BUNDLE, music: w.music }) {
         w.tick(ctx, s);
+    }
+    if w.keeper.shows(ctx) {
+        let hint = w.hint();
+        w.keeper.hint(ctx, hint);
     }
     let stats = if w.step == Step::Book { w.book.stats(ctx) } else { w.aside.then(|| w.stats(ctx)) };
     if let Some(screen) = stats {
@@ -288,6 +294,24 @@ fn draw_again(f: &mut Fused, rng: &mut Rng) {
 }
 
 impl Cathedral {
+    /// The button hints of where it stands.
+    fn hint(&self) -> Option<&'static str> {
+        Some(match self.step {
+            Step::Root => "CMB01",
+            Step::Choose(part) => ["CMB02", "CMB04", "CMB07"].get(part).copied()?,
+            Step::Look(_) => "CMB03",
+            // With skills to choose there are more buttons.
+            Step::Result | Step::AskSacrifice if self.fused.inherited.is_empty() => "CMB05",
+            Step::Result | Step::AskSacrifice => "CMB21",
+            Step::Skills => "CMB22",
+            Step::Own => "CMB23",
+            Step::Topics => "CMB19",
+            Step::Records => "CMB10",
+            Step::Book => return self.book.hint(),
+            _ => return None,
+        })
+    }
+
     fn unit(&self, g: &GlobalWork, i: usize) -> Unit {
         self.units.get(i).and_then(|&k| g.party.get(k)).cloned().unwrap_or_default()
     }

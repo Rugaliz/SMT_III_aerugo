@@ -19,6 +19,8 @@ pub enum GuideOp {
     Idle(&'static str),
     /// The player moves.
     Moved,
+    /// It goes, if it is up.
+    Out,
     /// Take it away at once.
     Off,
 }
@@ -52,6 +54,12 @@ impl Guide {
                 self.since = now;
             }
             GuideOp::Moved => {}
+            GuideOp::Out => {
+                if !matches!(self.animation, HIDDEN | GOES) {
+                    self.animation = GOES;
+                }
+                self.timed = false;
+            }
             GuideOp::Off => (self.animation, self.timed) = (HIDDEN, false),
         }
     }
@@ -67,6 +75,21 @@ impl Guide {
         if self.since + WAIT < now && !matches!(self.animation, COMES | SHOWN) {
             self.animation = COMES;
         }
+    }
+}
+
+/// The hint of a screen that has one for each of its steps: asked for as the step changes, so that what is asked
+/// about in between keeps its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepHint(Option<Option<&'static str>>);
+
+impl StepHint {
+    /// The step's hint is `name`; what to do about it, if anything.
+    pub fn step(&mut self, name: Option<&'static str>) -> Option<GuideOp> {
+        if self.0.replace(name) == Some(name) {
+            return None;
+        }
+        Some(name.map_or(GuideOp::Out, |name| GuideOp::Show { name, context: 0 }))
     }
 }
 
@@ -228,5 +251,17 @@ mod tests {
         assert_eq!(of(29), [34, 48, 47, 49]);
         assert_eq!((of(1), of(15)), (vec![76], vec![52]));
         assert_eq!(buttons(0), Vec::<String>::new());
+    }
+
+    #[test]
+    fn steps_ask_for_their_hint_once() {
+        let mut h = StepHint::default();
+        let root = GuideOp::Show { name: "SHOP01", context: 0 };
+        assert_eq!([h.step(Some("SHOP01")), h.step(Some("SHOP01"))], [Some(root), None]);
+        assert_eq!([h.step(None), h.step(None)], [Some(GuideOp::Out), None]);
+        let mut g = Guide::default();
+        g.ask(root, 1);
+        g.ask(GuideOp::Out, 2);
+        assert_eq!(g.animation, GOES);
     }
 }

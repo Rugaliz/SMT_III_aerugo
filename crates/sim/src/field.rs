@@ -1,5 +1,6 @@
 //! The field sequence: entering an area, running its script, and walking around in it.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::automap;
@@ -255,6 +256,8 @@ pub struct FieldState {
     /// The camp menu: the ticks before it opens, or that it is open; and the ticks before it can be asked for.
     camp: CampState,
     camp_wait: i32,
+    /// Scripts asked for that the field does not have (each is told of once).
+    missing_scripts: HashSet<String>,
     /// The map, opening or open.
     map: MapState,
     /// The automap block the player last stood on.
@@ -353,6 +356,7 @@ impl Default for FieldState {
             restore_heading: None,
             camp: CampState::Closed,
             camp_wait: 0,
+            missing_scripts: HashSet::new(),
             map: MapState::Closed,
             map_block: 0,
             facility: crate::terminal::Facility::default(),
@@ -2676,7 +2680,9 @@ pub fn start_script<C: ScriptProcessHost>(
     let found = script.procedures.iter().position(|p| p.name.trim_end_matches('\0') == name);
     let Some(p) = found else {
         // (Some areas name procedures their field does not have.)
-        log::warn!("field script {name} not found");
+        if ctx.field().missing_scripts.insert(name.into()) {
+            log::warn!("field script {name} not found");
+        }
         return None;
     };
     ctx.scene().script = name.into();

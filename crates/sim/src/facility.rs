@@ -7,6 +7,7 @@ use crate::camp::{CHOSEN, PLAIN, REFUSED, Row};
 use crate::event::{self, EventHost};
 use crate::field;
 use crate::fusion::Way;
+use crate::guide::StepHint;
 use crate::input::Check;
 use crate::process::{ProcessId, Scheduler};
 use crate::script::Script;
@@ -56,6 +57,7 @@ pub struct Keeper {
     started: bool,
     waited: i32,
     leaving: bool,
+    hint: StepHint,
 }
 
 /// A row of the fountain's list.
@@ -309,6 +311,13 @@ pub fn leave<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, place: &Place, pro
 }
 
 impl Keeper {
+    /// The button hint of the step the visit is at (none: it goes).
+    pub fn hint<C: EventHost>(&mut self, ctx: &mut C, name: Option<&'static str>) {
+        if let Some(op) = self.hint.step(name) {
+            ctx.guide(op);
+        }
+    }
+
     pub fn new<C: EventHost>(ctx: &mut C, bundle: &str, path: &str) -> Self {
         let script = ctx.event_file(bundle, path).map(|d| Script::parse(&d));
         let script = match script {
