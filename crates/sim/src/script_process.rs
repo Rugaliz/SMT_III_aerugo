@@ -217,6 +217,12 @@ mod cmd {
     pub const STOP_PICTURE: u16 = 362;
     pub const RUSH_RECORD: u16 = 368;
     pub const PLACE_WINDOW: u16 = 279;
+    pub const GUEST: u16 = 502;
+    pub const GUEST_STOPS: u16 = 503;
+    pub const GUEST_MOVES: u16 = 504;
+    pub const GUEST_STANCE: u16 = 505;
+    pub const LOAD_MUSIC: u16 = 506;
+    pub const MUSIC_LOADED: u16 = 507;
     pub const TRAILS: u16 = 214;
     pub const STRING_TRAILS: u16 = 216;
     pub const UNDER_WAY: u16 = 227;
@@ -809,6 +815,23 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 self.ctx.scene().begin_under_way(n);
                 true
             }
+            // The guest who hunts the player: his unit, whether he moves, and what he does.
+            cmd::GUEST => {
+                let n = crate::hunter::unit(self.ctx);
+                work.set_return(n);
+                true
+            }
+            cmd::GUEST_STOPS | cmd::GUEST_MOVES => {
+                self.ctx.global().put_flag(crate::chase::MOVES_FLAG, index == cmd::GUEST_MOVES);
+                true
+            }
+            cmd::GUEST_STANCE => {
+                let n = work.int_arg(self, 0);
+                crate::hunter::set_stance(self.ctx, n);
+                true
+            }
+            // Music is loaded as it is played.
+            cmd::LOAD_MUSIC | cmd::MUSIC_LOADED => true,
             cmd::PLACE_WINDOW => {
                 if handle >= 0 {
                     // (How far across is given too; the original does not use it.)

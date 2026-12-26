@@ -21,6 +21,7 @@ use crate::field_music::{self, Special};
 use crate::fountain;
 use crate::global::{MOON_MOVES, MOON_SHOWN};
 use crate::ground::{self, Area, Touch};
+use crate::hunter::{self, Hunter};
 use crate::input::Check;
 use crate::lift::{self, Ride, RideEnd, Sway};
 use crate::name_tags;
@@ -269,6 +270,10 @@ pub struct FieldState {
     sounds: i32,
     starting: bool,
     old_field: i32,
+    /// The area (from 0) this one was entered from.
+    pub old_area: i32,
+    /// The guest who hunts the player here.
+    pub hunter: Hunter,
     /// Spells whose wearing off is still to be told (field flags).
     spells_ended: u32,
     /// The demons' treasure search (kept from field to field).
@@ -348,6 +353,8 @@ impl Default for FieldState {
             sounds: 0,
             starting: false,
             old_field: 0,
+            old_area: -1,
+            hunter: Hunter::default(),
             spells_ended: 0,
             search: Search::default(),
             talk: Talk::default(),
@@ -449,7 +456,7 @@ pub(crate) fn key(field: i32) -> String {
     format!("f{field:03}")
 }
 
-fn file<C: EventHost>(ctx: &mut C, field: i32, name: &str) -> Option<Vec<u8>> {
+pub(crate) fn file<C: EventHost>(ctx: &mut C, field: i32, name: &str) -> Option<Vec<u8>> {
     let key = key(field);
     ctx.event_file(&key, &format!("dds3data/fld/f/{key}/{name}.bytes"))
 }
@@ -1351,6 +1358,16 @@ pub fn open_door<C: ScriptProcessHost>(ctx: &mut C, id: ProcessId) {
     }
 }
 
+/// The door named `name` in this area opens by itself.
+pub(crate) fn open_door_named<C: ScriptProcessHost>(ctx: &mut C, name: &str) {
+    let Some(d) = find_door(ctx, name) else { return log::warn!("there is no door {name} to open") };
+    let door = ctx.field().doors[d].clone();
+    if door.kind == field_files::DOOR {
+        sound(ctx, i32::from(door.sound), true);
+        move_leaves(ctx, &door);
+    }
+}
+
 /// Start the leaves of a door.
 fn move_leaves<C: ScriptProcessHost>(ctx: &mut C, door: &Door) {
     if ctx.global().flag(QUICK_DOORS_FLAG) {
@@ -1960,7 +1977,13 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
             }
             f.gradual_sky = false;
             f.starting = true;
+            let through = f.field == f.entry.field && !f.restoring;
+            if !f.restoring {
+                f.old_area = f.area - 1;
+            }
             enter(ctx);
+            let from = ctx.field().old_area;
+            hunter::enter(ctx, from, through);
             if s.find_by_name(PROMPT_PROCESS).is_none() {
                 let f = ProcessFn(run_prompt::<C>);
                 s.start(PROMPT_PROCESS, PROMPT_PRIORITY, 1, 1, Some(f), None, None);
@@ -2001,7 +2024,10 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
                 ctx.field().phase = 7;
                 return None;
             }
-            walk(ctx);
+            if !hunter::reeling(ctx) {
+                walk(ctx);
+            }
+            hunter::tick(ctx);
             if ctx.field().pad {
                 check_ground(ctx, s);
             }
@@ -2103,7 +2129,7 @@ fn place_player<C: ScriptProcessHost>(ctx: &mut C) {
     }
 }
 
-fn change_motion<C: ScriptProcessHost>(ctx: &mut C, change: MotionChange) {
+pub(crate) fn change_motion<C: ScriptProcessHost>(ctx: &mut C, change: MotionChange) {
     let Some((motion, blend)) = change else { return };
     let (scene, view) = ctx.scene_view();
     if let Some(u) = scene.player_unit() {
@@ -2697,8 +2723,9 @@ fn count_steps<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>) {
         }
     }
     ctx.field().search.last_age = moon.age;
-    // (Dante's chase, which forces a battle here once its flag is set, is not ported.)
-    random_encounter(ctx, s, walked);
+    if !hunter::catches(ctx, s) {
+        random_encounter(ctx, s, walked);
+    }
 }
 
 /// On the easiest difficulty, walking counts this much toward encounters.
@@ -2721,14 +2748,19 @@ fn random_encounter<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, wal
     ctx.scene().random = rng;
     let Some(rolled) = rolled else { return };
     log::info!("encounter {} of pack {pack}", rolled.encounter);
-    // The player stops, the field's scripts end, and the field leaves for the battle.
+    // The field leaves for the battle.
+    stop_for_battle(ctx, s);
+    ctx.field().battle = Some(battle::Call { pack, encounter: rolled.packed() });
+}
+
+/// A battle begins: the player stops and the field's scripts end.
+pub(crate) fn stop_for_battle<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>) {
     script_control(ctx, false);
     for id in std::mem::take(&mut ctx.field().scripts) {
         if s.exists(id) {
             s.kill(ctx, id, 0);
         }
     }
-    ctx.field().battle = Some(battle::Call { pack, encounter: rolled.packed() });
 }
 
 /// The sound of a battle starting.

@@ -23,6 +23,8 @@ const NAMES: u32 = 0x40;
 /// Faces the camera passes through, and those it only makes transparent.
 const CAMERA_FREE: u32 = 0xA01;
 const CAMERA_FADES: u32 = 0x400;
+/// Sight is blocked this far beyond a face's edges too.
+const SIGHT_REACH: f32 = 70.0;
 /// How far from faces a body stays: floors and the others.
 const FLOOR_REACH: f32 = 45.0;
 const REACH: f32 = 60.0;
@@ -427,6 +429,23 @@ impl Collision {
             }
         }
         eye
+    }
+
+    /// Whether no face stands between two places (floors do not count, slopes do).
+    pub fn clear(&self, from: Vec3, to: Vec3) -> bool {
+        !self.faces.iter().any(|f| {
+            if (f.axis == 1 && f.attributes & SLOPE == 0)
+                || f.attributes & (CAMERA_FREE | CAMERA_FADES) != 0
+                || self.left_out(f)
+            {
+                return false;
+            }
+            let (a, b) = (f.plane.height(from), f.plane.height(to));
+            (a < 0.0) != (b < 0.0) && {
+                let on = along(from, sub(to, from), a.abs() / (a.abs() + b.abs()));
+                f.reach(on, SIGHT_REACH, SIGHT_REACH).is_some()
+            }
+        })
     }
 
     /// The height of the plane of face `i` at (x, z).

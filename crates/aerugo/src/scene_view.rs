@@ -830,7 +830,7 @@ impl SceneScreen {
         };
         let p = file.and_then(|(bundle, path)| {
             let mut assets = self.assets.borrow_mut();
-            let r = assets.find_file(&bundle, &path, "tga")?;
+            let r = ["tga", "png"].iter().find_map(|e| assets.find_file(&bundle, &path, e))?;
             let t = assets
                 .bundle(&bundle)
                 .and_then(|b| b.texture2d(r))

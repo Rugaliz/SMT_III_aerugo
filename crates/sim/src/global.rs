@@ -464,6 +464,11 @@ impl GlobalWork {
         }
     }
 
+    /// Set flag `n`, or clear it.
+    pub fn put_flag(&mut self, n: i32, on: bool) {
+        if on { self.set_flag(n) } else { self.clear_flag(n) }
+    }
+
     pub fn clear_flag(&mut self, n: i32) {
         let (word, bit) = flag_position(n);
         if let Some(w) = usize::try_from(word).ok().and_then(|w| self.event_flags.get_mut(w)) {

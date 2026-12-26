@@ -179,7 +179,7 @@ fn direction_of(eye: Vec3, target: Vec3) -> f32 {
 }
 
 /// The shorter way from `a` to `b` (degrees).
-fn turn_between(a: f32, b: f32) -> f32 {
+pub(crate) fn turn_between(a: f32, b: f32) -> f32 {
     let (a, b) = if a < 0.0 || b < 0.0 { (a + 360.0, b + 360.0) } else { (a, b) };
     let (mut a, mut b) = ((a as i32 % 360) as f32, (b as i32 % 360) as f32);
     if (a - b).abs() > 180.0 {
@@ -235,6 +235,11 @@ fn tilt_factor(t: f32) -> f32 {
 
 impl Walk {
     /// The collision walked against (people's walls come and go with their bits).
+    /// Whether nothing stands between two places (x and z) on the ground.
+    pub fn sees(&self, from: [f32; 2], to: [f32; 2]) -> bool {
+        self.collision.clear([from[0], 0.0, from[1]], [to[0], 0.0, to[1]])
+    }
+
     pub fn collision_mut(&mut self) -> &mut Collision {
         &mut self.collision
     }
