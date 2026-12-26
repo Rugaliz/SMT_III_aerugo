@@ -86,7 +86,7 @@ const VOLUME_GROUP: i32 = 3;
 /// Sound key group of the screen.
 const SOUND_KEY_GROUP: i32 = 1;
 
-/// Game state the original sets up around a new game; the port has none of it yet, so the host records these.
+/// Game state set up around a new game; done by the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GameStateOp {
     /// Build the new game's data.
@@ -436,7 +436,6 @@ fn select<C: ModeSelectHost>(ctx: &mut C) {
         return;
     }
     if ctx.mode_select().mode != 0 {
-        report_unported(ctx.mode_select(), "clearing the carried-over data");
         ctx.sound_fade_out(CARRY_OVER_BGM_FADE);
     }
     // (The original first picks a step by mode and fades out, then overwrites both on the same tick.)
@@ -453,13 +452,6 @@ fn select<C: ModeSelectHost>(ctx: &mut C) {
     ctx.mode_select().cnt = 0;
     ctx.sound_fade_out(BGM_FADE_OUT);
     ctx.fade().fade_out(0, 0, 0, FADE_OUT);
-}
-
-fn report_unported(m: &mut ModeSelect, what: &str) {
-    if !m.unported_reported {
-        m.unported_reported = true;
-        log::warn!("{what} is not ported yet");
-    }
 }
 
 /// Step 0xD: the title card, a white fade, then the opening event.

@@ -77,7 +77,34 @@ const TREASURE_HIGH: u32 = 0x100;
 const FLAGGED_TREASURES: std::ops::Range<u32> = 0xF0..0x100;
 const TREASURE_FLAGS_BASE: i32 = 0x610;
 
+/// What a finished game leaves to the next: the flags of the endings seen, of the full compendium and of the boss rush's
+/// battles (every other flag).
+const KEPT_FLAGS: [i32; 10] = [0x8A0, 0x8A1, 0x8A2, 0x8A3, 0x8A4, 0x8A5, 0x8A6, 0x8A7, 0x913, 0xA2];
+const RUSH_FLAGS: std::ops::Range<i32> = 0xA01..0xA30;
+
 impl GlobalWork {
+    /// Forget the game there was.
+    pub fn clear(&mut self, names: Names) {
+        *self = Self { names, battle_music: self.battle_music, ..Self::default() };
+    }
+
+    /// Begin a game. After a finished one, its endings, clears, time, compendium and boss rush records stay.
+    pub fn begin(&mut self, names: Names) {
+        let mut old = std::mem::take(self);
+        self.battle_music = old.battle_music;
+        self.names = names;
+        crate::party::new_game(self);
+        if !old.cleared {
+            return;
+        }
+        for f in KEPT_FLAGS.into_iter().chain(RUSH_FLAGS.step_by(2)).filter(|&f| old.flag(f)) {
+            self.set_flag(f);
+        }
+        (self.clears, self.play_time) = (old.clears, old.play_time);
+        self.compendium = std::mem::take(&mut old.compendium);
+        self.rush_records = old.rush_records;
+    }
+
     /// The byte and bit of treasure `n` (None past the bits).
     fn treasure_bit(&mut self, n: u32) -> Option<(&mut u8, u8)> {
         let (bits, n) = if n < TREASURE_HIGH {
@@ -486,6 +513,26 @@ impl GlobalWork {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finished_game_leaves_some_things_to_the_next() {
+        let mut g = GlobalWork { clears: 2, play_time: 99, macca: 5, ..GlobalWork::default() };
+        g.rush_records[3] = [7, 8];
+        for f in [0x8A3, 0xA2, 0xA2F, 0xA02, 0x100] {
+            g.set_flag(f);
+        }
+        g.items[15] = 3;
+        let mut next = g.clone();
+        next.cleared = true;
+        next.begin(Names::default());
+        assert!([0x8A3, 0xA2, 0xA2F].iter().all(|&f| next.flag(f)));
+        assert!(![0xA02, 0x100].iter().any(|&f| next.flag(f)));
+        assert_eq!((next.clears, next.play_time, next.macca, next.items[15]), (2, 99, 0, 0));
+        assert_eq!((next.rush_records[3], next.cleared), ([7, 8], false));
+        g.begin(Names::default());
+        assert!(!g.flag(0x8A3));
+        assert_eq!((g.clears, g.play_time, g.rush_records[3]), (0, 0, [0, 0]));
+    }
 
     #[test]
     fn strong_diggers_are_done_sooner() {

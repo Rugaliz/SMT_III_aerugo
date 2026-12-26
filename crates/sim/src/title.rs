@@ -730,6 +730,62 @@ fn menu_pad_input<C: TitleHost>(ctx: &mut C) {
     }
 }
 
+/// Cursor movement where a finished game chooses its story: without the first entry and the one of the suspended game.
+fn story_pad_input<C: TitleHost>(ctx: &mut C) {
+    let (dlc2, dlc9) = (ctx.dlc2_installed(), ctx.dlc9_installed());
+    let korean = (ctx.language_group() == GROUP_KOREAN, ctx.title().use_lang_cnt == LANGUAGE_ID_KOREAN);
+    let all = dlc9 && korean.0 == korean.1;
+    for (button, up) in [(PAD_UP, true), (PAD_DOWN, false)] {
+        if !ctx.pad_repeat(button) {
+            continue;
+        }
+        ctx.play_se(SE_CURSOR);
+        let t = ctx.title();
+        t.pos = story_entry(t.pos, up, dlc2, all);
+        t.title_main_cursor = 0;
+    }
+}
+
+/// The entry after `pos`; `all`: the ninth content set's story can be chosen.
+fn story_entry(pos: i32, up: bool, dlc2: bool, all: bool) -> i32 {
+    let mut pos = if up { pos - 1 } else { pos + 1 };
+    if up {
+        if pos < 1 {
+            pos = POS_EXIT;
+        } else if pos == POS_CONTINUE {
+            pos = 3;
+        }
+    } else if pos == POS_CONTINUE {
+        pos = POS_CONFIG;
+    } else if pos > POS_EXIT {
+        pos = 1;
+    }
+    match (all, dlc2, pos) {
+        (true, false, 3) => {
+            if up {
+                2
+            } else {
+                POS_CONFIG
+            }
+        }
+        (false, true, 2) => {
+            if up {
+                1
+            } else {
+                3
+            }
+        }
+        (false, false, 2 | 3) => {
+            if up {
+                1
+            } else {
+                POS_CONFIG
+            }
+        }
+        _ => pos,
+    }
+}
+
 /// The menu entrance (steps 0x23 and 0x16): draw, show the group, count up while the backdrop fades.
 fn menu_in<C: TitleHost>(ctx: &mut C, park_title: bool) {
     ctx.title().menu_cnt += 1;
@@ -1179,7 +1235,7 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
             if ctx.title().title2_flag == 0 {
                 menu_pad_input(ctx);
             } else {
-                report_unported(ctx.title(), "the second menu mode's cursor");
+                story_pad_input(ctx);
             }
             draw_menu(ctx);
             if ctx.pad_trigger(PAD_CANCEL) {
@@ -1385,6 +1441,27 @@ mod tests {
         crate::fade::start_draw_process(&mut s);
         start(&mut ctx, &mut s, false, None);
         (ctx, s)
+    }
+
+    #[test]
+    fn stories_go_round() {
+        let round = |up, dlc2, all| {
+            let mut at = 1;
+            let mut seen = Vec::new();
+            for _ in 0..8 {
+                at = story_entry(at, up, dlc2, all);
+                seen.push(at);
+                if at == 1 {
+                    break;
+                }
+            }
+            seen
+        };
+        assert_eq!(round(false, true, true), [2, 3, 5, 6, 7, 8, 9, 1]);
+        assert_eq!(round(true, true, true), [9, 8, 7, 6, 5, 3, 2, 1]);
+        assert_eq!(round(false, true, false), [3, 5, 6, 7, 8, 9, 1]);
+        assert_eq!(round(true, false, false), [9, 8, 7, 6, 5, 1]);
+        assert_eq!(round(false, false, true), [2, 5, 6, 7, 8, 9, 1]);
     }
 
     #[test]

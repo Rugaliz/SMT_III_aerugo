@@ -5,6 +5,7 @@ use std::rc::Rc;
 use crate::event::EventHost;
 use crate::field;
 use crate::global::GlobalWork;
+use crate::mode_select;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::save::{ENDINGS, Header, Place, SLOTS, SaveFile, Slot};
 use crate::sequence::{self, CallData, SequenceHooks};
@@ -29,6 +30,9 @@ const LAST_ENDING: (i32, i32) = (0x126, 0x8A6);
 const OTHER_GUEST: i32 = 0xE80;
 /// The title comes back with its menu.
 const TITLE_MENU: i32 = 2;
+/// The title's choice of story for a finished game, and choosing the difficulty for one.
+const TITLE_STORIES: i32 = 3;
+const OVER_AGAIN: i32 = 1;
 
 const PROCESS: &str = "LoadGame";
 const PRIORITY: u32 = 0x2B0A;
@@ -361,7 +365,13 @@ fn end<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
         return 0;
     }
     if l.chosen_header().is_some_and(|h| h.cleared) {
-        log::warn!("starting over after finishing the game is not ported");
+        // Over again: with downloadable stories the title asks which, else the difficulty is next.
+        let (to, mode) = if ctx.dlc2_installed() || ctx.dlc9_installed() {
+            (title::SEQUENCE, TITLE_STORIES)
+        } else {
+            (mode_select::SEQUENCE, OVER_AGAIN)
+        };
+        sequence::call(s, to, Some(Rc::new(mode) as CallData), 4, false);
         return 0;
     }
     ctx.global().set_flag(FLAG_LOADED);

@@ -4,7 +4,7 @@ use aerugo_sim::config::{self, Config, ConfigHost, ConfigView};
 use aerugo_sim::credits::{self, Credits, CreditsHost, CreditsView};
 use aerugo_sim::event::{self, EventHost, EventState};
 use aerugo_sim::field::{self, FieldHost, FieldState, FieldView};
-use aerugo_sim::global::{GlobalHost, GlobalWork, Moon};
+use aerugo_sim::global::{GlobalHost, GlobalWork};
 use aerugo_sim::input::{self, Check, Keyboard, PadState};
 use aerugo_sim::load_game::{self, LoadGame, LoadHost, LoadView};
 use aerugo_sim::message::{
@@ -15,7 +15,6 @@ use aerugo_sim::mode_select::{self, GameStateOp, ModeSelect, ModeSelectHost, Mod
 use aerugo_sim::movie::{MovieBackend, MovieHost, MovieManager};
 use aerugo_sim::name_entry::{NameEntry, NameEntryHost, NameEntryView};
 use aerugo_sim::names::{NameKind, Names};
-use aerugo_sim::party;
 use aerugo_sim::save::{Place, SaveFile, Slot};
 use aerugo_sim::scene::{SceneHost, SceneState, SceneView};
 use aerugo_sim::script_process::ScriptProcessHost;
@@ -258,6 +257,11 @@ impl Game {
         {
             log::error!("settings: {e:#}");
         }
+    }
+
+    /// The names a game begins with.
+    fn new_names(&self) -> Names {
+        Names::new(self.language as usize, &|id| self.messages.text(id))
     }
 
     /// The game as it is, as a slot.
@@ -1079,18 +1083,19 @@ impl ModeSelectHost for Game {
             }
             GameStateOp::FieldNext { step, event } => self.field.next = (step, event),
             GameStateOp::CreateGameData => {
-                // A new game's moon stands still, hidden and new; the rest of the game's data is not made yet.
-                self.global.moon = Moon::default();
-                log::info!("game state is not ported yet: {op:?} (except the moon)");
+                let names = self.new_names();
+                self.global.clear(names);
             }
             GameStateOp::SetConfigBit { bit: DIFFICULTY_NUMBER, value } => {
                 self.settings.set_difficulty(value)
             }
             GameStateOp::InitUserWork => {
-                // The party; the rest of the player's work is not made yet.
-                party::new_game(&mut self.global);
-                log::info!("game state is not ported yet: {op:?} (except the party)");
+                let names = self.new_names();
+                self.global.begin(names);
+                self.loaded_slot = None;
+                self.field.reset();
             }
+            GameStateOp::MarkNewFile => self.global.cleared = true,
             op => log::info!("game state is not ported yet: {op:?}"),
         }
     }

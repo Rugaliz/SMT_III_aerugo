@@ -830,11 +830,18 @@ pub fn fix_camera<C: ScriptProcessHost>(ctx: &mut C, id: i32) {
     ctx.scene().follow = Some(view);
 }
 
+impl FieldState {
+    /// Another game begins.
+    pub fn reset(&mut self) {
+        let (loaded, search, look_record, talk) =
+            (self.loaded, self.search, self.look_record, self.talk.entering());
+        *self = Self { loaded, search, look_record, talk, ..Self::default() };
+    }
+}
+
 /// Begin at a terminal, in a game that was loaded.
 pub fn call_terminal<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, small: bool, terminal: i32) {
-    let f = ctx.field();
-    let (loaded, search, look_record, talk) = (f.loaded, f.search, f.look_record, f.talk.entering());
-    *f = FieldState { loaded, search, look_record, talk, ..FieldState::default() };
+    ctx.field().reset();
     let Some(field) = ctx.terminal(small, terminal).map(|t| t.0).filter(|&f| f != 0) else {
         return log::error!("no field has terminal {terminal} (small: {small})");
     };
