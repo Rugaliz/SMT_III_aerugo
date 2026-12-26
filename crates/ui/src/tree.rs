@@ -607,6 +607,13 @@ impl UiTree {
         t.size_delta = size;
     }
 
+    /// Ask for at least this width in a row.
+    pub fn set_min_width(&mut self, id: NodeId, width: f32) {
+        if let Some(e) = &mut self.node_mut(id).layout_element {
+            e.min[0] = width;
+        }
+    }
+
     pub(crate) fn set_property(&mut self, id: NodeId, p: Property, v: f32) {
         let node = self.node_mut(id);
         match p {

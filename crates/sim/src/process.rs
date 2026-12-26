@@ -9,6 +9,7 @@
 //! The list operations follow the game's exactly, including the order in which a process that ends or
 //! kills other processes during a tick affects who else runs in that tick.
 
+use crate::guide::GuideOp;
 use std::any::Any;
 
 /// Handle to a process. Handles stay valid after the process ends; queries then report it as not running.
@@ -37,6 +38,8 @@ pub trait ProcessHost {
     /// Called before each process runs: `true` if the process may see the player's input, `false` if
     /// it must see a neutral pad.
     fn process_input(&mut self, enabled: bool);
+    /// The button hints.
+    fn guide(&mut self, _: GuideOp) {}
 }
 
 /// List state, stored in the low four bits of the flags.

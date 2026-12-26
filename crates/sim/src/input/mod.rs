@@ -181,6 +181,11 @@ impl PadState {
     }
 
     /// Port design: the gamepad answers each kind of check from its state byte (see the input notes).
+    /// Whether any button is held.
+    pub fn any(&self) -> bool {
+        (0..BUTTONS as u32).any(|id| self.check(id, Check::Press) != 0)
+    }
+
     fn check(&self, id: u32, check: Check) -> u8 {
         Self::answer(self.map.get(id as usize).copied().unwrap_or(0), check)
     }

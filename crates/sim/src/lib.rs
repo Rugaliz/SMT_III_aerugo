@@ -58,6 +58,7 @@ pub mod fusion;
 mod fusion_tables;
 pub mod global;
 pub mod ground;
+pub mod guide;
 pub mod hunter;
 pub mod input;
 mod item_tables;

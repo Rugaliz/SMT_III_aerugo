@@ -5,6 +5,7 @@ use std::rc::Rc;
 use crate::event::EventHost;
 use crate::field;
 use crate::global::GlobalWork;
+use crate::guide::GuideOp;
 use crate::mode_select;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::save::{ENDINGS, Header, Place, SLOTS, SaveFile, Slot};
@@ -542,6 +543,7 @@ fn fade_away<C: LoadHost>(ctx: &mut C) {
 
 /// The screen goes away.
 fn leave<C: LoadHost>(ctx: &mut C) {
+    ctx.guide(GuideOp::Off);
     ctx.notice(NoticeOp::End);
     ctx.load_view().unload();
     for (_, name) in TABLES {
@@ -561,6 +563,8 @@ fn first<C: LoadHost>(ctx: &mut C) {
     ctx.load_view().load(suspended);
     let l = ctx.load_game();
     (l.info, l.step) = (Info::Checking, Step::Check);
+    let name = if suspended { "CNT01" } else { "SAV01" };
+    ctx.guide(GuideOp::Show { name, context: 0 });
 }
 
 /// Ask, with the cursor on answer `cursor`; the questions about the ending hide the list.

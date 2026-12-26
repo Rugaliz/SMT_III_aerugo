@@ -5,6 +5,7 @@ use aerugo_sim::credits::{self, Credits, CreditsHost, CreditsView};
 use aerugo_sim::event::{self, EventHost, EventState};
 use aerugo_sim::field::{self, FieldHost, FieldState, FieldView};
 use aerugo_sim::global::{GlobalHost, GlobalWork};
+use aerugo_sim::guide::{Guide, GuideOp};
 use aerugo_sim::input::{self, Check, Keyboard, PadState};
 use aerugo_sim::load_game::{self, LoadGame, LoadHost, LoadView};
 use aerugo_sim::message::{
@@ -115,6 +116,9 @@ pub struct Game {
     pub credits: Credits,
     pub config: Config,
     pub settings: Settings,
+    /// The button hints, and whether a gamepad was used last.
+    guide: Guide,
+    pad_used: bool,
     /// Where the settings are kept.
     pub settings_path: Option<PathBuf>,
     /// The screens and the sizes each can have.
@@ -203,6 +207,8 @@ impl Game {
             credits: Credits::default(),
             config: Config::default(),
             settings: Settings::new(english),
+            guide: Guide::default(),
+            pad_used: false,
             settings_path: None,
             displays: Vec::new(),
             exit_requested: false,
@@ -259,6 +265,33 @@ impl Game {
         }
     }
 
+    /// The button hints follow the player and the device used.
+    fn update_guide(&mut self) {
+        let moves = |id| {
+            input::pad_check(
+                Some(&self.pad),
+                &self.settings,
+                &self.keyboard,
+                &self.keys,
+                (id, 0),
+                Check::Press,
+            )
+        };
+        let now = self.global.play_time;
+        if self.field.pad && (4..8).any(moves) {
+            self.guide.ask(GuideOp::Moved, now);
+        }
+        self.guide.tick(now, self.field.pad);
+        if self.pad.any() {
+            self.pad_used = true;
+        } else if input::Keys::any_key(&self.keys) {
+            self.pad_used = false;
+        }
+        let messages = &self.messages;
+        let keys = &self.settings.kept[settings::KEYBOARD];
+        self.screens.show_guide(&self.guide, keys, self.pad_used, &|id| messages.text(id));
+    }
+
     /// The names a game begins with.
     fn new_names(&self) -> Names {
         Names::new(self.language as usize, &|id| self.messages.text(id))
@@ -307,6 +340,8 @@ impl Game {
         self.wrap_text = self.screens.wrap_text();
         message::start_processes(s);
         self.rng.seed(BOOT_SEED);
+        let names = self.new_names();
+        self.global.begin(names);
         sequence::init(s);
         field::start_moon(self, s);
         // Development: start with a battle (`AERUGO_BATTLE=<encounter>`). With a place or a slot to start from, the
@@ -363,11 +398,15 @@ impl ProcessHost for Game {
     fn process_input(&mut self, enabled: bool) {
         self.input_enabled = enabled;
     }
+    fn guide(&mut self, op: GuideOp) {
+        self.guide.ask(op, self.global.play_time);
+    }
 }
 
 impl KernelHost for Game {
     fn tick_end(&mut self) {
         self.global.play_time = self.global.play_time.saturating_add(1);
+        self.update_guide();
         // The message windows' own fades (once per frame in the original; the port runs them after each tick).
         self.message_manager.update_windows(&mut self.screens);
         // The sound system's fades likewise.
@@ -629,14 +668,19 @@ impl MessageHost for Game {
             measure: &measure,
         };
         let mut sounds = Vec::new();
+        let mut guide = None;
         let mut env = MessageEnv {
             view: &mut self.screens,
             text: &text,
             language: self.language as usize,
             sounds: &mut sounds,
+            guide: &mut guide,
             voices: &mut Voices { sounds: &mut self.sounds, backend: &mut self.game_sound },
         };
         let r = f(&mut self.message_manager, &mut env);
+        if let Some(op) = guide {
+            self.guide.ask(op, self.global.play_time);
+        }
         for id in sounds {
             self.play_se(id);
         }

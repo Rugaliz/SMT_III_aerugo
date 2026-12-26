@@ -61,20 +61,20 @@ const ANSWER_TEXTS: [&str; 2] = [
     "ChoiceKernel/talk01_choice/choice_answer02/answer01TM",
 ];
 
-const KEY_PICTURES: &str = "Assets/AssetBundle/AssetData/dds3data/UI/tex/buttonUI01_keyboard.png";
-const PAD_PICTURES: &str = "Assets/AssetBundle/AssetData/dds3data/UI/tex/buttonUI01_ja.png";
+pub(crate) const KEY_PICTURES: &str = "Assets/AssetBundle/AssetData/dds3data/UI/tex/buttonUI01_keyboard.png";
+pub(crate) const PAD_PICTURES: &str = "Assets/AssetBundle/AssetData/dds3data/UI/tex/buttonUI01_ja.png";
 /// Port design: which controller's pictures are shown.
-const CONTROLLER: &str = "xboxone";
+pub(crate) const CONTROLLER: &str = "xboxone";
 /// Keys drawn with a picture of their own.
-const KEYS_DRAWN: [(&str, &str); 5] = [
+pub(crate) const KEYS_DRAWN: [(&str, &str); 5] = [
     ("Space", "buttonUI01_keyboard_space"),
     ("LeftShift", "buttonUI01_keyboard_shift_l"),
     ("RightShift", "buttonUI01_keyboard_shift_r"),
     ("BackSpace", "buttonUI01_keyboard_bs"),
     ("Enter", "buttonUI01_keyboard_enter"),
 ];
-const KEY_SHORT: &str = "buttonUI01_keyboard_1";
-const KEY_LONG: &str = "buttonUI01_keyboard_2";
+pub(crate) const KEY_SHORT: &str = "buttonUI01_keyboard_1";
+pub(crate) const KEY_LONG: &str = "buttonUI01_keyboard_2";
 const PAD_DRAWN: [(i32, &str); 24] = [
     (1, "buttonguide_4_u"),
     (2, "buttonguide_4_d"),
@@ -127,7 +127,7 @@ impl TitleScreens {
         self.ui.find(self.config.as_ref()?.root, path)
     }
 
-    fn pictures(&self, bundle: &str, path: &str) -> Vec<Sprite> {
+    pub(crate) fn pictures(&self, bundle: &str, path: &str) -> Vec<Sprite> {
         let mut assets = self.assets.borrow_mut();
         let found = assets.bundle(bundle).and_then(|ar| load_sprites(ar, bundle, path));
         found.inspect_err(|e| log::error!("{path}: {e:#}")).unwrap_or_default()

@@ -7,6 +7,7 @@
 
 use crate::fade::FadeHost;
 use crate::global::GlobalHost;
+use crate::guide::GuideOp;
 use crate::input::Check;
 use crate::name_entry_tables::{COLUMNS, PANELS, ROWS, TITLES};
 use crate::names::{EMPTY, units};
@@ -597,6 +598,8 @@ fn start<C: NameEntryHost>(ctx: &mut C, s: &mut Scheduler<C>, who: i32, mode: i3
     let n = ctx.name_entry();
     n.entry = Some(entry);
     n.status = Status::Running;
+    ctx.guide(GuideOp::Show { name: "NAME01", context: 0 });
+    let n = ctx.name_entry();
     n.fade_level = if black { 0 } else { 0xFF };
     let c = n.fade_level;
     s.start("name", WAIT_PRIORITY, 1, 1, Some(ProcessFn(wait_process::<C>)), None, None);
@@ -792,6 +795,7 @@ fn update<C: NameEntryHost>(ctx: &mut C, e: &mut Entry) {
     }
     if e.confirm != Confirm::No {
         e.answers = Cursor::new(2);
+        ctx.guide(GuideOp::Show { name: "NAME04", context: 0 });
     }
 }
 
@@ -887,6 +891,7 @@ fn update_question<C: NameEntryHost>(ctx: &mut C, e: &mut Entry) {
                 e.confirm = Confirm::Accepted;
                 e.closing = Closing::Requested;
                 let c = n.fade_level;
+                ctx.guide(GuideOp::Off);
                 ctx.fade().fade_out(c, c, c, FADE_TICKS);
             }
             bit::OK | bit::CANCEL => {
@@ -899,6 +904,7 @@ fn update_question<C: NameEntryHost>(ctx: &mut C, e: &mut Entry) {
                 sc.question_ticks = 0;
                 sc.question = QuestionSetup::Wanted;
                 e.begin(false);
+                ctx.guide(GuideOp::Off);
             }
             bit::UP => e.answers.step(-1),
             bit::DOWN => e.answers.step(1),

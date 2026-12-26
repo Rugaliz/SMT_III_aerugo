@@ -6,6 +6,7 @@
 //! cancel button. The window opens before the first page and closes on request, timed by a hidden panel's
 //! alpha; what is visible is the talk window objects, which fade in and out by themselves.
 
+use crate::guide::GuideOp;
 use crate::lips::{LipEvent, Speech};
 use crate::message_text::{self, MessageText, TextContext, TextStart};
 use crate::names::NameKind;
@@ -313,6 +314,8 @@ pub struct MessageEnv<'a> {
     pub language: usize,
     /// Sound effects to play.
     pub sounds: &'a mut Vec<u32>,
+    /// Button hints to show or take away.
+    pub guide: &'a mut Option<GuideOp>,
     pub voices: &'a mut dyn MessageVoices,
 }
 
@@ -1425,7 +1428,8 @@ impl MessageManager {
                     t.set_color(QUESTION_COLOR);
                 }
                 i.stat = (i.stat & !0x20) | SELECT_SHOWN;
-                log::debug!("button guide is not ported yet");
+                let name = if i.select.cancel.is_some() { "EVENT02" } else { "EVENT01" };
+                *env.guide = Some(GuideOp::Show { name, context: 0 });
                 i.select.phase = 2;
             }
             2 => {
@@ -1454,6 +1458,7 @@ impl MessageManager {
                 i.select.select = k;
                 i.select.cancel = None;
                 i.stat = (i.stat & !0x10) | SELECT_CHOSEN;
+                *env.guide = Some(GuideOp::Off);
                 i.select.alpha = 0x80;
                 i.select.phase = 3;
             }

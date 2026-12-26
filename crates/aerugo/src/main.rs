@@ -7,7 +7,7 @@
 //!
 //! Without `--game` (or `AERUGO_GAME_DIR`) the game is looked for in the current folder, then in the program's. `AERUGO_CAPTURE=<tick>:<file.ppm>[,...]` saves
 //! the frame shown at each listed game tick as a PPM image. `AERUGO_KEYS=<tick>:<key>[,...]` presses a key (SDL
-//! scancode name, e.g. `Space`) for that one tick. `AERUGO_EXIT=<tick>` quits once that game tick is reached.
+//! scancode name, e.g. `Space`) for that one tick. `AERUGO_EXIT=<tick>` quits once that game tick is reached. `AERUGO_SPEED=<n>` runs the game `n` times as fast.
 
 mod assets;
 mod battle_view;
@@ -19,6 +19,7 @@ mod field_view;
 mod fixed_texts;
 mod game;
 mod game_sound;
+mod guide_view;
 mod input;
 mod level_view;
 mod load_view;
@@ -385,6 +386,7 @@ fn main() -> Result<()> {
     };
     let mut capture_path: Option<PathBuf> = None;
     let mut clock = FixedTimestep::new();
+    clock.speed = std::env::var("AERUGO_SPEED").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let started = Instant::now();
     let mut last_frame = started;
     let (mut frames, mut fps_t) = (0u32, Instant::now());

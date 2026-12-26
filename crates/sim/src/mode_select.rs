@@ -6,6 +6,7 @@
 
 use std::rc::Rc;
 
+use crate::guide::GuideOp;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::sequence::{self, CallData, SequenceHooks};
 use crate::title::{TitleHost, color_tag};
@@ -328,7 +329,8 @@ fn run<C: ModeSelectHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId) -> Op
             m.step += 1;
         }
         2 => {
-            // (The button guide is not ported.)
+            let over = ctx.mode_select().mode == 1 && !ctx.dlc2_installed();
+            ctx.guide(GuideOp::Show { name: if over { "MENU02" } else { "TITLE02" }, context: 0 });
             ctx.play_bgm(BGM);
             ctx.fade().fade_in(0, 0, 0, FADE_IN);
             let m = ctx.mode_select();
@@ -422,6 +424,7 @@ fn select<C: ModeSelectHost>(ctx: &mut C) {
                 ctx.game_state(GameStateOp::MarkNewFile);
             }
             ctx.mode_select().step = 0x16;
+            ctx.guide(GuideOp::Off);
             ctx.fade().fade_out(0, 0, 0, FADE_OUT);
             ctx.sound_fade_out(BGM_FADE_OUT);
             ctx.play_se(SE_CANCEL);
@@ -444,6 +447,7 @@ fn select<C: ModeSelectHost>(ctx: &mut C) {
     ctx.game_state(GameStateOp::SetConfigBit { bit: CONFIG_DIFFICULTY, value: selected });
     ctx.game_state(GameStateOp::ConfigToBackup);
     ctx.title().title2_pos_flag = false;
+    ctx.guide(GuideOp::Off);
     let m = ctx.mode_select();
     m.choice = 0;
     m.end = false;

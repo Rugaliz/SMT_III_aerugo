@@ -21,6 +21,7 @@ use crate::field_music::{self, Special};
 use crate::fountain;
 use crate::global::{MOON_MOVES, MOON_SHOWN};
 use crate::ground::{self, Area, Touch};
+use crate::guide::{self, GuideOp};
 use crate::hunter::{self, Hunter};
 use crate::input::Check;
 use crate::lift::{self, Ride, RideEnd, Sway};
@@ -1939,6 +1940,7 @@ pub fn suspend<C: EventHost>(ctx: &mut C) -> bool {
 }
 
 fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
+    ctx.guide(GuideOp::Off);
     camp::close(ctx, s);
     if std::mem::take(&mut ctx.field().camp) == CampState::Open {
         ctx.set_scene_aside(false);
@@ -2662,6 +2664,9 @@ const MOON_SLIDE: f32 = -250.0;
 
 /// The panels and the moon after entering a field: names read, the panel in, the moon shown.
 fn init_panels<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>) {
+    if let Some(name) = guide::of_field(ctx.field().field) {
+        ctx.guide(GuideOp::Idle(name));
+    }
     let field = ctx.field().field;
     let (places, areas) = ctx.name_lengths(field % NAME_BANKS);
     let f = ctx.field();

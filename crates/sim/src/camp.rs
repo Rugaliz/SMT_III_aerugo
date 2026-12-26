@@ -13,6 +13,7 @@ use crate::config::{self, Cursor};
 use crate::event::EventHost;
 use crate::field::{self, VARIABLE_DEMON, VARIABLE_ITEM, VARIABLE_NICKNAME, VARIABLE_SKILL, variable_text};
 use crate::global::Unit;
+use crate::guide::GuideOp;
 use crate::input::Check;
 use crate::level_rules::{self, HERO, SUMMONED};
 use crate::level_up::{CURSE, LevelScreen, StatusScreen};
@@ -378,6 +379,7 @@ pub fn is_open<C>(s: &Scheduler<C>) -> bool {
 pub fn close<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) {
     if is_open(s) {
         s.kill_by_name(ctx, PROCESS, 1);
+        ctx.guide(GuideOp::Off);
         ctx.field_view().show_camp(None);
     }
 }
@@ -446,6 +448,11 @@ pub(crate) fn unit_name<C: EventHost>(ctx: &mut C, u: &Unit) -> String {
 fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<ProcessFn<C>> {
     let mut w = s.data_mut(id)?.downcast_mut::<Camp>()?.clone();
     w.tick(ctx, s);
+    if !w.busy
+        && let Some(name) = w.guide()
+    {
+        ctx.guide(GuideOp::Show { name, context: 0 });
+    }
     w.answer = None;
     let now = ctx.with_messages(|m, env| w.notice.update(m, env));
     if w.busy && now.is_some() {
@@ -454,6 +461,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
         ctx.with_messages(|m, env| w.notice.close(m, env));
     }
     if w.step == Step::Over {
+        ctx.guide(GuideOp::Off);
         ctx.with_messages(|m, env| w.notice.end(m, env));
         ctx.field_view().show_camp(None);
         s.request_end(id);
@@ -487,6 +495,22 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
 }
 
 impl Camp {
+    /// The button hints of where it stands (none: those there were stay).
+    fn guide(&self) -> Option<&'static str> {
+        Some(match self.step {
+            Step::Root | Step::System => "CMP01",
+            Step::ItemRoot => "ITM01",
+            Step::Items => "ITM02",
+            Step::SkillUser => "SKL01",
+            Step::Skills => "SKL02",
+            Step::Party => "PARTY01",
+            Step::PartyUnit => ["PARTY02", "PARTY03", "PARTY04"].get(self.party_root.at).copied()?,
+            Step::Magatama => "MAG01",
+            Step::Stats => "STS01",
+            _ => return None,
+        })
+    }
+
     fn say<C: EventHost>(&mut self, ctx: &mut C, n: i32) {
         ctx.with_messages(|m, env| self.notice.start(n, m, env));
         self.busy = true;

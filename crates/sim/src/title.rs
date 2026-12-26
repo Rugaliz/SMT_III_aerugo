@@ -8,6 +8,7 @@
 use crate::config;
 use crate::credits;
 use crate::fade::FadeHost;
+use crate::guide::GuideOp;
 use crate::movie::{self, MovieHost};
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use std::rc::Rc;
@@ -1231,7 +1232,7 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
         0x16 => menu_in(ctx, false),
         0x13 => {
             move_play_check(ctx, s);
-            // (The button guide is not ported.)
+            ctx.guide(GuideOp::Show { name: "TITLE01", context: 0 });
             if ctx.title().title2_flag == 0 {
                 menu_pad_input(ctx);
             } else {
@@ -1241,6 +1242,7 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
             if ctx.pad_trigger(PAD_CANCEL) {
                 ctx.play_se(SE_CANCEL);
                 ctx.fade().fade_out(0, 0, 0, CANCEL_FADE);
+                ctx.guide(GuideOp::Off);
                 let t = ctx.title();
                 t.cnt = 0;
                 t.step = 0x1A;
@@ -1272,6 +1274,7 @@ fn run<C: TitleHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
                     v.set_menu_shown(false);
                 }
             }
+            ctx.guide(GuideOp::Off);
             ctx.play_se(SE_DECIDE);
             next(ctx.title());
         }

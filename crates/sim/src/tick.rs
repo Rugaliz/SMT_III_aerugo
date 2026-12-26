@@ -22,6 +22,8 @@ pub struct FixedTimestep {
     acc: u128,
     last: Instant,
     pub total_ticks: u64,
+    /// Times faster than real time (development).
+    pub speed: u32,
 }
 
 /// What to do this frame.
@@ -41,7 +43,7 @@ impl Default for FixedTimestep {
 
 impl FixedTimestep {
     pub fn new() -> Self {
-        Self { acc: 0, last: Instant::now(), total_ticks: 0 }
+        Self { acc: 0, last: Instant::now(), total_ticks: 0, speed: 1 }
     }
 
     /// Account for the real time since the previous call.
@@ -49,7 +51,7 @@ impl FixedTimestep {
         let now = Instant::now();
         let dt = now - self.last;
         self.last = now;
-        self.add_nanos(dt.as_nanos())
+        self.add_nanos(dt.as_nanos() * u128::from(self.speed))
     }
 
     fn add_nanos(&mut self, nanos: u128) -> Steps {

@@ -135,6 +135,8 @@ pub struct TitleScreens {
     pub(crate) location: Option<NodeId>,
     pub(crate) location_shown: bool,
     pub(crate) moon: Option<NodeId>,
+    /// The button hints.
+    pub(crate) guide: Option<crate::guide_view::GuideNodes>,
     /// The scripts' pictures, by number.
     pub(crate) pictures: Vec<NodeId>,
     /// Per picture: the number of images in its file, and its depth once placed.
@@ -176,6 +178,7 @@ impl TitleScreens {
             location: None,
             location_shown: false,
             moon: None,
+            guide: None,
             pictures: Vec::new(),
             picture_images: Vec::new(),
             place_title: None,
@@ -203,6 +206,14 @@ impl TitleScreens {
     fn mode_node(&self, n: i32, f: impl Fn(&Modes) -> &[Option<NodeId>]) -> Option<NodeId> {
         let i = usize::try_from(n).ok()?.checked_sub(1)?;
         self.modes.as_ref().and_then(|m| f(m).get(i).copied().flatten())
+    }
+
+    /// Put a copy of a prefab under node `parent`.
+    pub(crate) fn instantiate_at(&mut self, parent: NodeId, bundle: &str, dir: &str, name: &str) {
+        match self.assets.borrow_mut().prefab(bundle, dir, name) {
+            Ok(p) => drop(self.ui.instantiate(&p, parent)),
+            Err(e) => log::error!("{bundle}/{dir}/{name}: {e:#}"),
+        }
     }
 
     pub(crate) fn instantiate(&mut self, bundle: &str, dir: &str, name: &str) -> Option<NodeId> {
