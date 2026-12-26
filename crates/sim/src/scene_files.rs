@@ -277,6 +277,8 @@ pub struct FieldObjects {
     /// The collision objects' faces, and the objects' names (then those of models without any).
     pub collision: Vec<Vec<FieldFace>>,
     pub collision_names: Vec<String>,
+    /// The model each collision object moves with (empty: none).
+    pub collision_models: Vec<String>,
     /// Treasure boxes: the number of their point and their treasure number.
     pub boxes: Vec<(usize, u32)>,
     /// People: the number of their point, their kind and the script procedure talking to them starts.
@@ -468,6 +470,14 @@ impl FieldObjects {
                     TABLE_COLLISION => {
                         out.collision.push(Self::faces(d, r)?);
                         out.collision_names.push(Self::placement(d, r)?.name);
+                        // One link at most: how many, its kind, and the name.
+                        let link = u32_at(d, r + 0x18)? as usize;
+                        let model = if link == 0 || u32_at(d, link)? == 0 {
+                            String::new()
+                        } else {
+                            name_at(d, u32_at(d, link + 8)? as usize)?
+                        };
+                        out.collision_models.push(model);
                     }
                     TABLE_CAMERAS => {
                         let fovy = f32_at(d, u32_at(d, r + 0x20)? as usize)?;

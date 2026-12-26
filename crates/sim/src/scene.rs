@@ -1214,6 +1214,11 @@ impl SceneState {
         p.pos.at(p.last_frame())
     }
 
+    /// The parts of the field that were moved, and how far.
+    pub fn parts_moved(&self) -> Vec<(String, [f32; 3])> {
+        self.parts.iter().map(|(n, p)| (n.clone(), p.now)).collect()
+    }
+
     /// A part of the field stands `at` (a hundred to one of the models' units, y down).
     pub fn place_part(&mut self, name: &str, at: [f32; 3]) {
         match self.parts.get_mut(name) {

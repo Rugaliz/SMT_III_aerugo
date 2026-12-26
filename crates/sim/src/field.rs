@@ -2298,6 +2298,13 @@ fn walk<C: ScriptProcessHost>(ctx: &mut C) {
         return move_mark(ctx);
     }
     place_player(ctx);
+    let parts = ctx.scene().parts_moved();
+    let by = ctx.field().walk.carry(|name| parts.iter().find(|p| p.0 == name).map(|p| p.1));
+    if by != [0.0; 3]
+        && let Some(u) = ctx.scene().player_unit()
+    {
+        u.place.pos = std::array::from_fn(|k| u.place.pos[k] + by[k]);
+    }
     if !ctx.field().pad {
         return;
     }
@@ -2554,7 +2561,11 @@ fn enter<C: EventHost>(ctx: &mut C) {
     // A new area: nobody is talked to and its camera is the door's.
     f.talk = f.talk.entering();
     let scene = ctx.scene();
-    let mut collision = Collision::of_pieces(scene.collision(), &scene.objects().collision_names);
+    let mut collision = Collision::of_pieces(
+        scene.collision(),
+        &scene.objects().collision_names,
+        &scene.objects().collision_models,
+    );
     for (at, half, height, block) in walls {
         collision.add_prism(at, half, height, block);
     }

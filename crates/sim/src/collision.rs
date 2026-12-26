@@ -50,6 +50,10 @@ fn dot(a: Vec3, b: Vec3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+fn add(a: Vec3, b: Vec3) -> Vec3 {
+    std::array::from_fn(|i| a[i] + b[i])
+}
+
 fn sub(a: Vec3, b: Vec3) -> Vec3 {
     std::array::from_fn(|i| a[i] - b[i])
 }
@@ -98,6 +102,8 @@ pub struct Face {
     person: i32,
     /// The area's piece it belongs to (scripts switch their walls off).
     piece: Option<i32>,
+    /// Which of the models that move it belongs to.
+    mover: Option<usize>,
 }
 
 impl Face {
@@ -156,6 +162,7 @@ impl Face {
             max: [bound(0, f32::max), bound(1, f32::max)],
             person: 0,
             piece: None,
+            mover: None,
             corners: c.clone(),
         }
     }
@@ -230,6 +237,13 @@ fn name(n: u32) -> Option<u8> {
 }
 
 impl Body {
+    /// Something it stands on took it along.
+    pub fn carry(&mut self, by: Vec3) {
+        for (o, b) in self.old.iter_mut().zip(by) {
+            *o += b;
+        }
+    }
+
     /// What an area face it is on tells it. Whether the face was one that names something.
     fn read_names(&mut self, f: &Face) -> bool {
         let a = f.attributes;
@@ -260,11 +274,15 @@ pub struct Collision {
     pub hidden_people: Vec<i32>,
     /// Likewise the pieces of the area.
     pub off_pieces: Vec<i32>,
+    /// The models walls move with, and how far each is from its place.
+    movers: Vec<(String, Vec3)>,
 }
 
 /// The faces of the walls set around a person or box: corners (by index of the eight) and their attributes.
 const PRISM_FACES: [[usize; 4]; 4] = [[0, 1, 5, 4], [1, 3, 7, 5], [3, 2, 6, 7], [2, 0, 4, 6]];
 const PRISM_ATTRIBUTES: u32 = 0x80;
+/// Faces that carry those on them along.
+const CARRIES: u32 = 0x80;
 
 impl Collision {
     pub fn new(objects: &[Vec<FieldFace>]) -> Self {
@@ -275,16 +293,22 @@ impl Collision {
                 faces.extend(all.iter().filter(|f| f.group() == Some(g)).cloned());
             }
         }
-        Self { faces, hidden_people: Vec::new(), off_pieces: Vec::new() }
+        Self { faces, ..Self::default() }
     }
 
-    /// The walls of objects of these names, each a piece by the number in its name.
-    pub fn of_pieces(objects: &[Vec<FieldFace>], names: &[String]) -> Self {
+    /// The walls of objects of these names, each a piece by the number in its name, and the models they move with.
+    pub fn of_pieces(objects: &[Vec<FieldFace>], names: &[String], models: &[String]) -> Self {
         let mut all = Self::default();
         for (i, o) in objects.iter().enumerate() {
             let piece = names.get(i).map(|n| block_of(n));
-            all.faces
-                .extend(Self::new(std::slice::from_ref(o)).faces.into_iter().map(|f| Face { piece, ..f }));
+            let mover = models.get(i).filter(|m| !m.is_empty()).map(|m| {
+                all.movers.iter().position(|(n, _)| n == m).unwrap_or_else(|| {
+                    all.movers.push((m.clone(), [0.0; 3]));
+                    all.movers.len() - 1
+                })
+            });
+            let own = Self::new(std::slice::from_ref(o)).faces;
+            all.faces.extend(own.into_iter().map(|f| Face { piece, mover, ..f }));
         }
         all
     }
@@ -310,6 +334,38 @@ impl Collision {
         for g in 0..5 {
             self.faces.extend(faces.iter().filter(|f| f.group() == Some(g)).cloned());
         }
+    }
+
+    /// Put the models that move walls where `at` says they are (none: in place).
+    pub fn move_pieces(&mut self, at: impl Fn(&str) -> Option<Vec3>) {
+        for (name, offset) in &mut self.movers {
+            *offset = at(name).unwrap_or_default();
+        }
+    }
+
+    /// How far a face is from its place.
+    fn offset(&self, f: &Face) -> Vec3 {
+        f.mover.map_or([0.0; 3], |m| self.movers[m].1)
+    }
+
+    /// The model that carries someone at `to` (the feet), and how far it is from its place.
+    pub fn carrier(&self, to: Vec3) -> Option<(usize, Vec3)> {
+        let pos = [to[0], to[1] - BODY_HEIGHT, to[2]];
+        let on = |f: &&Face| {
+            let at = sub(pos, self.offset(f));
+            f.attributes & CARRIES != 0
+                && !self.left_out(f)
+                && f.plane.height(at).abs() < FLOOR_REACH
+                && f.reach(at, FLOOR_REACH, FLOOR_REACH).is_some()
+        };
+        // The last such face counts, whether it moves or not.
+        let m = self.faces.iter().rfind(on)?.mover?;
+        Some((m, self.movers[m].1))
+    }
+
+    /// How far model `mover` is from its place.
+    pub fn carried_to(&self, mover: usize) -> Vec3 {
+        self.movers.get(mover).map_or([0.0; 3], |m| m.1)
     }
 
     fn switched_off(&self, f: &Face) -> bool {
@@ -340,13 +396,15 @@ impl Collision {
                 if (f.axis == last) != pass || self.left_out(f) {
                     continue;
                 }
-                let height = f.plane.height(pos);
+                let shift = self.offset(f);
+                let at = sub(pos, shift);
+                let height = f.plane.height(at);
                 let solid = f.attributes & AREAS == 0;
                 let reach = if f.axis == 1 { FLOOR_REACH } else { REACH };
                 if height.abs() >= reach {
                     continue;
                 }
-                let Some(mut near) = f.reach(pos, reach, reach) else { continue };
+                let Some(mut near) = f.reach(at, reach, reach) else { continue };
                 if !solid {
                     let a = f.attributes;
                     if !body.read_names(f)
@@ -358,7 +416,7 @@ impl Collision {
                     continue;
                 }
                 let n = f.plane.normal;
-                let on = along(pos, n, -height);
+                let on = add(along(at, n, -height), shift);
                 if n[1] < FLOOR_NORMAL {
                     body.floor = Some(i);
                     if standing && height.abs() > near {
@@ -437,14 +495,15 @@ impl Collision {
             if f.attributes & CAMERA_FREE != 0 || self.switched_off(f) {
                 continue;
             }
-            let (from, to) = (f.plane.height(eye), f.plane.height(at));
+            let shift = self.offset(f);
+            let (from, to) = (f.plane.height(sub(eye, shift)), f.plane.height(sub(at, shift)));
             if (from < 0.0) == (to < 0.0) {
                 continue;
             }
             let whole = from.abs() + to.abs();
             let way = sub(at, eye);
             let on = along(eye, way, from.abs() / whole);
-            let Some(near) = f.reach(on, CAMERA_REACH, CAMERA_REACH) else { continue };
+            let Some(near) = f.reach(sub(on, shift), CAMERA_REACH, CAMERA_REACH) else { continue };
             if f.attributes & CAMERA_FADES == 0 {
                 eye = along(eye, way, (from.abs() + near) / whole);
             }
@@ -461,6 +520,8 @@ impl Collision {
             {
                 return false;
             }
+            let shift = self.offset(f);
+            let (from, to) = (sub(from, shift), sub(to, shift));
             let (a, b) = (f.plane.height(from), f.plane.height(to));
             (a < 0.0) != (b < 0.0) && {
                 let on = along(from, sub(to, from), a.abs() / (a.abs() + b.abs()));
@@ -486,13 +547,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_moving_floor_carries() {
+        let corners =
+            vec![[-200.0, 0.0, -200.0], [200.0, 0.0, -200.0], [200.0, 0.0, 200.0], [-200.0, 0.0, 200.0]];
+        let mut floor = FieldFace { corners, attributes: CARRIES, ..FieldFace::default() };
+        if Face::new(&floor).plane.normal[1] > 0.0 {
+            floor.corners.reverse();
+        }
+        let mut c = Collision::of_pieces(&[vec![floor]], &["01all_d01".into()], &["md_01all_d01".into()]);
+        assert_eq!(c.carrier([0.0, 10.0, 0.0]), Some((0, [0.0; 3])));
+        c.move_pieces(|_| Some([0.0, -300.0, 0.0]));
+        assert_eq!(c.carrier([0.0, 10.0, 0.0]), None);
+        assert_eq!(c.carrier([0.0, -290.0, 0.0]), Some((0, [0.0, -300.0, 0.0])));
+        let mut body = Body { old: [50.0, -345.0, 0.0], ..Body::default() };
+        let to = c.check(&mut body, [0.0, -290.0, 0.0]).unwrap();
+        assert!((to[1] + 346.0).abs() < 0.01, "{to:?}");
+    }
+
+    #[test]
     fn a_switched_off_piece_lets_through() {
         let at = |x: f32, y: f32| [x, y, 100.0];
         let corners = vec![at(-200.0, -300.0), at(200.0, -300.0), at(200.0, 0.0), at(-200.0, 0.0)];
         let wall = vec![FieldFace { corners, ..FieldFace::default() }];
-        let mut c = Collision::of_pieces(&[wall], &["atari_hoji_01".into()]);
+        let mut c = Collision::of_pieces(&[wall], &["atari_hoji_01".into()], &["md_hoji_01".into()]);
         let sees = |c: &Collision| c.clear([0.0, -100.0, 0.0], [0.0, -100.0, 200.0]);
         assert!(!sees(&c));
+        c.move_pieces(|n| (n == "md_hoji_01").then_some([0.0, 400.0, 0.0]));
+        assert!(sees(&c));
+        c.move_pieces(|_| None);
         c.off_pieces = vec![2];
         assert!(!sees(&c));
         c.off_pieces = vec![1];

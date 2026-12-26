@@ -123,6 +123,8 @@ pub type MotionChange = Option<(i32, f32)>;
 /// Walking.
 #[derive(Clone, Debug, Default)]
 pub struct Walk {
+    /// The moving model the player stands on, and how far it was from its place.
+    carrier: Option<(usize, Vec3)>,
     collision: Collision,
     body: Body,
     pub pos: Vec3,
@@ -290,6 +292,23 @@ impl Walk {
     /// Put the player somewhere, as scripts do.
     pub fn place(&mut self, pos: Vec3, heading: f32) {
         (self.pos, self.shown, self.heading) = (pos, pos, heading);
+    }
+
+    /// Walls move with their models, and what the player stands on carries them. How far it did.
+    pub fn carry(&mut self, at: impl Fn(&str) -> Option<Vec3>) -> Vec3 {
+        self.collision.move_pieces(at);
+        let mut by = [0.0; 3];
+        if let Some((mover, was)) = self.carrier {
+            let now = self.collision.carried_to(mover);
+            by = [now[0] - was[0], now[1] - was[1], now[2] - was[2]];
+            self.pos = std::array::from_fn(|k| self.pos[k] + by[k]);
+            self.shown = std::array::from_fn(|k| self.shown[k] + by[k]);
+            self.body.carry(by);
+        }
+        let mut p = self.pos;
+        p[1] += FALL;
+        self.carrier = self.collision.carrier(p);
+        by
     }
 
     /// Drop the player onto the ground.
