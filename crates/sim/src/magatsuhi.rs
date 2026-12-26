@@ -1,6 +1,7 @@
-//! Magatsuhi effects (of the spiral kind): parts circling the effect's point, rising and turning, each trailing a wavy
-//! line of glowing sprites behind it. A trail keeps its head's position and, for each older point, the step back to
-//! it; points a little behind the head sway sideways, and new points swell briefly.
+//! Magatsuhi effects: parts that trail a wavy line of glowing sprites behind them. Those of the spiral kind circle the
+//! effect's point, rising and turning; those of the cylinder kind circle it at their own height; and those strung
+//! between four points run along a curve from the first to the last. A trail keeps its head's position and, for each
+//! older point, the step back to it; points a little behind the head sway sideways, and new points swell briefly.
 
 use anyhow::{Result, ensure};
 
@@ -13,10 +14,20 @@ use crate::rng::Rng;
 
 /// The file's major kind and the spiral kind.
 const MAGATSUHI: u32 = 3;
+const STRUNG: u32 = 1;
+const CYLINDER: u32 = 2;
 const SPIRAL: u32 = 3;
-/// Where the settings start, and where the trails' settings follow them.
+/// Where the settings start, and where the trails' settings follow them, by kind.
 const SETTINGS: usize = 16;
-const TRAILS: usize = SETTINGS + 0x44;
+const TRAILS_STRUNG: usize = SETTINGS + 0x64;
+const TRAILS_CYLINDER: usize = SETTINGS + 0x40;
+const TRAILS_SPIRAL: usize = SETTINGS + 0x44;
+/// The points trails are strung between until a script or cut gives others, and how far about each they pass.
+const STRUNG_AT: [[f32; 3]; 4] = [[0.0; 3], [100.0, -200.0, 0.0], [100.0, -400.0, 0.0], [0.0, -600.0, 0.0]];
+const STRUNG_REACH: [f32; 4] = [100.0; 4];
+/// Started as if long under way, only every so many trails are there at once.
+const EVERY: usize = 3;
+const EVERY_STRUNG: usize = 4;
 const TURN: f32 = 6.283_185_5;
 const HALF_TURN: f32 = std::f32::consts::PI;
 /// A new point's swell: its phase steps by this each frame, its size up to this much more, easing back by this share.
@@ -50,6 +61,30 @@ struct Part {
     turn_s: f32,
     radius: f32,
     radius_s: f32,
+    /// Strung ones: the curve's points, how far along it is, and its step.
+    curve: [[f32; 3]; 4],
+    along: f32,
+    along_s: f32,
+}
+
+impl Part {
+    /// Its place on its curve; it goes a step on.
+    fn along_curve(&mut self) -> [f32; 3] {
+        let (t, u) = (self.along, 1.0 - self.along);
+        let k = [u * u * u, u * u * t * 3.0, t * t * u * 3.0, t * t * t];
+        self.along = (self.along + self.along_s).min(1.0);
+        std::array::from_fn(|i| (0..4).map(|n| k[n] * self.curve[n][i]).sum())
+    }
+}
+
+/// What the parts do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    Spiral,
+    /// At a height of their own, up to this.
+    Cylinder(f32),
+    /// Strung between points, passing up to so far from each.
+    Strung([[f32; 3]; 4], [f32; 4]),
 }
 
 /// One trail: its points (the head's position, then steps back), each point's size, where its head is and how many
@@ -89,9 +124,10 @@ impl Trail {
     }
 }
 
-/// A magatsuhi spiral effect: where it stands and its turn, its settings, parts and trails.
+/// A magatsuhi effect: where it stands and its turn, its settings, parts and trails.
 #[derive(Clone, Debug, PartialEq)]
-pub struct MagatsuhiSpiral {
+pub struct Magatsuhi {
+    way: Way,
     pos: [f32; 3],
     matrix: M4,
     repeat: bool,
@@ -110,16 +146,27 @@ pub struct MagatsuhiSpiral {
     trails: Vec<Trail>,
 }
 
-impl MagatsuhiSpiral {
-    /// A magatsuhi effect file (only the spiral kind is ported); its parts wait a random part of the timing.
+/// Whether an effect file is of this kind.
+pub fn is(d: &[u8]) -> bool {
+    u32_at(d, 0).is_ok_and(|k| k == MAGATSUHI)
+}
+
+impl Magatsuhi {
+    /// A magatsuhi effect file (the smoky kinds are not ported); its parts wait a random part of the timing.
     pub fn parse(d: &[u8], rng: &mut Rng) -> Result<Self> {
         let (major, minor) = (u32_at(d, 0)?, u32_at(d, 4)?);
         ensure!(major == MAGATSUHI, "not a magatsuhi effect");
-        ensure!(minor == SPIRAL, "magatsuhi effects of kind {minor} are not ported");
-        let s = SETTINGS;
+        let trails = match minor {
+            STRUNG => TRAILS_STRUNG,
+            CYLINDER => TRAILS_CYLINDER,
+            SPIRAL => TRAILS_SPIRAL,
+            _ => anyhow::bail!("magatsuhi effects of kind {minor} are not ported"),
+        };
+        // Four points come first in strung ones, else one.
+        let s = SETTINGS + if minor == STRUNG { 0x30 } else { 0 };
         let i = |o: usize| u32_at(d, s + o).map(|v| v as i32);
         let f = |o: usize| f32_at(d, s + o);
-        let t = |o: usize| u32_at(d, TRAILS + o);
+        let t = |o: usize| u32_at(d, trails + o);
         let (number, points) = (t(0)? as usize, t(4)? as usize);
         ensure!(points > SWAY_BEHIND, "magatsuhi trails of {points} points");
         // The trail colours step from the start colour to the end one along a trail.
@@ -129,19 +176,31 @@ impl MagatsuhiSpiral {
         let parts = (0..number)
             .map(|_| Part { frame: -((rng.next_u32() % timing as u32) as i32), ..Part::default() })
             .collect();
+        let (way, [turn, up, radius, radius_r]) = match minor {
+            STRUNG => (Way::Strung(STRUNG_AT, STRUNG_REACH), [[0.0; 2]; 4]),
+            CYLINDER => (
+                Way::Cylinder(f(0x2C)?),
+                [[f(0x24)?, f(0x28)?], [0.0; 2], [f(0x30)?, f(0x34)?], [f(0x38)?, f(0x3C)?]],
+            ),
+            _ => (
+                Way::Spiral,
+                [[f(0x24)?, f(0x28)?], [f(0x2C)?, f(0x30)?], [f(0x34)?, f(0x38)?], [f(0x3C)?, f(0x40)?]],
+            ),
+        };
         Ok(Self {
-            pos: [f(0)?, f(4)?, f(8)?],
+            way,
+            pos: if minor == STRUNG { [0.0; 3] } else { [f(0)?, f(4)?, f(8)?] },
             matrix: IDENTITY,
             repeat: d.get(s + 0x10).copied().unwrap_or(0) != 0,
-            life: i(0x14)?,
+            life: i(0x14)?.max(i32::from(minor == STRUNG)),
             timing,
             fade: [i(0x1C)?, i(0x20)?],
-            turn: [f(0x24)?, f(0x28)?],
-            up: [f(0x2C)?, f(0x30)?],
-            radius: [f(0x34)?, f(0x38)?],
-            radius_r: [f(0x3C)?, f(0x40)?],
-            scale: f32_at(d, TRAILS + 8)?,
-            sway_step: f32_at(d, TRAILS + 24)?,
+            turn,
+            up,
+            radius,
+            radius_r,
+            scale: f32_at(d, trails + 8)?,
+            sway_step: f32_at(d, trails + 24)?,
             abgr: GREY,
             colors,
             parts,
@@ -155,16 +214,99 @@ impl MagatsuhiSpiral {
         self.matrix = rotation(rot);
     }
 
-    /// Set part `n` going: its rise, turn, radius (moving to its end one over the life), its trail cleared and unseen.
-    fn start(&mut self, n: usize, rng: &mut Rng) {
+    /// Put it at `pos`, turned as it is.
+    pub fn put(&mut self, pos: [f32; 3]) {
+        self.pos = pos;
+    }
+
+    /// Its parts do not start again.
+    pub fn end_loop(&mut self) {
+        self.repeat = false;
+    }
+
+    /// String the trails between these points, passing so far about each (one left out stays as it was). Trails under
+    /// way keep their curves.
+    pub fn string(&mut self, at: [Option<([f32; 3], f32)>; 4]) {
+        if let Way::Strung(points, reach) = &mut self.way {
+            for (i, (p, r)) in at.into_iter().enumerate().filter_map(|(i, a)| Some((i, a?))) {
+                (points[i], reach[i]) = (p, r);
+            }
+        }
+    }
+
+    /// Go on as if long under way: some of the trails at once, each at a moment of its life by chance.
+    pub fn begin_under_way(&mut self, rng: &mut Rng, look: [f32; 3]) {
+        let strung = matches!(self.way, Way::Strung(..));
+        for n in (0..self.parts.len()).step_by(if strung { EVERY_STRUNG } else { EVERY }) {
+            self.start(n, look, rng);
+            let len = self.trails[n].points.len();
+            let frame = (rng.next_u32() % self.life.max(1) as u32) as i32;
+            let past = (frame as usize).saturating_sub(len) as f32;
+            let p = &mut self.parts[n];
+            p.frame = frame;
+            if strung {
+                p.along = past * p.along_s;
+                let from = p.along_curve();
+                p.along = frame as f32 * p.along_s;
+                let to = p.along_curve();
+                p.frame += 1;
+                // (A young trail has the points it lacks of its length, an old one all.)
+                let count = if frame as usize > len { len } else { len - frame as usize };
+                let mut k = 0.0;
+                for _ in 0..count {
+                    let pos = std::array::from_fn(|i| from[i] + (to[i] - from[i]) * k);
+                    self.add_point(n, pos, look, rng);
+                    k += 1.0 / count as f32;
+                }
+                continue;
+            }
+            p.up += past * p.up_s;
+            p.turn += past * p.turn_s;
+            p.radius += past * p.radius_s;
+            for _ in 0..(if past > 0.0 { len } else { len - frame as usize }) {
+                let pos = self.circle(n);
+                self.add_point(n, pos, look, rng);
+            }
+        }
+    }
+
+    /// Where circling part `n` is; it goes a step on.
+    fn circle(&mut self, n: usize) -> [f32; 3] {
         let p = &mut self.parts[n];
-        p.frame = 0;
-        p.up = 0.0;
-        p.up_s = spread(rng, self.up[1]) * self.up[0];
-        p.turn = rng.next_f32() * TURN;
-        p.turn_s = spread(rng, self.turn[1]) * self.turn[0];
-        p.radius = spread(rng, self.radius_r[0]) * self.radius[0];
-        p.radius_s = (spread(rng, self.radius_r[1]) * self.radius[1] - p.radius) / self.life as f32;
+        let at = apply(&self.matrix, [cos(p.turn) * p.radius, p.up, sin(p.turn) * p.radius, 0.0]);
+        p.up += p.up_s;
+        p.turn += p.turn_s;
+        p.radius += p.radius_s;
+        std::array::from_fn(|i| at[i] + self.pos[i])
+    }
+
+    /// Set part `n` going, its trail cleared and unseen: its height or rise, its turn and its radius (moving to its end
+    /// one over the life), or its curve (`look`: from the camera to what it looks at).
+    fn start(&mut self, n: usize, look: [f32; 3], rng: &mut Rng) {
+        let p = &mut self.parts[n];
+        *p = Part::default();
+        if let Way::Strung(points, reach) = self.way {
+            p.along_s = 1.0 / self.life as f32;
+            let mut aside = [0.0; 3];
+            for k in 0..4 {
+                let by = (rng.next_f32() - 0.5) * 2.0 * reach[k];
+                // Sideways as the camera sees the way to the next point (the last: as the one before it).
+                if k < 3 {
+                    let way = std::array::from_fn(|i| points[k][i] - points[k + 1][i]);
+                    aside = normalized_xyz(cross(way, look.map(|v| -v)));
+                }
+                p.curve[k] = std::array::from_fn(|i| points[k][i] + aside[i] * by);
+            }
+        } else {
+            match self.way {
+                Way::Cylinder(height) => p.up = -height * rng.next_f32(),
+                _ => p.up_s = spread(rng, self.up[1]) * self.up[0],
+            }
+            p.turn = rng.next_f32() * TURN;
+            p.turn_s = spread(rng, self.turn[1]) * self.turn[0];
+            p.radius = spread(rng, self.radius_r[0]) * self.radius[0];
+            p.radius_s = (spread(rng, self.radius_r[1]) * self.radius[1] - p.radius) / self.life as f32;
+        }
         let t = &mut self.trails[n];
         t.reset();
         t.color = 0;
@@ -217,15 +359,12 @@ impl MagatsuhiSpiral {
         for n in 0..self.parts.len() {
             let frame = self.parts[n].frame;
             if frame == 0 {
-                self.start(n, rng);
+                self.start(n, look, rng);
             } else if frame > 0 && frame <= life {
-                let p = self.parts[n];
-                let at = apply(&self.matrix, [cos(p.turn) * p.radius, p.up, sin(p.turn) * p.radius, 0.0]);
-                let pos: [f32; 3] = std::array::from_fn(|i| at[i] + self.pos[i]);
-                let p = &mut self.parts[n];
-                p.up += p.up_s;
-                p.turn += p.turn_s;
-                p.radius += p.radius_s;
+                let pos = match self.way {
+                    Way::Strung(..) => self.parts[n].along_curve(),
+                    _ => self.circle(n),
+                };
                 let v = if frame < fade_in {
                     frame as f32 / fade_in as f32
                 } else if life - frame <= fade_out {
@@ -272,5 +411,53 @@ impl MagatsuhiSpiral {
             sprites,
             frames: vec![SpriteFrame { half: [1.0, 1.0], ..SpriteFrame::default() }],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file of trails strung between points: 8 trails of 40 points, life 100, timing 10.
+    fn strung() -> Vec<u8> {
+        let mut d = vec![0; 0x100];
+        let mut put = |at: usize, v: u32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(0, MAGATSUHI);
+        put(4, STRUNG);
+        for (k, v) in [1, 100, 10, 10, 10].into_iter().enumerate() {
+            put(SETTINGS + 0x40 + 4 * k, v);
+        }
+        let trails = [8, 40, 1.5f32.to_bits(), 0x4b00_0055, 0x0073_0055, 2, 0.1f32.to_bits()];
+        for (k, v) in trails.into_iter().enumerate() {
+            put(TRAILS_STRUNG + 4 * k, v);
+        }
+        d
+    }
+
+    #[test]
+    fn strung_trails_run_from_the_first_ball_to_the_last() {
+        let mut rng = Rng::seeded(3);
+        let mut m = Magatsuhi::parse(&strung(), &mut rng).unwrap();
+        let at = [[0.0; 3], [0.0, -100.0, 0.0], [0.0, -200.0, 0.0], [0.0, -300.0, 0.0]];
+        m.string(at.map(|p| Some((p, 5.0))));
+        let (mut low, mut high) = (0.0f32, 0.0f32);
+        for _ in 0..150 {
+            m.draw(&mut rng, [0.0, 0.0, 1.0]);
+            for p in m.parts.iter().zip(&m.trails).filter(|(_, t)| t.count > 0).map(|(_, t)| t.points[t.head])
+            {
+                assert!(p[0].abs() <= 5.0 && p[2].abs() < 0.01, "{p:?}");
+                (low, high) = (low.min(p[1]), high.max(p[1]));
+            }
+        }
+        assert!(low < -290.0 && high <= 0.0, "{low} {high}");
+    }
+
+    #[test]
+    fn trails_under_way_are_there_at_once() {
+        let mut rng = Rng::seeded(3);
+        let mut m = Magatsuhi::parse(&strung(), &mut rng).unwrap();
+        m.begin_under_way(&mut rng, [0.0, 0.0, 1.0]);
+        let there: Vec<usize> = (0..8).filter(|&n| m.trails[n].count > 0).collect();
+        assert_eq!(there, [0, 4]);
     }
 }

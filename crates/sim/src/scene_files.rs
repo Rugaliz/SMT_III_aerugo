@@ -271,6 +271,8 @@ pub struct FieldObjects {
     pub cameras: Vec<FieldCamera>,
     pub paths: Vec<FieldPath>,
     pub points: Vec<Placement>,
+    /// Balls trails are strung between, with their radius (from the stage's model file).
+    pub balls: Vec<(Placement, f32)>,
     pub areas: Vec<GroundArea>,
     /// The collision objects' faces, and the objects' names.
     pub collision: Vec<Vec<FieldFace>>,
@@ -288,6 +290,8 @@ const TABLE_PATHS: u32 = 9;
 const TABLE_POINTS: u32 = 10;
 const TABLE_LIGHTS: u32 = 12;
 const TABLE_EFFECTS: u32 = 11;
+/// The kind of effect point that is a ball for magatsuhi trails.
+const EFFECT_BALL: u32 = 100;
 /// Where an area's four effect file names are, in its area data.
 const EFFECT_NAMES: usize = 8;
 const RECORD: usize = 0x24;
@@ -357,6 +361,26 @@ pub struct EffectPoint {
 pub struct AreaEffects {
     pub files: [Option<String>; 4],
     pub points: Vec<EffectPoint>,
+}
+
+/// The balls in a field's model file that magatsuhi trails are strung between, with their radius.
+pub fn parse_balls(d: &[u8]) -> Result<Vec<(Placement, f32)>> {
+    ensure!(d.get(4..8) == Some(b"FLD1"), "not a field model file");
+    let mut out = Vec::new();
+    let (tables, at) = (u32_at(d, 0x14)? as usize, u32_at(d, 0x18)? as usize);
+    for o in (0..tables).map(|t| at + 12 * t) {
+        if u32_at(d, o)? != TABLE_EFFECTS {
+            continue;
+        }
+        let (count, start) = (u32_at(d, o + 4)? as usize, u32_at(d, o + 8)? as usize);
+        for r in (0..count).map(|i| start + RECORD * i) {
+            let data = u32_at(d, r + 0x20)? as usize;
+            if u32_at(d, data + 4)? == EFFECT_BALL {
+                out.push((FieldObjects::placement(d, r)?, f32_at(d, data + 0xC)? * 0.5));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The effects of a field's model file.

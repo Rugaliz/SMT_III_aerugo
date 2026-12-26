@@ -8,7 +8,7 @@ use crate::effects::{Effect, EffectMesh, EffectModel, normalized_xyz};
 use crate::event_models::event_model;
 use crate::flash::FlashShape;
 use crate::lips::{LipEvent, Lips, Mouth, Speech, parse_times};
-use crate::magatsuhi::MagatsuhiSpiral;
+use crate::magatsuhi::Magatsuhi;
 use crate::particles::{FrameBillboard, ParticleEffect, SpriteBatch};
 use crate::quake::Quake;
 use crate::rings::PolygonRings;
@@ -346,6 +346,8 @@ enum Object {
     Unit(usize),
     /// A part of the field (a collision object).
     Part(usize),
+    /// A ball magatsuhi trails are strung between.
+    Ball(usize),
 }
 
 /// A value moving to a target over some ticks.
@@ -933,6 +935,8 @@ pub struct SceneState {
     effect_count: u32,
     /// Particle effects by number, the random numbers that time their particles, and their sprites this tick.
     particles: Vec<(i32, ParticleEffect)>,
+    /// Magatsuhi effects of scripts and cuts (numbered with the particles).
+    trails: Vec<(i32, Magatsuhi)>,
     /// Effect files scripts placed, and flash shapes the field placed (their numbers shared with the particle effects').
     script_effects: Vec<(i32, ScriptEffect)>,
     flashes: Vec<(i32, FlashShape)>,
@@ -2075,6 +2079,15 @@ impl SceneState {
             log::warn!("event {event} has no item {id} for particles");
             return 0;
         };
+        if crate::magatsuhi::is(d) {
+            return match Magatsuhi::parse(d, &mut self.effect_rng) {
+                Ok(m) => self.add_trails(m),
+                Err(e) => {
+                    log::warn!("particles {id} of event {event}: {e:#}");
+                    0
+                }
+            };
+        }
         match ParticleEffect::parse(d) {
             Ok(p) => {
                 self.particle_count += 1;
@@ -2085,6 +2098,47 @@ impl SceneState {
                 log::warn!("particles {id} of event {event}: {e:#}");
                 0
             }
+        }
+    }
+
+    /// Run a magatsuhi effect; returns its number.
+    pub fn add_trails(&mut self, m: Magatsuhi) -> i32 {
+        self.particle_count += 1;
+        self.trails.push((self.particle_count, m));
+        self.particle_count
+    }
+
+    /// String magatsuhi effect `n` between four balls, by their numbers.
+    pub fn string_trails(&mut self, n: i32, balls: [i32; 4]) {
+        let at = balls.map(|b| match self.object(b) {
+            Some(&Object::Ball(i)) => self.objects.balls.get(i).map(|(p, r)| (p.pos, *r)),
+            _ => None,
+        });
+        if at.contains(&None) {
+            log::warn!("effect {n}: not all of {balls:?} are balls to string it between");
+        }
+        // (Scripts give all four or none.)
+        if !at.contains(&None)
+            && let Some((_, m)) = self.trails.iter_mut().find(|(k, _)| *k == n)
+        {
+            m.string(at);
+        }
+    }
+
+    /// Likewise by the balls' names; one that is not there leaves its end as it was.
+    pub fn string_trails_by_name(&mut self, n: i32, balls: [Option<&str>; 4]) {
+        let find = |name: &str| self.objects.balls.iter().find(|(p, _)| p.name == name);
+        let at = balls.map(|b| b.and_then(find).map(|(p, r)| (p.pos, *r)));
+        if let Some((_, m)) = self.trails.iter_mut().find(|(k, _)| *k == n) {
+            m.string(at);
+        }
+    }
+
+    /// Magatsuhi effect `n` goes on as if long under way (others have nothing of the kind).
+    pub fn begin_under_way(&mut self, n: i32) {
+        let look = self.view_from().1;
+        if let Some((_, m)) = self.trails.iter_mut().find(|(k, _)| *k == n) {
+            m.begin_under_way(&mut self.effect_rng, look);
         }
     }
 
@@ -2103,6 +2157,9 @@ impl SceneState {
         let place = &self.objects.points[p];
         if let Some((_, e)) = self.particles.iter_mut().find(|(k, _)| *k == n) {
             e.place(place.pos, place.rot);
+        }
+        if let Some((_, m)) = self.trails.iter_mut().find(|(k, _)| *k == n) {
+            m.place(place.pos, place.rot);
         }
         if let Some((_, e)) = self.script_effects.iter_mut().find(|(k, _)| *k == n) {
             (e.centre, e.rot) = (place.pos, place.rot);
@@ -2189,6 +2246,9 @@ impl SceneState {
         if let Some((_, e)) = self.particles.iter_mut().find(|(k, _)| *k == n) {
             e.end_loop();
         }
+        if let Some((_, m)) = self.trails.iter_mut().find(|(k, _)| *k == n) {
+            m.end_loop();
+        }
     }
 
     /// Put effect `n` at `pos` (one that goes with an object: that far from it).
@@ -2205,6 +2265,12 @@ impl SceneState {
             match rot {
                 Some(r) => e.place(pos, r),
                 None => e.put(pos),
+            }
+        }
+        if let Some((_, m)) = self.trails.iter_mut().find(|(k, _)| *k == n) {
+            match rot {
+                Some(r) => m.place(pos, r),
+                None => m.put(pos),
             }
         }
         if let Some((_, e)) = self.script_effects.iter_mut().find(|(k, _)| *k == n) {
@@ -2274,6 +2340,7 @@ impl SceneState {
     /// Remove particle effect, script effect or flash shape `n`.
     pub fn remove_effect_object(&mut self, n: i32) {
         self.particles.retain(|(k, _)| *k != n);
+        self.trails.retain(|(k, _)| *k != n);
         self.flashes.retain(|(k, _)| *k != n);
         self.script_effects.retain(|(k, _)| *k != n);
         self.effect_links.retain(|l| l.0 != n);
@@ -2328,6 +2395,9 @@ impl SceneState {
         for (_, p) in &mut self.particles {
             let rngs = (&mut self.effect_rng, &mut self.particle_rng);
             self.sprite_batches.extend(p.draw(rngs, way, &mut self.effect_meshes));
+        }
+        for (_, m) in &mut self.trails {
+            self.sprite_batches.push(m.draw(&mut self.effect_rng, way));
         }
         for (_, f) in &mut self.flashes {
             self.effect_meshes.extend(f.draw(&mut self.effect_rng, way));
@@ -2417,7 +2487,7 @@ struct AreaPicture {
 pub enum AreaEffect {
     Particles(ParticleEffect),
     Rings(PolygonRings),
-    Magatsuhi(MagatsuhiSpiral),
+    Magatsuhi(Magatsuhi),
 }
 
 impl AreaEffect {
@@ -2757,6 +2827,7 @@ pub fn load_field<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, id: i32) {
         None => return log::error!("event {event} has no field objects"),
     };
     let lights = pack.items.iter().find(|i| i.kind == PACK_FIELD_MODEL).and_then(|i| pack.bytes(i));
+    let objects = with_balls(objects, lights.unwrap_or_default());
     let lights = match lights.map(parse_lights) {
         Some(Ok(l)) => l,
         Some(Err(e)) => return log::error!("field {id} of event {event}: {e:#}"),
@@ -2822,11 +2893,23 @@ pub fn load_stage<C: SceneHost + ?Sized>(
         Ok(o) => o,
         Err(e) => return log::error!("stage {prefab}: {e:#}"),
     };
+    let objects = with_balls(objects, lights);
     let lights = match parse_lights(lights) {
         Ok(l) => l,
         Err(e) => return log::error!("stage {prefab}: {e:#}"),
     };
     show_stage(ctx, event, objects, lights, field);
+}
+
+/// A stage's objects with the balls of its model file.
+fn with_balls(mut objects: FieldObjects, model: &[u8]) -> FieldObjects {
+    if !model.is_empty() {
+        match crate::scene_files::parse_balls(model) {
+            Ok(b) => objects.balls = b,
+            Err(e) => log::error!("the stage's balls: {e:#}"),
+        }
+    }
+    objects
 }
 
 fn show_stage<C: SceneHost + ?Sized>(
@@ -2866,6 +2949,9 @@ pub fn place_area<C: SceneHost + ?Sized>(ctx: &mut C, objects: FieldObjects, fie
     }
     for (i, p) in objects.points.iter().enumerate() {
         scene.add_object(&p.name, Object::Point(i));
+    }
+    for (i, (p, _)) in objects.balls.iter().enumerate() {
+        scene.add_object(&p.name, Object::Ball(i));
     }
     for (i, n) in objects.collision_names.iter().enumerate() {
         scene.add_object(n, Object::Part(i));
@@ -2907,6 +2993,7 @@ pub fn clear_field<C: SceneHost + ?Sized>(ctx: &mut C) {
     scene.effect_meshes.clear();
     scene.effect_models.clear();
     scene.particles.clear();
+    scene.trails.clear();
     scene.area_particles.clear();
     scene.area_pictures.clear();
     scene.flashes.clear();

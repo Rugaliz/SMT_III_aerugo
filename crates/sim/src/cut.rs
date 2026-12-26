@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use crate::cut_files::{CutBlur, CutDistortion, CutFilter, CutFog, CutKey, CutLight, CutScript, CutStage};
 use crate::effects::{self, Effect};
+use crate::magatsuhi::Magatsuhi;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::scene;
 use crate::screen_effects::Blend;
@@ -28,6 +29,9 @@ const BLUR: u16 = 13;
 const DISTORTION: u16 = 15;
 const FILTER: u16 = 16;
 const BED_EFFECT: u16 = 18;
+/// Magatsuhi trails, and those whose balls are looked at again each frame.
+const TRAILS: u16 = 20;
+const MOVING_TRAILS: u16 = 21;
 const MUSIC: u16 = 19;
 
 /// How a key decides the frames it acts on: from its length (or a frame in its data), always once its frame has
@@ -50,7 +54,9 @@ fn span(kind: u16) -> Span {
 }
 
 /// Kinds of keys the port acts on.
-const PORTED: [u16; 14] = [
+const PORTED: [u16; 16] = [
+    TRAILS,
+    MOVING_TRAILS,
     UNIT,
     CAMERA,
     SOUND,
@@ -114,6 +120,8 @@ struct Cut {
     unported: HashSet<u16>,
     /// Effects placed by keys (by key), and part kinds of effects not ported.
     placed: HashMap<usize, u32>,
+    /// Magatsuhi trails placed by keys (by key).
+    trails: HashMap<usize, i32>,
     unported_parts: HashSet<u32>,
 }
 
@@ -150,6 +158,7 @@ pub fn load<C: ScriptProcessHost>(
         hidden: HashSet::new(),
         unported: HashSet::new(),
         placed: HashMap::new(),
+        trails: HashMap::new(),
         unported_parts: HashSet::new(),
     };
     let priority = s.priority(parent);
@@ -346,6 +355,7 @@ fn act<C: ScriptProcessHost>(
         BLUR => blur(ctx, cut, f, next, now),
         DISTORTION => distortion(ctx, cut, f, next, now),
         BED_EFFECT => effect(ctx, cut, i, f, now),
+        TRAILS | MOVING_TRAILS => trails(ctx, cut, i, f, now),
         FILTER => filter(ctx, cut, f, next, now),
         FOG => fog(ctx, cut, f, next, now),
         SKY if at_frame => {
@@ -460,8 +470,50 @@ fn filter<C: ScriptProcessHost>(ctx: &mut C, cut: &Cut, f: &CutKey, next: Option
     effects.show_filter(Blend::from_filter_code(a.blend), color, color[3] >= FILTER_SHOWN);
 }
 
-/// The kind of effect file in a cut's effect table.
+/// The kinds of effect file in a cut's effect table: effects of parts, and trails strung between balls.
 const EFFECT_FILE: i32 = 1;
+const STRUNG_FILE: i32 = 3;
+
+/// Magatsuhi trails: placed at their key's frame between the four balls its second word names (as if long under way when
+/// its second byte says so), running out at the end of the key's length, gone at the frame in its second half.
+fn trails<C: ScriptProcessHost>(ctx: &mut C, cut: &mut Cut, i: usize, f: &CutKey, now: i32) {
+    let at_frame = i32::from(f.frame) == now;
+    if at_frame {
+        let Some(name) = cut.script.name(f.name.into()).map(str::to_owned) else { return };
+        let Some(&(_, kind, at)) = cut.stage.effects.iter().find(|e| e.0.eq_ignore_ascii_case(&name)) else {
+            log::warn!("cut effect {name} is not in the cut's effect table");
+            return;
+        };
+        let made = if kind == STRUNG_FILE {
+            Magatsuhi::parse(cut.stage.data.get(at..).unwrap_or_default(), ctx.scene().effect_rng())
+        } else {
+            Err(anyhow::anyhow!("trails of kind {kind} are not ported"))
+        };
+        match made {
+            Ok(m) => {
+                let n = ctx.scene().add_trails(m);
+                cut.trails.insert(i, n);
+            }
+            Err(e) => log::warn!("cut effect {name}: {e:#}"),
+        }
+    } else if f.half(1) > 0
+        && i32::from(f.half(1)) == now
+        && let Some(n) = cut.trails.remove(&i)
+    {
+        ctx.scene().remove_effect_object(n);
+    }
+    let Some(&n) = cut.trails.get(&i) else { return };
+    if at_frame || f.kind == MOVING_TRAILS {
+        let balls = [4, 5, 6, 7].map(|b| cut.script.name((f.data[b] as i8).into()));
+        ctx.scene().string_trails_by_name(n, balls);
+    }
+    if at_frame && f.data[1] != 0 {
+        ctx.scene().begin_under_way(n);
+    }
+    if f.length != 0 && i32::from(f.length) == now {
+        ctx.scene().end_effect_loop(n);
+    }
+}
 
 /// Place an effect at its key's frame (at a point named in its data, cut in its first byte), remove it at the frame in
 /// its first half if that is set.

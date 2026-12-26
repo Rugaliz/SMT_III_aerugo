@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use crate::blocks;
 use crate::field::{self, FieldHost};
 use crate::global::GlobalHost;
-use crate::magatsuhi::MagatsuhiSpiral;
+use crate::magatsuhi::Magatsuhi;
 use crate::particles::{FrameBillboard, ParticleEffect, Picture};
 use crate::rings::PolygonRings;
 use crate::scene::{AreaEffect, SceneHost};
@@ -153,7 +153,7 @@ pub fn place<C: FieldHost + SceneHost + GlobalHost>(
                     AreaEffect::Rings(r)
                 })
             } else {
-                MagatsuhiSpiral::parse(d, ctx.scene().effect_rng()).map(AreaEffect::Magatsuhi)
+                Magatsuhi::parse(d, ctx.scene().effect_rng()).map(AreaEffect::Magatsuhi)
             };
             match made {
                 Ok(e) => {

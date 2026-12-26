@@ -217,6 +217,9 @@ mod cmd {
     pub const STOP_PICTURE: u16 = 362;
     pub const RUSH_RECORD: u16 = 368;
     pub const PLACE_WINDOW: u16 = 279;
+    pub const TRAILS: u16 = 214;
+    pub const STRING_TRAILS: u16 = 216;
+    pub const UNDER_WAY: u16 = 227;
     pub const WINDOW_BACK: u16 = 280;
     pub const ENDING_SEEN: u16 = 405;
     pub const WAIT_VOICE: u16 = 411;
@@ -787,6 +790,23 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
             cmd::RUSH_RECORD => {
                 let (n, kind) = (work.int_arg(self, 0), work.int_arg(self, 1));
                 work.set_return(crate::battle_rewards::rush_record(self.ctx.global(), n, kind));
+                true
+            }
+            cmd::TRAILS => {
+                let (event, id) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                let n = self.ctx.scene().add_particles(event, id);
+                work.set_return(n);
+                true
+            }
+            cmd::STRING_TRAILS => {
+                let n = work.int_arg(self, 0);
+                let balls = std::array::from_fn(|i| work.int_arg(self, i + 1));
+                self.ctx.scene().string_trails(n, balls);
+                true
+            }
+            cmd::UNDER_WAY => {
+                let n = work.int_arg(self, 0);
+                self.ctx.scene().begin_under_way(n);
                 true
             }
             cmd::PLACE_WINDOW => {

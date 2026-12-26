@@ -74,7 +74,7 @@ fn magatsuhi_spirals_trail_red_sprites_round_their_point() {
         return;
     };
     let mut rng = Rng::seeded(1);
-    let mut m = aerugo_sim::magatsuhi::MagatsuhiSpiral::parse(&d, &mut rng).expect("a magatsuhi spiral");
+    let mut m = aerugo_sim::magatsuhi::Magatsuhi::parse(&d, &mut rng).expect("a magatsuhi spiral");
     m.place([0.0; 3], [0.0, 0.0, 0.0, 1.0]);
     let mut most = 0;
     for _ in 0..200 {
