@@ -33,14 +33,24 @@ impl Default for Blocks {
 }
 
 impl Blocks {
-    /// The areas of `field` (by its bank: the number past the hundreds), if it is kept.
+    /// The fields `field` (by its bank: the number past the hundreds) is kept with, and its place among them.
+    fn kept(&self, field: i32) -> Option<(&[[u32; AREAS]], usize)> {
+        let f = field % 100;
+        let (bank, first) = match f - FIRST_FIELD {
+            0..30 => (&self.main, FIRST_FIELD),
+            30..40 => (&self.high, HIGH_FIRST),
+            50 | 51 => (&self.extra, EXTRA_FIRST),
+            _ => return None,
+        };
+        Some((bank, usize::try_from(f - first).ok()?))
+    }
+
     fn areas(&mut self, field: i32) -> Option<&mut [u32; AREAS]> {
         let f = field % 100;
         let index = |first: i32| usize::try_from(f - first).ok();
         match f - FIRST_FIELD {
-            u if u < 0 => None,
-            u if u < 30 => index(FIRST_FIELD).and_then(|i| self.main.get_mut(i)),
-            u if u < 40 => index(HIGH_FIRST).and_then(|i| self.high.get_mut(i)),
+            0..30 => index(FIRST_FIELD).and_then(|i| self.main.get_mut(i)),
+            30..40 => index(HIGH_FIRST).and_then(|i| self.high.get_mut(i)),
             50 | 51 => index(EXTRA_FIRST).and_then(|i| self.extra.get_mut(i)),
             _ => None,
         }
@@ -84,10 +94,12 @@ impl AutoMap {
             .sum()
     }
 
-    pub fn get(&mut self, field: i32, area: i32, block: i32) -> bool {
+    pub fn get(&self, field: i32, area: i32, block: i32) -> bool {
         let n = (block as u32).wrapping_sub(1);
-        let set = if n < BLOCKS_PER_SET { &mut self.low } else { &mut self.high };
-        let w = set.areas(field).and_then(|a| usize::try_from(area - 1).ok().and_then(|i| a.get(i)).copied());
+        let set = if n < BLOCKS_PER_SET { &self.low } else { &self.high };
+        let w = set
+            .kept(field)
+            .and_then(|(bank, i)| usize::try_from(area - 1).ok().and_then(|a| bank.get(i)?.get(a)).copied());
         w.is_some_and(|w| w >> (n & (BLOCKS_PER_SET - 1)) & 1 != 0)
     }
 }

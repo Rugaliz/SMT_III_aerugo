@@ -282,6 +282,11 @@ impl Walk {
         }
     }
 
+    /// The camera's direction around the player.
+    pub fn camera(&self) -> f32 {
+        self.camera
+    }
+
     /// Put the player somewhere, as scripts do.
     pub fn place(&mut self, pos: Vec3, heading: f32) {
         (self.pos, self.shown, self.heading) = (pos, pos, heading);

@@ -1610,20 +1610,20 @@ impl SceneState {
         }
     }
 
-    /// Start a motion: `mode` 0 plays it once and then the waiting motion, 1 loops it.
     /// The motion a unit is in.
     pub fn motion_of(&self, unit: i32) -> i32 {
         self.units.iter().find(|u| u.id == unit).map_or(0, |u| u.motion)
     }
 
+    /// Start a motion: `mode` 0 plays it once and then the waiting motion, 1 loops it, 2 to 4 hold its end.
     pub fn start_motion(&mut self, unit: i32, motion: i32, before: i32, smooth: i32, mode: i32) {
-        if !(0..=3).contains(&mode) {
+        if !(0..=4).contains(&mode) {
             log::warn!("motion mode {mode} is not ported");
         }
         if let Some(u) = self.unit_mut(unit) {
             u.mode = match mode {
                 1 => MotionMode::Loop,
-                2 | 3 => MotionMode::Hold,
+                2..=4 => MotionMode::Hold,
                 _ => MotionMode::Single,
             };
             u.start = Some(MotionStart { motion, blend: before + smooth });
@@ -2965,7 +2965,7 @@ pub fn place_area<C: SceneHost + ?Sized>(ctx: &mut C, objects: FieldObjects, fie
         scene.add_object(n, Object::Part(i));
     }
     scene.cameras = objects.cameras.clone();
-    scene.part_moves = vec![None; objects.collision.len()];
+    scene.part_moves = vec![None; objects.collision_names.len()];
     scene.parts.clear();
     scene.moves = vec![None; objects.cameras.len()];
     scene.objects = objects;

@@ -71,6 +71,7 @@ pub mod lift;
 pub mod lips;
 pub mod load_game;
 pub mod magatsuhi;
+pub mod map_screen;
 pub mod mark_points;
 pub mod message;
 pub mod message_text;

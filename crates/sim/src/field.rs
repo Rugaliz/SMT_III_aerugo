@@ -25,6 +25,7 @@ use crate::guide::{self, GuideOp};
 use crate::hunter::{self, Hunter};
 use crate::input::Check;
 use crate::lift::{self, Ride, RideEnd, Sway};
+use crate::map_screen::{self, MapScreen};
 use crate::name_tags;
 use crate::names::NameKind;
 use crate::overview::Overview;
@@ -254,6 +255,10 @@ pub struct FieldState {
     /// The camp menu: the ticks before it opens, or that it is open; and the ticks before it can be asked for.
     camp: CampState,
     camp_wait: i32,
+    /// The map, opening or open.
+    map: MapState,
+    /// The automap block the player last stood on.
+    map_block: i32,
     /// What the facility the player is in and its scripts tell each other.
     pub facility: crate::terminal::Facility,
     pub panels: i32,
@@ -348,6 +353,8 @@ impl Default for FieldState {
             restore_heading: None,
             camp: CampState::Closed,
             camp_wait: 0,
+            map: MapState::Closed,
+            map_block: 0,
             facility: crate::terminal::Facility::default(),
             panels: 0,
             panel_in: 0.0,
@@ -406,6 +413,8 @@ struct Prompt {
 pub trait FieldView {
     /// Show the camp menu as it is this tick, or put it away.
     fn show_camp(&mut self, shown: Option<crate::camp::Shown>);
+    /// Show the map as it is this tick, or put it away.
+    fn show_map(&mut self, map: Option<&crate::map_screen::MapShown>);
     /// Show a terminal's interface as it is this tick, or put it away.
     fn show_terminal(&mut self, screen: Option<&crate::terminal::TerminalScreen>);
     /// Show a fountain's or shop's interface as it is this tick, or put it away.
@@ -459,6 +468,8 @@ pub trait FieldHost {
     fn text_language(&self) -> usize;
     /// The lengths of the names of a bank's places and areas, by number (0 when it has none).
     fn name_lengths(&mut self, bank: i32) -> (Vec<usize>, Vec<usize>);
+    /// The name of the field a bank is.
+    fn name_of_field(&self, bank: i32) -> String;
 }
 
 pub(crate) fn key(field: i32) -> String {
@@ -1846,6 +1857,84 @@ enum CampState {
     Open,
 }
 
+#[derive(Clone, Debug, Default)]
+enum MapState {
+    #[default]
+    Closed,
+    Opening(i32),
+    Open(Box<MapScreen>),
+}
+
+/// The map's button, and the field standing still while the map is open. Whether it does.
+fn map_button<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> bool {
+    match std::mem::take(&mut ctx.field().map) {
+        MapState::Closed => {
+            let f = ctx.field();
+            let free = f.phase == 6
+                && f.pad
+                // (The wait is counted down after this.)
+                && f.camp_wait <= 1
+                && f.battle.is_none()
+                && f.look.is_none()
+                && matches!(f.camp, CampState::Closed)
+                && map_screen::offered(f.field, f.area);
+            if !(free && ctx.name_pad(map_screen::MAP.0, map_screen::MAP.1, Check::Trigger)) {
+                return false;
+            }
+            script_control(ctx, false);
+            ctx.fade().fade_out(0, 0, 0, CAMP_DARK);
+            let f = ctx.field();
+            (f.map, f.camp_wait) = (MapState::Opening(CAMP_WAIT), CAMP_REST);
+        }
+        MapState::Opening(n) if n > 1 => ctx.field().map = MapState::Opening(n - 1),
+        MapState::Opening(_) => {
+            let f = ctx.field();
+            let at = map_screen::Whereabouts {
+                field: f.field,
+                area: f.area,
+                block: f.map_block,
+                pos: [f.walk.pos[0], f.walk.pos[2]],
+                heading: f.walk.heading,
+                camera: f.walk.camera(),
+            };
+            match map_screen::open(ctx, at) {
+                Some(m) => ctx.field().map = MapState::Open(Box::new(m)),
+                None => {
+                    close_map(ctx);
+                    return true;
+                }
+            }
+            ctx.field_view().hide_prompt();
+            ctx.field_view().show_location(None, [0, 0]);
+            ctx.field_view().show_moon(None);
+            ctx.set_scene_aside(true);
+            ctx.fade().fade_in_from_current(CAMP_DARK);
+        }
+        MapState::Open(mut m) => {
+            if sequence::next_sequence(s) == -1 && map_screen::tick(ctx, &mut m) {
+                ctx.field().map = MapState::Open(m);
+            } else {
+                ctx.set_scene_aside(false);
+                close_map(ctx);
+            }
+        }
+    }
+    true
+}
+
+/// Back to the field from the map.
+fn close_map<C: EventHost>(ctx: &mut C) {
+    ctx.field_view().show_map(None);
+    script_control(ctx, true);
+    ctx.fade().fade_out_from_current(0);
+    ctx.fade().fade_in_from_current(CAMP_BACK);
+    let f = ctx.field();
+    f.camp_wait = CAMP_REST;
+    if let Some(name) = guide::of_field(f.field) {
+        ctx.guide(GuideOp::Idle(name));
+    }
+}
+
 /// Opening the menu: its button (in its own context), the ticks the picture takes to go dark and those until it
 /// opens, those the button rests, and those the field takes to come back.
 const MENU: (u32, i32) = (0, 1);
@@ -1902,7 +1991,8 @@ fn camp_menu<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> bool {
 
 /// Whether the camp menu is open, or about to be.
 fn camp_holds<C: ScriptProcessHost>(ctx: &mut C) -> bool {
-    ctx.field().camp != CampState::Closed
+    let f = ctx.field();
+    f.camp != CampState::Closed || !matches!(f.map, MapState::Closed)
 }
 
 /// A spell cast from the menu: its wearing off is no longer to be told.
@@ -1942,6 +2032,10 @@ pub fn suspend<C: EventHost>(ctx: &mut C) -> bool {
 fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
     ctx.guide(GuideOp::Off);
     camp::close(ctx, s);
+    if matches!(std::mem::take(&mut ctx.field().map), MapState::Open(_)) {
+        ctx.field_view().show_map(None);
+        ctx.set_scene_aside(false);
+    }
     if std::mem::take(&mut ctx.field().camp) == CampState::Open {
         ctx.set_scene_aside(false);
     }
@@ -1980,7 +2074,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
     if sequence::next_sequence(s) != -1 {
         return None;
     }
-    if camp_menu(ctx, s) {
+    if map_button(ctx, s) || camp_menu(ctx, s) {
         return None;
     }
     ctx.scene().sky.breathe();
@@ -2192,6 +2286,9 @@ fn walk<C: ScriptProcessHost>(ctx: &mut C) {
     let blocks = w.blocks().to_vec();
     let (field, area) = (ctx.field().field, ctx.field().area);
     for b in blocks {
+        if b != 0 {
+            ctx.field().map_block = i32::from(b);
+        }
         automap::walked_onto(&mut ctx.global().automap, field, area, i32::from(b));
     }
     if let Some(u) = ctx.scene().player_unit() {
@@ -2322,7 +2419,7 @@ fn enter<C: EventHost>(ctx: &mut C) {
         }
     }
     let objects = file(ctx, field, &format!("{name}.f2")).map(|d| FieldObjects::parse(&d));
-    let objects = match objects {
+    let mut objects = match objects {
         Some(Ok(o)) => o,
         Some(Err(e)) => {
             log::error!("objects of area {name}: {e:#}");
@@ -2350,6 +2447,14 @@ fn enter<C: EventHost>(ctx: &mut C) {
         None => AreaEffects::default(),
     };
     let models = file(ctx, field, &format!("{name}.f1")).map(|d| field_files::area_models(&d));
+    if let Some(Ok(m)) = &models {
+        // Scripts move the area's models by name too, those with nothing to bump into as well.
+        for n in m.iter().filter(|n| !n.is_empty()) {
+            if !objects.collision_names.contains(n) {
+                objects.collision_names.push(n.clone());
+            }
+        }
+    }
     ctx.field().models = match models {
         Some(Ok(m)) => m.into_iter().map(AreaModel::new).collect(),
         Some(Err(e)) => {
@@ -2921,7 +3026,6 @@ fn address<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, _: ProcessId
     if camp_holds(ctx) {
         return None;
     }
-    // The map, the save screen and encounters, which also hide it, are not ported.
     if s.find_by_name(TITLE_PROCESS).is_some() {
         ctx.field_view().show_location(None, [0, 0]);
     } else if ctx.field().ride.is_none() {
@@ -3022,7 +3126,8 @@ const SKY_PROCESS: &str = "FieldSky";
 const SKY_PRIORITY: u32 = 11000;
 
 fn draw_sky<C: ScriptProcessHost>(ctx: &mut C, _: &mut Scheduler<C>, _: ProcessId) -> Option<ProcessFn<C>> {
-    if ctx.field().camp == CampState::Open {
+    let f = ctx.field();
+    if f.camp == CampState::Open || matches!(f.map, MapState::Open(_)) {
         return None;
     }
     // (Encounters, which stop it, are not ported.)

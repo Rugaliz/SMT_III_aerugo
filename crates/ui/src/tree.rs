@@ -196,6 +196,13 @@ impl Default for ImageMaterial {
     }
 }
 
+/// Three corners (in a node's own space) and what they are filled with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Triangle {
+    pub corners: [[f32; 2]; 3],
+    pub color: Color,
+}
+
 #[derive(Clone, Debug)]
 pub struct Node {
     pub name: String,
@@ -204,6 +211,8 @@ pub struct Node {
     pub children: Vec<NodeId>,
     pub transform: RectTransform,
     pub image: Option<Image>,
+    /// Triangles drawn on it, in order.
+    pub triangles: Vec<Triangle>,
     pub text: Option<Text>,
     pub animator: Option<AnimatorState>,
     pub clips: Option<ClipPlayer>,
@@ -269,6 +278,7 @@ impl UiTree {
             children: Vec::new(),
             transform: RectTransform::default(),
             image: None,
+            triangles: Vec::new(),
             text: None,
             animator: None,
             clips: None,
@@ -325,6 +335,7 @@ impl UiTree {
                 children: n.children.iter().map(|&c| NodeId(base + c as u32)).collect(),
                 transform: n.transform,
                 image,
+                triangles: Vec::new(),
                 text: n.text.clone(),
                 tex_switch: n.tex_switch.clone(),
                 language_position: n.language_position.clone(),
@@ -526,6 +537,20 @@ impl UiTree {
         let t = &mut self.node_mut(id).transform;
         t.local_position = p;
         t.anchored_position = [p[0] - reference[0], p[1] - reference[1]];
+    }
+
+    /// Turn the node about its pivot (degrees, against the clock) and size it.
+    pub fn set_turn(&mut self, id: NodeId, degrees: f32) {
+        let half = degrees.to_radians() * 0.5;
+        self.node_mut(id).transform.local_rotation = [0.0, 0.0, half.sin(), half.cos()];
+    }
+
+    pub fn set_local_scale(&mut self, id: NodeId, scale: f32) {
+        self.node_mut(id).transform.local_scale = [scale, scale, 1.0];
+    }
+
+    pub fn set_triangles(&mut self, id: NodeId, triangles: Vec<Triangle>) {
+        self.node_mut(id).triangles = triangles;
     }
 
     pub fn animator_enabled(&self, id: NodeId) -> bool {

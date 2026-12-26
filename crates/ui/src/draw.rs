@@ -124,6 +124,22 @@ impl UiTree {
                 }
             }
         }
+        for t in &n.triangles {
+            // The last corner twice: a quad of one triangle.
+            let [a, b, c] = t.corners.map(|[x, y]| {
+                let p = m.apply([x, y, 0.0]);
+                [p[0], p[1]]
+            });
+            let color = Color32::from(Color { a: t.color.a * alpha, ..t.color });
+            let quad = UiQuad {
+                texture: None,
+                pos: [a, b, c, c],
+                uv: [[0.0; 2]; 4],
+                color,
+                material: ImageMaterial::default(),
+            };
+            out.push((order, UiDraw::Quad(quad)));
+        }
         if let Some(t) = &n.text
             && t.enabled
             && !t.text.is_empty()

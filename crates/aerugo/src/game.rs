@@ -505,6 +505,10 @@ impl FieldHost for Game {
             param: int("_Param"),
         })
     }
+    fn name_of_field(&self, bank: i32) -> String {
+        let id = LoadHost::field_name(self, bank).unwrap_or_default();
+        if id.is_empty() { id } else { self.messages.text(&id) }
+    }
     fn name_lengths(&mut self, bank: i32) -> (Vec<usize>, Vec<usize>) {
         let names = self.assets.borrow_mut().object(TERMINALS_BUNDLE, FIELD_NAMES);
         let Some(names) = names.inspect_err(|e| log::error!("field names: {e:#}")).ok() else {

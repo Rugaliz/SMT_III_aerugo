@@ -406,19 +406,67 @@ fn only(b: &mut [Body], of: usize, kept: impl Fn(usize) -> bool) {
     }
 }
 
-/// Whether a boss's shots are its own: as the user, and as the first target (of the other side).
-fn own_shots(user: &Body, target: Option<&Body>) -> bool {
-    let of_user = matches!(
-        user.id,
-        0x100..=0x103 | 0x108 | 0x10D | 0x111 | 0x113..=0x116 | 0x11F | 0x120 | 0x123..=0x128 | 0x141 | 0x146..=0x148
-            | 0x156..=0x158 | 0x161
-    );
-    let of_target = |t: &Body| {
-        matches!(t.id, 0x102 | 0x103 | 0x108 | 0x10D | 0x11F | 0x123..=0x125 | 0x156..=0x158)
-            || t.id >= 0x100 && t.height() > 500.0
-    };
-    of_user || user.id >= 0x100 && user.height() > 500.0 || target.is_some_and(of_target)
+/// A boss whose shot at the start of a skill is its own.
+fn own_start(user: &Body, skill: usize) -> bool {
+    match user.id {
+        0x102 | 0x103 | 0x108 | 0x123..=0x125 => true,
+        0x158 => matches!(skill, 0x10E | 0x111),
+        // Everyone is put back in place first.
+        0x101 | 0x111 | 0x113 | 0x126..=0x128 => skill == 0x99,
+        _ => false,
+    }
 }
+
+/// A boss whose shot of a skill's effect is its own.
+fn own_skill(user: &Body, skill: usize) -> bool {
+    match user.id {
+        0x100 => FORNEUS_SKILLS.contains(&skill),
+        0x101 | 0x111 | 0x113 | 0x126..=0x128 => matches!(skill, 0x99 | 0xBF | 0xFC),
+        0x102 => skill == 0xAE,
+        0x103 | 0x124 => matches!(skill, 0xA9 | 0xAA | 0xEA),
+        0x108 => matches!(skill, 0xDB..=0xDD),
+        0x10D => skill == 0xE9,
+        0x115 => skill == 0x9B,
+        0x11F => matches!(skill, 0 | 0xA5 | 0xF2),
+        0x120 => skill == 0xC9,
+        0x123 => skill == 0xAB,
+        0x125 => matches!(skill, 0xAC | 0xF1 | 0xFE),
+        0x146..=0x148 => skill == 0,
+        0x156 => skill == 0xEB,
+        0x157 => skill == 0x103,
+        0x158 => skill == 0x111,
+        0x161 => skill == 0x9F,
+        _ => false,
+    }
+}
+
+/// Whether a shot `kind` with a boss and the other side is that boss's alone: as the user, and as the first target.
+fn own_across(user: &Body, target: &Body, kind: i32) -> bool {
+    let of_user = matches!(user.id, 0x102 | 0x103 | 0x108 | 0x11F | 0x123..=0x125 | 0x141 | 0x156..=0x158);
+    let of_target =
+        matches!(target.id, 0x102 | 0x103 | 0x108 | 0x10D | 0x11F | 0x123..=0x125 | 0x156..=0x158);
+    of_user && matches!(kind, 0 | 1) || of_target
+}
+
+/// A boss so tall that the shots it shares with the other side are another kind.
+fn tall_boss(f: &Body) -> bool {
+    f.id >= 0x100 && f.height() > 500.0
+}
+
+/// Targets that do not turn to a tall boss: big ones that keep their places.
+fn rooted(id: u16) -> bool {
+    matches!(id, 0x102 | 0x103 | 0x108 | 0x123..=0x125 | 0x146..=0x148 | 0x156..=0x158)
+}
+
+/// The first big demon's own skills, and the views it picks from: the point looked at and the way.
+const FORNEUS: u16 = 0x100;
+const FORNEUS_SKILLS: [usize; 2] = [10, 0xF4];
+const FORNEUS_VIEWS: [(V, V); 4] = [
+    ([459.5, -122.1, 752.6], [-0.450_5, 0.0663, -0.8903]),
+    ([-238.1, -97.6, 757.9], [0.171_6, 0.0122, -0.9851]),
+    ([-2.9, -232.4, -1378.6], [0.0052, 0.0645, 0.9979]),
+    ([764.5, -706.7, 639.2], [-0.6054, 0.3837, -0.6973]),
+];
 
 /// Guests with shots of their own for these skills.
 fn guest_shots(user: &Body, skill: usize) -> bool {
@@ -816,7 +864,8 @@ impl Shots {
 
     fn attack_start(&mut self, b: &mut [Body], i: &Info) {
         let t = Self::first(b, i);
-        if own_shots(&b[i.user], Some(&b[t]).filter(|f| f.enemy != b[i.user].enemy)) {
+        let across = b[i.user].enemy != b[t].enemy;
+        if own_skill(&b[i.user], i.skill) {
             return self.stand_in(b, "a boss's own shot");
         }
         pop(b, true, false);
@@ -824,7 +873,6 @@ impl Shots {
             return;
         }
         self.near = 0;
-        let across = b[i.user].enemy != b[t].enemy;
         if b[i.user].enemy && across {
             // Two choices that come to nothing.
             let _ = (self.dice.next(), self.dice.next());
@@ -1063,7 +1111,7 @@ impl Shots {
     fn user_start(&mut self, b: &mut [Body], i: &Info, rng: &mut Rng) {
         pop(b, true, true);
         self.hero_frame = 0;
-        if own_shots(&b[i.user], None) || guest_shots(&b[i.user], i.skill) {
+        if own_start(&b[i.user], i.skill) || guest_shots(&b[i.user], i.skill) {
             return self.stand_in(b, "a boss's own shot");
         }
         if self.hero_run(b, i, rng) {
@@ -1166,8 +1214,16 @@ impl Shots {
         }
         let t = Self::first(b, i);
         let across = b[u].enemy != b[t].enemy;
-        if own_shots(&b[u], across.then_some(&b[t])) || guest_shots(&b[u], i.skill) {
+        if b[u].id == FORNEUS && self.forneus(b, i) {
+            return;
+        }
+        let own = b[u].id != FORNEUS && own_skill(&b[u], i.skill);
+        let own = own || across && own_across(&b[u], &b[t], self.info.targets.into());
+        if own || guest_shots(&b[u], i.skill) {
             return self.stand_in(b, "a boss's own shot");
+        }
+        if across && self.with_a_boss(b, i, t) {
+            return;
         }
         if self.is_heros(b, i) && HERO_SKILLS.iter().any(|h| h.0 == i.skill) {
             return;
@@ -1312,6 +1368,90 @@ impl Shots {
     }
 
     /// The targets' whole side from the front.
+    /// The shots with a tall boss and the other side. Whether one was taken.
+    fn with_a_boss(&mut self, b: &mut [Body], i: &Info, t: usize) -> bool {
+        let (u, one) = (i.user, i.targets.count_ones() < 2);
+        let kind = i32::from(self.info.targets);
+        if (b[u].id, kind) == (0x114, 10) || (b[u].id, kind, one) == (0x116, 1, false) {
+            self.over_the_user(b, i);
+            return true;
+        }
+        if tall_boss(&b[u]) {
+            match kind {
+                0 if !i.returned && !i.poisoned && self.dice.coin() => {
+                    if one {
+                        self.front(b, t, true);
+                    } else {
+                        self.targets_side(b, i);
+                    }
+                }
+                0 | 1 if one => self.past_the_target(b, u, t),
+                0 | 1 => self.over_the_user(b, i),
+                9 | 11 => self.past_the_target(b, u, t),
+                10 => self.over_a_side(b, u, t),
+                _ => return false,
+            }
+            return true;
+        }
+        let struck = tall_boss(&b[t]) && matches!(kind, 9 | 11);
+        if struck {
+            self.follow(b, u, t, false);
+        }
+        struck
+    }
+
+    /// Past the head of its target up at a tall boss.
+    fn past_the_target(&mut self, b: &mut [Body], u: usize, t: usize) {
+        show_all(b, true);
+        let (boss, head, r) = (b[u].middle(), b[t].middle(), b[t].sr());
+        let aside = if head[0] > boss[0] { -r } else { r };
+        let way = sub(boss, [head[0] + aside, -b[t].height(), head[2]]);
+        self.target = boss;
+        self.direction = unit(way);
+        self.distance = len(way) + r / atan(DEG_20) + 650.0;
+        if !rooted(b[t].id) {
+            b[t].face(boss);
+        }
+        self.raise();
+    }
+
+    /// Down on the side a tall boss strikes, from over its head.
+    fn over_a_side(&mut self, b: &mut [Body], u: usize, t: usize) {
+        show_all(b, true);
+        let (size, side) = sphere(b, b[t].enemy);
+        let c = b[u].middle();
+        let (top, ground) = ([c[0], -b[u].height(), c[2]], [side[0], 0.0, side[2]]);
+        let way = sub(top, ground);
+        let d = unit(way);
+        self.direction = lerp(d, [0.0, d[2], -d[1]], 0.35);
+        self.target = lerp(top, ground, 0.7);
+        let k = atan(0.495_673_48);
+        self.distance = len(way) * 0.5 / k + (size / k).max(1100.0);
+        self.raise();
+    }
+
+    /// The first big demon's own shot, unless it is poisoned or its skill came back. Whether it was taken.
+    fn forneus(&mut self, b: &mut [Body], i: &Info) -> bool {
+        if !FORNEUS_SKILLS.contains(&i.skill) || i.poisoned || i.returned {
+            return false;
+        }
+        if !self.dice.coin() {
+            show_all(b, true);
+            let (target, direction) = FORNEUS_VIEWS[(self.dice.next() & 3) as usize];
+            (self.target, self.direction, self.distance) = (target, direction, 1.0);
+        } else {
+            let round = if self.dice.coin() { DEG_30 } else { -DEG_30 };
+            let own = SkillShot { up: -DEG_15, round, width: 500.0, height: 0.0, ..SkillShot::default() };
+            let kept = std::mem::replace(&mut self.info, own);
+            self.targets_side(b, i);
+            self.info = kept;
+        }
+        let struck: Vec<V> = side(b, b[Self::first(b, i)].enemy).map(Body::middle).collect();
+        let middle = struck.iter().fold([0.0; 3], |a, &c| add(a, c)).map(|v| v / struck.len().max(1) as f32);
+        b[i.user].face(middle);
+        true
+    }
+
     fn targets_side(&mut self, b: &mut [Body], i: &Info) {
         let enemy = b[Self::first(b, i)].enemy;
         show_all(b, false);
@@ -1588,6 +1728,38 @@ mod tests {
         let d = unit(s.direction);
         let depth = way[0] * d[0] + way[1] * d[1] + way[2] * d[2];
         depth > 0.0 && depth / len(way) > 0.8
+    }
+
+    #[test]
+    fn bosses_keep_the_usual_shots_but_for_their_own_skills() {
+        let mut b = stage();
+        b[4].id = FORNEUS;
+        assert!(!own_start(&b[4], 0) && !own_skill(&b[4], 0) && own_skill(&b[4], 10));
+        assert!(!own_across(&b[4], &b[0], 1) && !own_across(&b[0], &b[4], 1) && !tall_boss(&b[4]));
+        // Grown tall, it shares other shots with the party.
+        b[4].h = 1200.0;
+        assert!(tall_boss(&b[4]));
+        for kind in [0, 1, 9, 10, 11] {
+            let mut s = Shots::new([1, 2, 3, 4]);
+            s.info.targets = kind;
+            assert!(s.with_a_boss(&mut b, &info(4, 1, 0), 0), "{kind}");
+            assert!(s.distance > 0.0 && len(s.direction) > 0.5);
+        }
+        let mut s = Shots::new([1, 2, 3, 4]);
+        s.info.targets = 2;
+        assert!(!s.with_a_boss(&mut b, &info(0, 1 << 4, 0), 4));
+    }
+
+    #[test]
+    fn a_boss_shows_its_own_skill() {
+        for seed in 1..9 {
+            let mut b = stage();
+            b[4].id = FORNEUS;
+            let mut s = Shots::new([seed, 2, 3, 4]);
+            assert!(s.forneus(&mut b, &info(4, 3, 10)));
+            assert!(s.distance > 0.0 && len(s.direction) > 0.9);
+            assert!(!s.forneus(&mut b, &Info { poisoned: true, ..info(4, 3, 10) }));
+        }
     }
 
     #[test]

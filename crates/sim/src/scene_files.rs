@@ -274,7 +274,7 @@ pub struct FieldObjects {
     /// Balls trails are strung between, with their radius (from the stage's model file).
     pub balls: Vec<(Placement, f32)>,
     pub areas: Vec<GroundArea>,
-    /// The collision objects' faces, and the objects' names.
+    /// The collision objects' faces, and the objects' names (then those of models without any).
     pub collision: Vec<Vec<FieldFace>>,
     pub collision_names: Vec<String>,
     /// Treasure boxes: the number of their point and their treasure number.

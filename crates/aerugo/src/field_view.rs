@@ -51,6 +51,10 @@ impl FieldView for TitleScreens {
         self.draw_camp(shown);
     }
 
+    fn show_map(&mut self, map: Option<&aerugo_sim::map_screen::MapShown>) {
+        self.draw_map(map);
+    }
+
     fn show_terminal(&mut self, screen: Option<&TerminalScreen>) {
         self.draw_terminal(screen);
     }

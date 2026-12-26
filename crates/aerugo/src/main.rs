@@ -24,6 +24,7 @@ mod input;
 mod level_view;
 mod load_view;
 mod magatama_view;
+mod map_view;
 mod messages;
 mod movie;
 mod name_view;
