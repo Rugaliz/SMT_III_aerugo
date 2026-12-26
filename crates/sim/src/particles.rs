@@ -279,7 +279,16 @@ enum Kind {
     Nop,
     /// Sparks flying out every way from the effect's point (kept as an offset from it, so they follow it when it moves)
     /// at `speed`, speeding up by `accele` percent a frame and falling by `gravity` hundredths.
-    SparkOffset { repeat: bool, timing: u32, gravity: f32, speed: f32, accele: f32, speed_r: f32 },
+    SparkOffset {
+        /// From a circle this wide, spread so far (else every way from the point).
+        circle: Option<[f32; 2]>,
+        repeat: bool,
+        timing: u32,
+        gravity: f32,
+        speed: f32,
+        accele: f32,
+        speed_r: f32,
+    },
     /// Particles bouncing inside a sphere around the effect's point at `speed` (growing by `accele` percent a frame);
     /// the sphere's radius goes from `radius` to `radius_e` over the life once (kept in the first particle).
     SphereAtom { kind: u8, repeat: bool, timing: u32, radius: f32, radius_e: f32, speed: f32, accele: f32 },
@@ -810,10 +819,11 @@ impl ParticleEffect {
             SPARK_OFFSET => {
                 let (kind, random) = (byte_at(d, s)?, byte_at(d, s + 8)? != 0);
                 ensure!(
-                    kind == SPARK_EVERY_WAY && random,
+                    matches!(kind, SPARK_EVERY_WAY | SPARK_CIRCLE) && random,
                     "offset spark particles of type {kind} (random {random}) are not ported"
                 );
                 Kind::SparkOffset {
+                    circle: (kind == SPARK_CIRCLE).then_some([f32_at(d, s + 12)?, f32_at(d, s + 16)?]),
                     repeat: byte_at(d, s + 1)? != 0,
                     timing: u32_at(d, s + 4)?,
                     gravity: f32_at(d, s + 20)?,
@@ -984,7 +994,12 @@ impl ParticleEffect {
         match &mut self.kind {
             Kind::Smoke { radius, up, amplitude, .. } => by(&mut [radius, up, amplitude]),
             Kind::Spark { radius, gravity, speed, .. } => by(&mut [radius, gravity, speed]),
-            Kind::SparkOffset { gravity, speed, .. } => by(&mut [gravity, speed]),
+            Kind::SparkOffset { circle, gravity, speed, .. } => {
+                by(&mut [gravity, speed]);
+                if let Some([radius, _]) = circle {
+                    *radius *= s;
+                }
+            }
             Kind::Spiral { radius, up, radius_e, .. } => by(&mut [radius, up, radius_e]),
             Kind::SphereSpiral { radius, radius_e, .. } => by(&mut [radius, radius_e]),
             Kind::SphereAtom { radius, radius_e, speed, .. } => by(&mut [radius, radius_e, speed]),
@@ -1090,6 +1105,21 @@ impl ParticleEffect {
                 p.pos = std::array::from_fn(|i| at[i] + base[i]);
                 p.dir = dir;
                 p.val[2] = fall;
+                p.frame = -((order.next_u32() % (timing + 1)) as i32);
+                p.color = 0;
+            }
+            Kind::SparkOffset { circle: Some([radius, out]), gravity, speed, speed_r, timing, .. } => {
+                // As a circle spark, but the offset from the effect's point is kept apart.
+                let x = plus_minus(rng);
+                let z = plus_minus(rng);
+                let v = normalized_xyz([x, 0.0, z]);
+                let at = apply(&rot, [v[0] * radius, 0.0, v[2] * radius, 0.0]);
+                p.pos = base;
+                let x = plus_minus(order) * out;
+                let z = plus_minus(order) * out;
+                let k = speed * spread(rng, speed_r);
+                p.dir = normalized_xyz([x, -(1.0 - out), z]).map(|v| v * k);
+                p.val = [at[0], at[1], at[2], spread(rng, 0.5) * (gravity / 100.0)];
                 p.frame = -((order.next_u32() % (timing + 1)) as i32);
                 p.color = 0;
             }
@@ -1209,11 +1239,14 @@ impl ParticleEffect {
                         let m = apply(&rot, [p.dir[0], p.dir[1], p.dir[2], 0.0]);
                         (0..3).for_each(|i| p.pos[i] += m[i]);
                     }
-                    Kind::SparkOffset { accele, .. } => {
+                    Kind::SparkOffset { circle, accele, .. } => {
                         let k = accele / 100.0 + 1.0;
                         p.dir = p.dir.map(|v| v * k);
                         p.dir[1] += p.val[3];
-                        (0..3).for_each(|i| p.val[i] += p.dir[i]);
+                        // Those from a circle fly turned with the effect.
+                        let rot = if circle.is_some() { rot } else { IDENTITY };
+                        let m = apply(&rot, [p.dir[0], p.dir[1], p.dir[2], 0.0]);
+                        (0..3).for_each(|i| p.val[i] += m[i]);
                         p.pos = std::array::from_fn(|i| base[i] + p.val[i]);
                     }
                     Kind::Spiral { radius, roll, accele, .. } => {

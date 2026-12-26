@@ -188,6 +188,9 @@ fn write_ppm(path: &std::path::Path, c: &aerugo_gfx::Capture) -> Result<()> {
     std::fs::write(path, data).with_context(|| format!("write {}", path.display()))
 }
 
+/// Ticks a procedure started by itself is given to begin.
+const LONE_SCRIPT: u32 = 240;
+
 /// Port design: the game's page in the store's own program. (The original shows it over the game.)
 const STORE: &str = "steam://store/1413480";
 /// Port design: how large the scene is drawn for the window, by its setting. (The original draws it 640x360,
@@ -385,6 +388,7 @@ fn main() -> Result<()> {
         Ok(v) => Some(v.parse().with_context(|| format!("AERUGO_EXIT {v:?}"))?),
         Err(_) => None,
     };
+    let lone_script = std::env::var("AERUGO_SCRIPT").is_ok();
     let mut capture_path: Option<PathBuf> = None;
     let mut clock = FixedTimestep::new();
     clock.speed = std::env::var("AERUGO_SPEED").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
@@ -396,6 +400,13 @@ fn main() -> Result<()> {
             && capture_path.is_none()
             && captures.is_empty()
         {
+            log::info!("at the end: {}", game.standing());
+            break 'main;
+        }
+        // Development: a procedure started by itself is over once the player walks about.
+        if lone_script && game.script_tried_for(kernel.frame_count()) > LONE_SCRIPT && game.field_in_control()
+        {
+            log::info!("the script is over at tick {}: {}", kernel.frame_count(), game.standing());
             break 'main;
         }
         for e in platform.poll() {

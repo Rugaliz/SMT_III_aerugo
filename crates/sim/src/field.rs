@@ -258,6 +258,8 @@ pub struct FieldState {
     camp_wait: i32,
     /// Scripts asked for that the field does not have (each is told of once).
     missing_scripts: HashSet<String>,
+    /// Development: a script to try, once the player walks about: they are put on the area that starts it.
+    pub tried_script: Option<String>,
     /// The map, opening or open.
     map: MapState,
     /// The automap block the player last stood on.
@@ -357,6 +359,7 @@ impl Default for FieldState {
             camp: CampState::Closed,
             camp_wait: 0,
             missing_scripts: HashSet::new(),
+            tried_script: None,
             map: MapState::Closed,
             map_block: 0,
             facility: crate::terminal::Facility::default(),
@@ -850,6 +853,11 @@ pub fn fix_camera<C: ScriptProcessHost>(ctx: &mut C, id: i32) {
 }
 
 impl FieldState {
+    /// The player walks about freely.
+    pub fn in_control(&self) -> bool {
+        self.phase == 6 && self.pad && self.battle.is_none()
+    }
+
     /// Another game begins.
     pub fn reset(&mut self) {
         let (loaded, search, look_record, talk) =
@@ -1959,6 +1967,27 @@ fn close_map<C: EventHost>(ctx: &mut C) {
     }
 }
 
+/// Development: put the player where the script to try starts, or start it.
+fn try_script<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) {
+    if ctx.field().tried_script.is_none() || !ctx.field().in_control() {
+        return;
+    }
+    let Some(name) = ctx.field().tried_script.take() else { return };
+    let areas = &ctx.field().areas;
+    let at = areas.iter().find(|a| a.script.as_deref() == Some(name.as_str())).map(ground::Area::stand_at);
+    match at {
+        Some((at, way)) => {
+            let heading = way[0].atan2(-way[2]).to_degrees();
+            log::info!("script {name}: the player is put at {at:?}, heading {heading}");
+            ctx.field().walk.place(at, heading);
+        }
+        None => {
+            log::info!("script {name} is started by itself");
+            start_script(ctx, s, &name);
+        }
+    }
+}
+
 /// Opening the menu: its button (in its own context), the ticks the picture takes to go dark and those until it
 /// opens, those the button rests, and those the field takes to come back.
 const MENU: (u32, i32) = (0, 1);
@@ -2098,6 +2127,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
     if sequence::next_sequence(s) != -1 {
         return None;
     }
+    try_script(ctx, s);
     if map_button(ctx, s) || camp_menu(ctx, s) {
         return None;
     }

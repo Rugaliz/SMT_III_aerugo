@@ -54,6 +54,15 @@ impl Area {
         }
     }
 
+    /// Its middle, and the way someone at it faces.
+    pub fn stand_at(&self) -> (Vec3, Vec3) {
+        match &self.shape {
+            Shape::Ball(at, _) => (*at, [0.0, 0.0, -1.0]),
+            Shape::Wall(face) => (face.middle(), [0.0, 0.0, -1.0]),
+            Shape::Box { centre, front, .. } => ([centre[0], centre[1] + BODY, centre[2]], *front),
+        }
+    }
+
     pub fn is_ball(&self) -> bool {
         matches!(self.shape, Shape::Ball(..))
     }

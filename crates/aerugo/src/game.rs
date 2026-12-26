@@ -106,6 +106,8 @@ impl Language {
 /// State shared by every game process.
 #[derive(Debug)]
 pub struct Game {
+    /// Development: the tick the script to try was begun.
+    script_tried: u32,
     /// Whether the process running now may read the player's input.
     pub input_enabled: bool,
     pub rng: Rng,
@@ -198,6 +200,7 @@ impl Game {
             ..GlobalWork::default()
         };
         Self {
+            script_tried: 0,
             input_enabled: false,
             rng: Rng::default(),
             fade: Fade::new(),
@@ -367,6 +370,8 @@ impl Game {
         for flag in numbers("AERUGO_FLAGS") {
             if flag < 0 { self.global.clear_flag(-flag) } else { self.global.set_flag(flag) }
         }
+        // `AERUGO_SCRIPT=<procedure>`: one of the field's scripts to try.
+        self.field.tried_script = std::env::var("AERUGO_SCRIPT").ok();
         if battle.is_some() {
             self.field.battle = battle;
         }
@@ -392,6 +397,27 @@ fn start_place() -> Option<field::Entry> {
         ..field::Entry::default()
     };
     Some(entry)
+}
+
+impl Game {
+    pub fn field_in_control(&self) -> bool {
+        self.field.in_control()
+    }
+
+    /// How long ago (ticks) the script to try was begun.
+    pub fn script_tried_for(&mut self, now: u32) -> u32 {
+        if self.field.tried_script.is_some() || self.field.field == 0 {
+            self.script_tried = now;
+        }
+        now - self.script_tried
+    }
+
+    /// Where the game stands, for the log.
+    pub fn standing(&self) -> String {
+        let f = &self.field;
+        let who = if f.in_control() { "the player is in control" } else { "the player is NOT in control" };
+        format!("field {} area {}, {who}", f.field, f.area)
+    }
 }
 
 impl ProcessHost for Game {

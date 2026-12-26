@@ -437,6 +437,28 @@ const K_SUPPORT: u8 = 0x32;
 /// The kind of skill that only gives its side more icons (its support bits are not used), and how long after the
 /// action's own icon they come.
 const MORE_ICONS: u8 = 13;
+/// It only strikes sleepers.
+const ON_SLEEPERS: u8 = 6;
+/// How a motion ends that fades its unit out as it leaps, and back in at its place: when each demon's does (frames of its
+/// motion, for its attack and for its skills), how long the colour and the opacity take, and the ticks it is back for.
+const FADES: i8 = 2;
+const FADES_AT: [(u16, [f32; 2]); 12] = [
+    (32, [45.0, 45.0]),
+    (76, [57.0, 57.0]),
+    (78, [37.0, 37.0]),
+    (83, [32.0, 32.0]),
+    (85, [27.0, 39.0]),
+    (92, [34.0, 40.0]),
+    (148, [30.0, 30.0]),
+    (151, [32.0, 32.0]),
+    (161, [30.0, 30.0]),
+    (265, [37.0, 37.0]),
+    (287, [30.0, 30.0]),
+    (297, [37.0, 37.0]),
+];
+const FADE_DARK: i32 = 2;
+const FADE_CLEAR: i32 = 4;
+const FADED_BACK: i32 = 6;
 const MORE_ICONS_AFTER: i32 = 20;
 /// Every support bit the original knows.
 const SUPPORT_PORTED: u32 = 0x107_F7FF;
@@ -466,6 +488,7 @@ const AIM_SPEED: i32 = 25;
 const GIVES_LIFE: u16 = 8;
 /// Cosine of the angle (70 degrees) past which a unit aiming from the spot turns another way.
 const AIM_WIDE: f32 = 0.342_020_14;
+const AIM_DEGREES: f32 = 70.0;
 /// How far from the middle a unit striking a whole side stands: this less half the distance between the sides.
 const SWEEP: f32 = 600.0;
 const SIDES: f32 = 800.0;
@@ -820,6 +843,8 @@ struct Action {
     /// Auto battle chose for it; its attack plays faster; Analyze's panel waits to be closed.
     auto: bool,
     fast: bool,
+    /// Its motion fades it out: how long after the blow (ticks).
+    faded: Option<f32>,
     /// The sound its unit makes.
     sound: Option<i32>,
     analyzing: bool,
@@ -3568,6 +3593,14 @@ impl Fight {
             if fast && self.places[actor].unit.id != UNHURRIED { m.speed * FAST_MOTION } else { m.speed };
         self.packets[p].f = speed;
         self.actions[k].timer = (f32::from(m.act_frame) / speed) as u32;
+        if m.end_kind == FADES
+            && let Some(at) = self.fades_at(actor, skill)
+        {
+            let start = (at / speed) as i32;
+            self.add(start, 0, K_COLOUR, id, actor, FADE_DARK, 0);
+            self.add(start + FADE_DARK, 0, K_ALPHA, id, actor, FADE_CLEAR, 0);
+            self.actions[k].faded = Some(at / speed - (f32::from(m.act_frame) / speed).trunc());
+        }
         log::debug!(
             "battle: place {actor} uses skill {skill:#x}, blow after {} ticks",
             self.actions[k].timer
@@ -3690,6 +3723,12 @@ impl Fight {
         let hurried = |n: i32| if fast { (n as f32 / FAST_MOTION) as i32 } else { n };
         let own = cut.map_or(hurried(ATTACKER_TICKS), |c| c.length[0]);
         tl_set(&mut self.actions[k].times[actor], 0, own, own);
+        // One that fades out is busy until it is gone.
+        if let Some(left) = self.actions[k].faded {
+            let gone = (left + ATTACKER_TICKS as f32) as i32;
+            let t = &mut self.actions[k].times[actor];
+            (t.lock, t.end) = (gone, gone);
+        }
         let hero = self.hero(actor);
         let fmt = ENEMY_FORMATS.get(usize::from(self.places[actor].unit.id)).copied();
         // A blow struck back is as many hits, so far apart, as the user's own attack.
@@ -4166,7 +4205,7 @@ impl Fight {
         }
         if plain {
             let there = calls || c.select != 0;
-            let calm = self.skill_motion(actor, s).is_some_and(|m| m.end_kind != 2 && m.move_kind != 3);
+            let calm = self.skill_motion(actor, s).is_some_and(|m| m.end_kind != FADES && m.move_kind != 3);
             return if there && calm { Ok(()) } else { Err("its motion") };
         }
         if r.kind > 1 || !(matches!(r.hp_kind, 1 | 3 | 6 | 8 | 0xC | 0xE) || healing || bare) {
@@ -4178,7 +4217,7 @@ impl Fight {
         if ails && r.ailments & 0x7FFF & !ILL_PORTED != 0 {
             return Err("its status");
         }
-        if !ails && !cures && r.ailment_kind != 0 || !matches!(r.program, 0 | MORE_ICONS) {
+        if !ails && !cures && r.ailment_kind != 0 || !matches!(r.program, 0 | MORE_ICONS | ON_SLEEPERS) {
             return Err("more than damage");
         }
         if matches!(s, 0x9E | 0x9F) || usize::from(look.order) >= ORDER_GAPS.len() {
@@ -4197,16 +4236,11 @@ impl Fight {
             return Err("its user cannot pay or is sealed");
         }
         let Some(m) = self.skill_motion(actor, s) else { return Err("its motion") };
-        if m.end_kind == 2 {
-            return Err("a motion that fades its user out");
-        }
         let one = c.select.count_ones() == 1;
         let t = c.select.trailing_zeros() as usize;
         match move_kind(s, m.move_kind) {
             0 => Ok(()),
-            1 if !one || t == actor => Ok(()),
-            1 if self.aim_dir(actor, t).1 >= AIM_WIDE => Ok(()),
-            1 => Err("aiming far aside"),
+            1 => Ok(()),
             2 if r.target_kind != 0 => Ok(()),
             2 if one && t != actor => Ok(()),
             _ => Err("its move"),
@@ -4220,11 +4254,24 @@ impl Fight {
         (v, f[0] * v[0] + f[2] * v[2])
     }
 
+    /// When (frames of its motion) a unit's leap fades it out.
+    fn fades_at(&self, actor: usize, skill: usize) -> Option<f32> {
+        let demon = self.places[actor].unit.id;
+        FADES_AT.iter().find(|f| f.0 == demon).map(|f| f.1[usize::from(skill != 0)])
+    }
+
     /// Turn toward a single target from the spot.
     fn aim(&mut self, id: u32, actor: usize, select: u16) {
         let t = select.trailing_zeros() as usize;
         if select.count_ones() == 1 && t != actor {
-            let v = self.aim_dir(actor, t).0;
+            let (mut v, ahead) = self.aim_dir(actor, t);
+            if ahead < AIM_WIDE {
+                // Degrees over radians (both of the original's versions do so): it turns well past the target. The
+                // angle to one behind counts from straight back, turned over.
+                let angle = ahead.abs().min(1.0).acos().copysign(ahead);
+                let share = if angle == 0.0 { 1.0 } else { AIM_DEGREES / angle };
+                v = crate::scene::between(forward(self.forms[actor].home_rot), v, share);
+            }
             let p = self.add(1, 0, K_TURN, id, actor, AIM_SPEED, 0);
             self.packets[p].v = v;
         }
@@ -4738,8 +4785,18 @@ impl Fight {
             && self.forms[actor].stat & F_MOVED != 0
         {
             let e = self.actions[k].times.iter().map(|t| t.end).max().unwrap_or(0);
-            let back = if self.actions[k].fast { 1 } else { BACK_TICKS };
+            let back = match self.actions[k] {
+                Action { faded: Some(_), .. } => FADED_BACK,
+                Action { fast: true, .. } => 1,
+                _ => BACK_TICKS,
+            };
             tl_set(&mut self.actions[k].times[actor], e, back, back);
+            if self.actions[k].faded.is_some() {
+                self.add(e, 0, K_COLOUR, id, actor, 0, 0);
+                self.add(e, 0, K_ALPHA, id, actor, FADE_CLEAR, FULL_ALPHA);
+                self.add(e + FADE_DARK, 0, K_COLOUR, id, actor, FADE_CLEAR, OWN_COLOUR);
+                self.add(e, 0, K_LET_GO, id, actor, 0, 0);
+            }
         }
         let pt = self.actions[k].times.iter().map(|t| t.end).max().unwrap_or(0).max(0) as u32;
         self.actions[k].packettime = pt;
@@ -5715,14 +5772,31 @@ mod tests {
 
     #[test]
     fn skills_with_unported_effects_are_not_ported() {
-        // Petradi turns to stone.
-        // Eternal Rest.
-        let f = against(61, 0xD4);
-        assert!(f.skill_ported(4, &Choice { command: C_SKILL, index: 0xD4, select: 1, summon: 0 }).is_err());
         // Agi without magic to pay for it.
         let mut f = against(61, 1);
         f.places[4].unit.mp = 0;
         assert!(f.skill_ported(4, &Choice { command: C_SKILL, index: 1, select: 1, summon: 0 }).is_err());
+    }
+
+    #[test]
+    fn eternal_rest_is_for_sleepers() {
+        let f = against(61, 0xD4);
+        assert_eq!(
+            f.skill_ported(4, &Choice { command: C_SKILL, index: 0xD4, select: 1, summon: 0 }),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn some_leaps_fade_their_unit_out() {
+        assert!(
+            FADES_AT
+                .iter()
+                .all(|&(d, _)| crate::unit_visuals::VISUALS[usize::from(d)].attack.end_kind == FADES)
+        );
+        let f = against(78, 0);
+        assert_eq!((f.fades_at(4, 0), f.fades_at(4, 0x60)), (Some(37.0), Some(37.0)));
+        assert_eq!(against(61, 0).fades_at(4, 0), None);
     }
 
     #[test]

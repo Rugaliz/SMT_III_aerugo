@@ -107,6 +107,11 @@ pub struct Face {
 }
 
 impl Face {
+    pub fn middle(&self) -> Vec3 {
+        let n = self.corners.len().max(1) as f32;
+        std::array::from_fn(|k| self.corners.iter().map(|c| c[k]).sum::<f32>() / n)
+    }
+
     /// The height of `p` over the face's plane.
     pub fn height(&self, p: Vec3) -> f32 {
         self.plane.height(p)

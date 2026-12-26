@@ -527,8 +527,8 @@ struct LightChange {
     leaving: bool,
 }
 
-/// The direction `share` of the way from `a` to `b`.
-fn between(a: [f32; 3], b: [f32; 3], share: f32) -> [f32; 3] {
+/// The direction `share` of the way from `a` to `b` (past 1 it goes on round, as the original's blend does).
+pub(crate) fn between(a: [f32; 3], b: [f32; 3], share: f32) -> [f32; 3] {
     let (a, b) = (normalized(a), normalized(b));
     let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     if dot >= SAME_WAY || dot <= -SAME_WAY {
