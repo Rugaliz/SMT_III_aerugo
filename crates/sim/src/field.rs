@@ -1379,11 +1379,31 @@ fn leave_again<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> bool {
     true
 }
 
+/// A way out that leads elsewhere in the game's first edition (unless a flag says otherwise): field, area, its name,
+/// that flag, the name of the other door, and the flag cleared on the way.
+const OTHER_WAY: (i32, i32, &str, i32, &str, i32) = (18, 9, "01d_13", 0xE86, "01d_13a", 0x50C);
+
+/// The door that door `d` stands for.
+fn other_way<C: ScriptProcessHost>(ctx: &mut C, d: usize) -> usize {
+    let (field, area, name, unless, other, cleared) = OTHER_WAY;
+    let f = ctx.field();
+    if (f.field, f.area) != (field, area) || f.doors[d].name != name {
+        return d;
+    }
+    let g = ctx.global();
+    if g.flag(name_tags::EDITION_FLAG) || g.flag(unless) {
+        return d;
+    }
+    g.clear_flag(cleared);
+    find_door(ctx, other).unwrap_or(d)
+}
+
 /// Go through the door of the area whose script is running.
 pub fn enter_door<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) {
     let Some(d) = door_of(ctx, id) else {
         return log::error!("no door to go through");
     };
+    let d = other_way(ctx, d);
     let field = ctx.field().field;
     let door = ctx.field().doors[d].clone();
     go_through(ctx, s, d, &door, field);
@@ -2533,11 +2553,13 @@ fn enter<C: EventHost>(ctx: &mut C) {
     (f.looks, f.look_packs, f.look, f.touched_look, f.look_exit) = (looks, packs, None, None, false);
     // A new area: nobody is talked to and its camera is the door's.
     f.talk = f.talk.entering();
-    let mut collision = Collision::new(ctx.scene().collision());
+    let scene = ctx.scene();
+    let mut collision = Collision::of_pieces(scene.collision(), &scene.objects().collision_names);
     for (at, half, height, block) in walls {
         collision.add_prism(at, half, height, block);
     }
     collision.hidden_people = hidden_people(ctx);
+    collision.off_pieces = off_pieces(ctx);
     log::debug!("{} collision faces", collision.face_count());
     let scene = ctx.scene();
     let Some((pos, heading)) = scene.player_unit().map(|u| (u.place.pos, u.heading())) else { return };
@@ -2974,6 +2996,19 @@ fn hidden_people<C: ScriptProcessHost>(ctx: &mut C) -> Vec<i32> {
         .into_iter()
         .filter(|&b| ctx.global().blocks.get(field, (field, area), blocks::Kind::PersonOff, b))
         .collect()
+}
+
+/// The pieces of the area whose walls are switched off.
+fn off_pieces<C: ScriptProcessHost>(ctx: &mut C) -> Vec<i32> {
+    let (field, area) = (ctx.field().field, ctx.field().area);
+    let off = |b: &i32| ctx.global().blocks.get(field, (field, area), blocks::Kind::CollisionOff, *b);
+    (0..blocks::BLOCKS).filter(off).collect()
+}
+
+/// Switch the walls of the area's pieces by their bits.
+pub fn refresh_walls<C: ScriptProcessHost>(ctx: &mut C) {
+    let off = off_pieces(ctx);
+    ctx.field().walk.collision_mut().off_pieces = off;
 }
 
 /// Show and hide the area's people by their bits (their walls too).

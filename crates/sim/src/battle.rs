@@ -956,6 +956,7 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
         b.fight = Some(fight);
     }
     let Some(f) = &mut b.fight else { return false };
+    f.enemy_gap = b.enemy_gap;
     f.macca = ctx.global().macca;
     f.items = ctx.global().items.to_vec();
     let g = ctx.global();

@@ -1033,6 +1033,8 @@ pub struct Fight {
     /// Auto battle is on; the place Analyze shows; confirm or cancel was pressed this tick.
     pub auto: bool,
     pub analyzed: Option<usize>,
+    /// How far apart the enemies stand.
+    pub enemy_gap: f32,
     /// The party's macca is shown (for so many ticks more).
     pub macca_shown: Option<Option<u32>>,
     pressed: bool,
@@ -1590,6 +1592,7 @@ impl Fight {
             poisoned: self.places[user].unit.bad_status & STATUS == POISON,
             returned: self.returned,
             calling: action.is_some_and(|a| a.stock.is_some()),
+            interval: self.enemy_gap,
         };
         if !self.shots.seeded() {
             // The original seeds this generator by the clock; here it follows the battle's, without drawing from it.

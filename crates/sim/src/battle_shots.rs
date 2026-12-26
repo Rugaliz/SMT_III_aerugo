@@ -2,6 +2,7 @@
 //! caster and the targets of skills. A shot may move and turn units and show or hide them. The shots made for single
 //! bosses and guests are not ported: the usual view stands in for them.
 
+use crate::battle_camera::Curve;
 use crate::battle_camera::{ALL_DIRECTION, ALL_TARGET, atan};
 use crate::rng::Rng;
 use crate::skill_shot_tables::SKILL_SHOTS;
@@ -39,6 +40,7 @@ const TALK_TURN: f32 = std::f32::consts::FRAC_PI_6;
 const HELP_VIEW: f32 = 0.495_673_48;
 const DEG_20: f32 = 0.349_065_84;
 const DEG_24: f32 = 0.418_879_03;
+const DEG_26: f32 = 0.453_785_57;
 const DEG_27: f32 = 0.471_238_88;
 const DEG_28: f32 = 0.495_673_48;
 const DEG_30: f32 = std::f32::consts::FRAC_PI_6;
@@ -151,6 +153,8 @@ pub struct Info {
     pub returned: bool,
     /// A demon is being called to the user's side.
     pub calling: bool,
+    /// How far apart the enemies stand.
+    pub interval: f32,
 }
 
 /// The generator the camera's own choices draw from (apart from the battle's).
@@ -215,6 +219,15 @@ pub struct Shots {
     hero_frame: u32,
     dice: Dice,
     stand_in: bool,
+    /// A flight along the enemies, when a shot is one.
+    flight: Option<Flight>,
+}
+
+/// The camera's flight along the enemies that become one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Flight {
+    eye: Curve,
+    target: Curve,
 }
 
 fn add(a: V, b: V) -> V {
@@ -411,8 +424,6 @@ fn own_start(user: &Body, skill: usize) -> bool {
     match user.id {
         0x102 | 0x103 | 0x108 | 0x123..=0x125 => true,
         0x158 => matches!(skill, 0x10E | 0x111),
-        // Everyone is put back in place first.
-        0x101 | 0x111 | 0x113 | 0x126..=0x128 => skill == 0x99,
         _ => false,
     }
 }
@@ -421,7 +432,6 @@ fn own_start(user: &Body, skill: usize) -> bool {
 fn own_skill(user: &Body, skill: usize) -> bool {
     match user.id {
         0x100 => FORNEUS_SKILLS.contains(&skill),
-        0x101 | 0x111 | 0x113 | 0x126..=0x128 => matches!(skill, 0x99 | 0xBF | 0xFC),
         0x102 => skill == 0xAE,
         0x103 | 0x124 => matches!(skill, 0xA9 | 0xAA | 0xEA),
         0x108 => matches!(skill, 0xDB..=0xDD),
@@ -456,6 +466,62 @@ fn tall_boss(f: &Body) -> bool {
 /// Targets that do not turn to a tall boss: big ones that keep their places.
 fn rooted(id: u16) -> bool {
     matches!(id, 0x102 | 0x103 | 0x108 | 0x123..=0x125 | 0x146..=0x148 | 0x156..=0x158)
+}
+
+/// The crowd of spirits, alone and as one, and its own skills: throwing itself away, a blow, and becoming one.
+const CROWD: [u16; 6] = [0x101, 0x111, 0x113, 0x126, 0x127, 0x128];
+const CROWD_LEAPS: usize = 0x99;
+const CROWD_STRIKES: usize = 0xBF;
+const CROWD_JOINS: usize = 0xFC;
+/// Where one that throws itself away is seen from, the turn of a tick, and for how long.
+const LEAP_EYE: V = [-385.7, -10.0, -488.4];
+const LEAP_TURN: f32 = -0.008_726_646;
+const LEAP_TICKS: u32 = 49;
+/// The flight along those that become one: how high the first is looked at, the turns its eye starts by, how much of
+/// the way sideways each has gone, the speed's growth and most, and how it slows near the end.
+const FLIGHT_HEIGHT: f32 = -160.0;
+const FLIGHT_TURNS: [f32; 3] = [1.308_997, std::f32::consts::FRAC_PI_3, 0.872_664_6];
+const FLIGHT_ASIDE: [f32; 3] = [0.0, 0.5, 0.833_333_3];
+const FLIGHT_GROWS: f32 = 0.000_952_380_94;
+const FLIGHT_MOST: f32 = 0.014_285_714;
+const FLIGHT_SLOWS: (f32, f32) = (0.75, 0.965);
+
+impl Flight {
+    fn along(b: &[Body], i: &Info) -> Self {
+        let row = |(n, f): &(usize, &Body)| f.there && f.enemy && (*n == i.user || i.targets & 1 << n != 0);
+        let row: Vec<&Body> = b.iter().enumerate().filter(row).map(|(_, f)| f).collect();
+        let tall = row.iter().map(|f| f.height()).fold(0.0, f32::max);
+        let wide =
+            row.iter().map(|f| 2.0 * f.sr()).sum::<f32>() + row.len().saturating_sub(1) as f32 * i.interval;
+        let k = atan(DEG_26);
+        let end = [0.0, -tall * 0.5, 400.0];
+        let far = [0.0, end[1], end[2] - (wide.max(tall) * 0.5).max(400.0) / k];
+        let c = row.first().map_or([0.0; 3], |f| f.middle());
+        let first = [c[0], FLIGHT_HEIGHT, c[2]];
+        let back = -(row.first().map_or(0.0, |f| f.radius()).max(250.0) / k) * 1.15;
+        let mut eye = [far; 4];
+        for (n, p) in eye.iter_mut().take(3).enumerate() {
+            *p = add(first, rot_y(FLIGHT_TURNS[n], [0.0, 0.0, back]));
+            p[0] += (far[0] - p[0]) * FLIGHT_ASIDE[n];
+        }
+        let past = end[0] + wide * 0.25;
+        let target = [first, [(past + first[0]) * 0.5, first[1], first[2]], [past, first[1], first[2]], end];
+        let curve = |points| Curve { points, weight: 0.0, step: FLIGHT_GROWS };
+        Self { eye: curve(eye), target: curve(target) }
+    }
+
+    /// The eye and what it looks at in this tick.
+    fn tick(&mut self) -> (V, V) {
+        let mut step = (self.target.step + FLIGHT_GROWS).min(FLIGHT_MOST);
+        if self.eye.weight > FLIGHT_SLOWS.0 {
+            step *= FLIGHT_SLOWS.1;
+            if step < 0.001 {
+                step = 0.0;
+            }
+        }
+        (self.eye.step, self.target.step) = (step, step);
+        (self.eye.run(), self.target.run())
+    }
 }
 
 /// The first big demon's own skills, and the views it picks from: the point looked at and the way.
@@ -559,7 +625,7 @@ impl Shots {
     }
 
     fn start(&mut self, b: &mut [Body], i: &Info, rng: &mut Rng) -> Option<u8> {
-        self.stand_in = false;
+        (self.stand_in, self.flight) = (false, None);
         self.on = true;
         match self.state {
             COMMAND | COMMAND_BAD => self.command(b, i),
@@ -1214,7 +1280,7 @@ impl Shots {
         }
         let t = Self::first(b, i);
         let across = b[u].enemy != b[t].enemy;
-        if b[u].id == FORNEUS && self.forneus(b, i) {
+        if b[u].id == FORNEUS && self.forneus(b, i) || CROWD.contains(&b[u].id) && self.crowd(b, i, t) {
             return;
         }
         let own = b[u].id != FORNEUS && own_skill(&b[u], i.skill);
@@ -1272,7 +1338,7 @@ impl Shots {
     }
 
     fn targets_run(&mut self, b: &mut [Body], i: &Info, rng: &mut Rng) {
-        if self.hero_run(b, i, rng) {
+        if self.crowd_run(b, i) || self.hero_run(b, i, rng) {
             return;
         }
         match self.info.targets {
@@ -1428,6 +1494,56 @@ impl Shots {
         let k = atan(0.495_673_48);
         self.distance = len(way) * 0.5 / k + (size / k).max(1100.0);
         self.raise();
+    }
+
+    /// The shots of the crowd of spirits for its own skills. Whether one was taken.
+    fn crowd(&mut self, b: &mut [Body], i: &Info, t: usize) -> bool {
+        match i.skill {
+            CROWD_LEAPS => {}
+            CROWD_STRIKES => {
+                show_all(b, true);
+                self.over(b, i, t, i.user, DEG_20);
+            }
+            CROWD_JOINS if !i.returned => {
+                show_all(b, false);
+                show_side(b, b[t].enemy);
+                b[i.user].shown = Some(true);
+                self.flight = Some(Flight::along(b, i));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Those of them that move. Whether one is on.
+    fn crowd_run(&mut self, b: &mut [Body], i: &Info) -> bool {
+        if !CROWD.contains(&b[i.user].id) {
+            return false;
+        }
+        let eye = match i.skill {
+            CROWD_LEAPS if self.frame > LEAP_TICKS => {
+                self.all_from_behind(b);
+                return true;
+            }
+            CROWD_LEAPS => {
+                let c = b[i.user].middle();
+                self.target = [c[0], c[1] * 0.5, c[2]];
+                LEAP_EYE
+            }
+            CROWD_JOINS => {
+                let Some(f) = &mut self.flight else { return false };
+                let (eye, target) = f.tick();
+                self.target = target;
+                eye
+            }
+            _ => return i.skill == CROWD_STRIKES,
+        };
+        let way = sub(self.target, eye);
+        (self.direction, self.distance) = (unit(way), len(way));
+        if i.skill == CROWD_LEAPS {
+            self.direction = rot_y(self.frame as f32 * LEAP_TURN, self.direction);
+        }
+        true
     }
 
     /// The first big demon's own shot, unless it is poisoned or its skill came back. Whether it was taken.
@@ -1728,6 +1844,21 @@ mod tests {
         let d = unit(s.direction);
         let depth = way[0] * d[0] + way[1] * d[1] + way[2] * d[2];
         depth > 0.0 && depth / len(way) > 0.8
+    }
+
+    #[test]
+    fn a_flight_ends_on_the_whole_row() {
+        let mut b = stage();
+        (b[4].id, b[5].id) = (0x101, 0x101);
+        let i = Info { interval: 50.0, ..info(5, 1 << 4, CROWD_JOINS) };
+        let mut f = Flight::along(&b, &i);
+        let (eye, target) = f.tick();
+        assert!((target[0] - b[4].middle()[0]).abs() < 0.01 && len(sub(eye, target)) > 250.0);
+        let mut last = (eye, target);
+        for _ in 0..400 {
+            last = f.tick();
+        }
+        assert!(last.1[0].abs() < 40.0 && last.0[2] < last.1[2] - 300.0, "{last:?}");
     }
 
     #[test]

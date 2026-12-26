@@ -1455,6 +1455,7 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                         }
                     }
                     Kind::AnimationOff if here => log::warn!("animations of field models are not ported"),
+                    Kind::CollisionOff if here => field::refresh_walls(self.ctx),
                     Kind::PersonOff if here => field::refresh_people(self.ctx),
                     _ => {}
                 }

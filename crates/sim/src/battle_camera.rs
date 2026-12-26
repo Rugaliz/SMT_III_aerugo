@@ -97,15 +97,15 @@ struct StartPath {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Curve {
-    points: [[f32; 3]; 4],
-    weight: f32,
-    step: f32,
+pub(crate) struct Curve {
+    pub points: [[f32; 3]; 4],
+    pub weight: f32,
+    pub step: f32,
 }
 
 impl Curve {
     /// The point at the current weight; then the weight moves on by the step (up to 1).
-    fn run(&mut self) -> [f32; 3] {
+    pub fn run(&mut self) -> [f32; 3] {
         let t = self.weight;
         let u = 1.0 - t;
         let k = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];

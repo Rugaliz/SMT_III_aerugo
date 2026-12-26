@@ -1,5 +1,6 @@
 //! The field's collision: faces that stop the player and the follow camera, and areas on the ground.
 
+use crate::blocks::block_of;
 use crate::scene_files::{FaceNames, FieldFace};
 
 type Vec3 = [f32; 3];
@@ -95,6 +96,8 @@ pub struct Face {
     max: [f32; 2],
     /// The block of the person it stands around (0 or less: none; set people bits leave it out).
     person: i32,
+    /// The area's piece it belongs to (scripts switch their walls off).
+    piece: Option<i32>,
 }
 
 impl Face {
@@ -152,6 +155,7 @@ impl Face {
             min: [bound(0, f32::min), bound(1, f32::min)],
             max: [bound(0, f32::max), bound(1, f32::max)],
             person: 0,
+            piece: None,
             corners: c.clone(),
         }
     }
@@ -254,6 +258,8 @@ pub struct Collision {
     faces: Vec<Face>,
     /// People's blocks whose bit is set: their faces are left out.
     pub hidden_people: Vec<i32>,
+    /// Likewise the pieces of the area.
+    pub off_pieces: Vec<i32>,
 }
 
 /// The faces of the walls set around a person or box: corners (by index of the eight) and their attributes.
@@ -269,7 +275,18 @@ impl Collision {
                 faces.extend(all.iter().filter(|f| f.group() == Some(g)).cloned());
             }
         }
-        Self { faces, hidden_people: Vec::new() }
+        Self { faces, hidden_people: Vec::new(), off_pieces: Vec::new() }
+    }
+
+    /// The walls of objects of these names, each a piece by the number in its name.
+    pub fn of_pieces(objects: &[Vec<FieldFace>], names: &[String]) -> Self {
+        let mut all = Self::default();
+        for (i, o) in objects.iter().enumerate() {
+            let piece = names.get(i).map(|n| block_of(n));
+            all.faces
+                .extend(Self::new(std::slice::from_ref(o)).faces.into_iter().map(|f| Face { piece, ..f }));
+        }
+        all
     }
 
     /// Set walls around `at`, `half` out each way and `height` up from it (y down), for a person of block `person` (0 or
@@ -295,8 +312,12 @@ impl Collision {
         }
     }
 
+    fn switched_off(&self, f: &Face) -> bool {
+        f.piece.is_some_and(|p| self.off_pieces.contains(&p))
+    }
+
     fn left_out(&self, f: &Face) -> bool {
-        f.person > 0 && self.hidden_people.contains(&f.person)
+        f.person > 0 && self.hidden_people.contains(&f.person) || self.switched_off(f)
     }
 
     /// Move a body to `to` (the feet). Where it ends up when it touches something.
@@ -413,7 +434,7 @@ impl Collision {
             if !tilted && f.axis == 1 && f.attributes & SLOPE == 0 {
                 continue;
             }
-            if f.attributes & CAMERA_FREE != 0 {
+            if f.attributes & CAMERA_FREE != 0 || self.switched_off(f) {
                 continue;
             }
             let (from, to) = (f.plane.height(eye), f.plane.height(at));
@@ -463,6 +484,20 @@ impl Collision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_switched_off_piece_lets_through() {
+        let at = |x: f32, y: f32| [x, y, 100.0];
+        let corners = vec![at(-200.0, -300.0), at(200.0, -300.0), at(200.0, 0.0), at(-200.0, 0.0)];
+        let wall = vec![FieldFace { corners, ..FieldFace::default() }];
+        let mut c = Collision::of_pieces(&[wall], &["atari_hoji_01".into()]);
+        let sees = |c: &Collision| c.clear([0.0, -100.0, 0.0], [0.0, -100.0, 200.0]);
+        assert!(!sees(&c));
+        c.off_pieces = vec![2];
+        assert!(!sees(&c));
+        c.off_pieces = vec![1];
+        assert!(sees(&c));
+    }
 
     fn face(corners: [Vec3; 4]) -> FieldFace {
         FieldFace { corners: corners.to_vec(), ..FieldFace::default() }
