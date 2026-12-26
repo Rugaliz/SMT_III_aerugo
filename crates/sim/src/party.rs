@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::global::{GlobalWork, Unit};
+use crate::global::{DIGGER_STRONG, GlobalWork, Unit};
 use crate::party_tables::{COMPENDIUM_IDS, DEMONS, LEARNED};
 
 /// Units in the party's work: the hero first; demons of the stock from `FIRST_DEMON` on.
@@ -268,6 +268,36 @@ pub fn remove_demon(g: &mut GlobalWork, id: u16) -> bool {
     true
 }
 
+/// Unit state bit: not to be asked to dig.
+const NOT_DIGGING: u32 = 0x10;
+/// Diggers stronger than this are done sooner.
+const WEAK_DIGGER: i8 = 20;
+
+/// The demons that could be asked to dig: those standing, by unit.
+fn diggers(g: &GlobalWork) -> impl Iterator<Item = &Unit> {
+    let out = SET_APART | NOT_DIGGING | KEPT;
+    g.party.iter().take(UNITS).filter(move |u| u.flag & IN_USE != 0 && u.flag & out == 0 && u.hp != 0)
+}
+
+/// How many demons could be asked to dig.
+pub fn digger_count(g: &GlobalWork) -> usize {
+    diggers(g).count()
+}
+
+/// The demon asked `n`-th, of `count` there were (0: none).
+pub fn digger(g: &GlobalWork, n: usize, count: usize) -> u16 {
+    if count == 0 { 0 } else { diggers(g).nth(n).map_or(0, |u| u.id) }
+}
+
+/// The demon asked `n`-th goes to dig and leaves the party.
+pub fn send_digger(g: &mut GlobalWork, n: usize) {
+    let Some((id, strength)) = diggers(g).nth(n).map(|u| (u.id, u.stats[0])) else { return };
+    if strength > WEAK_DIGGER {
+        g.set_flag(DIGGER_STRONG);
+    }
+    remove_demon(g, id);
+}
+
 /// Move the demons' units up over empty places (each empty place found shifts all after it and renumbers the order),
 /// until as many places closed as the stock counts.
 fn close_up(g: &mut GlobalWork) {
@@ -458,6 +488,28 @@ mod tests {
         add_demon_command(&mut g, 70, 2, 0);
         assert_eq!(g.compendium.entries.len(), before);
         assert_ne!(g.party[6].flag & SUMMONED, 0);
+    }
+
+    #[test]
+    fn a_strong_digger_is_noted() {
+        let mut g = game();
+        for id in [61, 62, 63] {
+            add_demon_command(&mut g, id, 0, 0);
+        }
+        for (i, strength) in [(4, 20), (5, 21), (6, 30)] {
+            g.party[i].stats[0] = strength;
+        }
+        g.party[6].hp = 0;
+        // The hero and the fallen are not asked.
+        let count = digger_count(&g);
+        let asked: Vec<u16> = (0..=count).map(|n| digger(&g, n, count)).collect();
+        assert_eq!(asked, [61, 62, 0]);
+        send_digger(&mut g, 0);
+        assert!(!g.flag(DIGGER_STRONG));
+        assert_eq!(digger(&g, 0, 1), 62);
+        send_digger(&mut g, 0);
+        assert!(g.flag(DIGGER_STRONG));
+        assert_eq!((digger_count(&g), digger(&g, 0, 0)), (0, 0));
     }
 
     #[test]

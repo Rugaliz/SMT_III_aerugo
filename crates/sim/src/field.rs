@@ -117,6 +117,8 @@ pub struct Entry {
     pub place: Option<([f32; 3], [f32; 4])>,
     /// The script that runs instead of the area's.
     pub script: Option<&'static str>,
+    /// The player fell in from the floor above.
+    pub fell: bool,
 }
 
 /// The camera mode of areas seen from one place.
@@ -242,6 +244,8 @@ pub struct FieldState {
     /// The field is being rebuilt as it was left (after a battle), until the next ordinary entry; the player's
     /// place, rotation and heading when it was left; the heading to take once rebuilt.
     pub restoring: bool,
+    /// The demon asked to dig, and how many there were to ask.
+    pub digger: (usize, usize),
     left_at: Option<([f32; 3], [f32; 4], f32)>,
     restore_heading: Option<f32>,
     /// The camp menu: the ticks before it opens, or that it is open; and the ticks before it can be asked for.
@@ -335,6 +339,7 @@ impl Default for FieldState {
             random_battle: false,
             after_battle: 0,
             restoring: false,
+            digger: (0, 0),
             left_at: None,
             restore_heading: None,
             camp: CampState::Closed,
@@ -790,6 +795,18 @@ pub fn call_field<C: ScriptProcessHost>(
     call(s, Entry { field, area, point, ..Entry::default() });
 }
 
+/// Fall to another area of the field.
+pub fn fall<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, area: i32, point: String) {
+    let field = ctx.field().entry.field;
+    call(s, Entry { field, area, point, fell: true, ..Entry::default() });
+}
+
+/// Whether the player came to this area by falling.
+pub fn fell<C: ScriptProcessHost>(ctx: &mut C) -> bool {
+    let f = ctx.field();
+    f.entry.fell && !f.restoring
+}
+
 /// Stop the field's music, or fade it out.
 pub fn end_music<C: ScriptProcessHost>(ctx: &mut C, fade: bool) {
     if fade {
@@ -876,6 +893,7 @@ pub fn call_place<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, at: &Place) {
         camera: format!("01cam_{:02}", at.camera),
         place: Some((at.pos, at.rot)),
         script: None,
+        fell: false,
     };
     call(s, entry);
 }

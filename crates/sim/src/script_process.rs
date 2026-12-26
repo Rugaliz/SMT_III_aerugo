@@ -12,6 +12,7 @@ use crate::fade::FadeHost;
 use crate::field::{self, FieldHost};
 use crate::global::{GlobalHost, MOON_MOVES};
 use crate::input::Check;
+use crate::load_game;
 use crate::message::{MessageEnv, MessageHost, MessageManager};
 use crate::movie::{self, MovieHost};
 use crate::name_entry::{self, NameEntryHost};
@@ -269,6 +270,7 @@ mod cmd {
     pub const EFFECT_REMOVE: u16 = 155;
     pub const EFFECT_FILE: u16 = 205;
     pub const EFFECT_FILE_START: u16 = 206;
+    pub const EFFECT_FILE_ON_DEMON: u16 = 360;
     pub const EFFECT_FILE_OF_PACK: u16 = 208;
     pub const FLAG_CLEAR: u16 = 9;
     pub const PLAY_MUSIC_NUMBER: u16 = 12;
@@ -277,12 +279,20 @@ mod cmd {
     pub const BUTTON_HELD: u16 = 84;
     pub const LOAD_CUT: u16 = 33;
     pub const RUN_CUT: u16 = 34;
+    pub const PLAY_CUT: u16 = 170;
     pub const CLEAR_SCENE: u16 = 35;
     pub const START_CHOICE: u16 = 64;
     pub const STOP_MUSIC: u16 = 69;
     pub const WAIT_CAMERA_PATH: u16 = 85;
     pub const TURN_UNIT: u16 = 86;
     pub const CALL_FIELD: u16 = 93;
+    pub const FALL: u16 = 256;
+    pub const FELL: u16 = 254;
+    pub const DIGGERS: u16 = 353;
+    pub const DIGGER: u16 = 354;
+    pub const NEXT_DIGGER: u16 = 355;
+    pub const SEND_DIGGER: u16 = 356;
+    pub const ENDING_SAVE: u16 = 350;
     pub const CALL_EVENT: u16 = 102;
     pub const MOVE_PART: u16 = 107;
     pub const WAIT_PART: u16 = 108;
@@ -346,6 +356,8 @@ mod cmd {
     pub const END_PROCESS: u16 = 166;
     pub const MOVE_LIGHT: u16 = 198;
     pub const DISTORTION_OFF: u16 = 243;
+    pub const DISTORTION_PICTURE: u16 = 328;
+    pub const DISTORTION_OWN_PICTURE: u16 = 329;
     pub const MAP_SEEN: u16 = 273;
     pub const MAP_UNSEEN: u16 = 274;
     pub const CAST_SHADOW: u16 = 291;
@@ -898,8 +910,8 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 work.set_return(n);
                 true
             }
-            // Effect, cut (0 to 2).
-            cmd::EFFECT_FILE_START => {
+            // Effect, cut (0 to 2); and the demon it is as large as (negative: its own size).
+            cmd::EFFECT_FILE_START | cmd::EFFECT_FILE_ON_DEMON => {
                 let (n, cut) = (work.int_arg(self, 0), work.int_arg(self, 1));
                 if !(0..=LAST_EFFECT_CUT).contains(&cut) {
                     log::warn!("effect {n}: no cut {cut}");
@@ -907,6 +919,12 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 }
                 let alpha = effects::band_alpha(self.ctx.global().flag(effects::OPAQUE_BANDS));
                 self.ctx.scene().start_script_effect(n, cut as u8, alpha);
+                if index == cmd::EFFECT_FILE_ON_DEMON
+                    && let Ok(demon) = usize::try_from(work.int_arg(self, 2))
+                    && let Some(scale) = effects::demon_scale(demon)
+                {
+                    self.ctx.scene().scale_script_effect(n, scale);
+                }
                 true
             }
             cmd::IGNORE_CONFIG => {
@@ -1573,6 +1591,15 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 work.set_return(id);
                 true
             }
+            cmd::PLAY_CUT => {
+                let (n, event) = (work.int_arg(self, 1), work.int_arg(self, 0));
+                let id = cut::load(self.ctx, self.s, self.me, event, n);
+                cut::start(self.s, id);
+                work.set_return(id);
+                true
+            }
+            // The original keeps another picture for the distortion here, which it never draws with.
+            cmd::DISTORTION_PICTURE | cmd::DISTORTION_OWN_PICTURE => true,
             cmd::RUN_CUT => {
                 let id = work.int_arg(self, 0);
                 cut::start(self.s, id);
@@ -1642,6 +1669,43 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 let point = String::from_utf8_lossy(work.str_arg(2)).trim_end_matches('\0').to_string();
                 field::call_field(self.ctx, self.s, field, area, point);
                 self.s.request_end(self.me);
+                true
+            }
+            cmd::FALL => {
+                let area = work.int_arg(self, 0);
+                let point = String::from_utf8_lossy(work.str_arg(1)).trim_end_matches('\0').to_string();
+                field::fall(self.ctx, self.s, area, point);
+                self.s.request_end(self.me);
+                true
+            }
+            cmd::FELL => {
+                let v = field::fell(self.ctx);
+                work.set_return(i32::from(v));
+                true
+            }
+            cmd::DIGGERS => {
+                let count = party::digger_count(self.ctx.global());
+                self.ctx.field().digger = (0, count);
+                true
+            }
+            cmd::DIGGER => {
+                let (n, count) = self.ctx.field().digger;
+                let id = party::digger(self.ctx.global(), n, count);
+                work.set_return(i32::from(id));
+                true
+            }
+            cmd::NEXT_DIGGER => {
+                let (n, count) = &mut self.ctx.field().digger;
+                *n = if *n + 1 >= *count { 0 } else { *n + 1 };
+                true
+            }
+            cmd::SEND_DIGGER => {
+                let (n, _) = self.ctx.field().digger;
+                party::send_digger(self.ctx.global(), n);
+                true
+            }
+            cmd::ENDING_SAVE => {
+                sequence::call(self.s, load_game::SEQUENCE_ENDING, None, 0, false);
                 true
             }
             cmd::FIX_CAMERA => {

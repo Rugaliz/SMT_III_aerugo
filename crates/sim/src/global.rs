@@ -64,6 +64,9 @@ pub struct GlobalWork {
     pub terminal: (bool, i32),
     /// How long the game was played (ticks).
     pub play_time: i32,
+    /// Times the game was finished, and whether it now stands finished, to start over from.
+    pub clears: i32,
+    pub cleared: bool,
 }
 
 /// Bytes of treasure bits, the first number of the second set, and the treasures whose taking also sets an event flag
@@ -178,12 +181,13 @@ pub const MOON_SHOWN: i32 = 2;
 const MOON_AGES: i32 = 16;
 const MOON_STEP: f32 = 4500.0;
 const MOON_TREASURE: i32 = 12;
-/// Digging: counted while the first flag is set, kept while the third is, its flag reached at the given count,
-/// counted up to the most, and the counts that end it with and without the second flag.
+/// Digging: counted while the first flag is set, kept while the third is, under way at the given count, counted up to
+/// the most; and the counts it is done at, for a weak digger and a strong one.
 const DIGGING_ON: i32 = 0x502;
-const DIGGING_LONG: i32 = 0x504;
+pub const DIGGER_STRONG: i32 = 0x504;
 const DIGGING_KEPT: i32 = 0x503;
 const DIGGING_FLAG: i32 = 0x505;
+const DIGGING_DONE: i32 = 0x506;
 const DIGGING_FLAG_AT: i32 = 0x30;
 const DIGGING_MOST: i32 = 0xF0;
 const DIGGING_ENDS: [i32; 2] = [0xA0, 0x70];
@@ -260,6 +264,8 @@ impl Default for GlobalWork {
             puzzle: [0; 2],
             terminal: (false, 0),
             play_time: 0,
+            clears: 0,
+            cleared: false,
         }
     }
 }
@@ -416,8 +422,8 @@ impl GlobalWork {
             if digging == DIGGING_FLAG_AT {
                 self.set_flag(DIGGING_FLAG);
             }
-            if digging == DIGGING_ENDS[usize::from(self.flag(DIGGING_LONG))] {
-                log::info!("digging count {digging}: its end is not ported yet");
+            if digging == DIGGING_ENDS[usize::from(self.flag(DIGGER_STRONG))] {
+                self.set_flag(DIGGING_DONE);
             }
         } else if !self.flag(DIGGING_KEPT) {
             self.moon.digging = 0;
@@ -480,6 +486,25 @@ impl GlobalWork {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strong_diggers_are_done_sooner() {
+        for (strong, steps) in [(false, 0xA0), (true, 0x70)] {
+            let mut g = GlobalWork::default();
+            g.moon.state = MOON_MOVES;
+            g.set_flag(DIGGING_ON);
+            if strong {
+                g.set_flag(DIGGER_STRONG);
+            }
+            let step = |g: &mut GlobalWork| g.moon_walked(MOON_STEP + 1.0);
+            for _ in 1..steps {
+                step(&mut g);
+            }
+            assert!(g.flag(DIGGING_FLAG) && !g.flag(DIGGING_DONE));
+            step(&mut g);
+            assert!(g.flag(DIGGING_DONE));
+        }
+    }
 
     #[test]
     fn a_magatama_changes_the_heros_stats_and_leaves_none_behind() {

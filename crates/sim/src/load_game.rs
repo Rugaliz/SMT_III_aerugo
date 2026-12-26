@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use crate::event::EventHost;
 use crate::field;
+use crate::global::GlobalWork;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::save::{ENDINGS, Header, Place, SLOTS, SaveFile, Slot};
 use crate::sequence::{self, CallData, SequenceHooks};
@@ -12,6 +13,20 @@ use crate::title::{self, NoticeFile, NoticeOp, TitleHost, color_tag};
 /// The sequence, and the title's.
 pub const SEQUENCE: i32 = 3;
 pub const SEQUENCE_SUSPENDED: i32 = 5;
+/// Saving after an ending; and what comes after sequences that lead nowhere.
+pub const SEQUENCE_ENDING: i32 = 6;
+pub const SEQUENCE_NOWHERE: i32 = 0;
+/// Ticks until the title comes back from there.
+const NOWHERE_WAIT: i32 = 120;
+const NOWHERE_PROCESS: &str = "Nowhere";
+const NOWHERE_PRIORITY: u32 = 0x2AF9;
+/// The flags of the endings: that one was seen at all, the ones (flag set by the story, flag of the ending) in the order
+/// they are looked at, and the one of the downloadable story's side (plus one with the other guest).
+const ENDING_SEEN: i32 = 0x8A0;
+const ENDINGS_BY_STORY: [(i32, i32); 5] =
+    [(0x95, 0x8A4), (0x94, 0x8A5), (0x92, 0x8A1), (0x91, 0x8A3), (0x93, 0x8A2)];
+const LAST_ENDING: (i32, i32) = (0x126, 0x8A6);
+const OTHER_GUEST: i32 = 0xE80;
 /// The title comes back with its menu.
 const TITLE_MENU: i32 = 2;
 
@@ -108,6 +123,8 @@ pub trait LoadView {
     fn set_title(&mut self, text: &str);
     /// Show the list with its rows' first animations.
     fn show_list(&mut self, animations: &[i32]);
+    /// Hide the list, or show it as it was.
+    fn set_list_shown(&mut self, shown: bool);
     /// Show row `top` first.
     fn scroll_to(&mut self, top: i32);
     /// The row's animation has come to its end.
@@ -190,11 +207,26 @@ enum Select {
     MissingShown,
 }
 
+/// What is asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Asked {
+    /// Load this one, or save over it.
+    #[default]
+    Slot,
+    /// After an ending: save; leave without; really save over this one.
+    Save,
+    Leave,
+    Over,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LoadGame {
     /// The screen saves the game instead; whether it did.
     saving: bool,
     pub saved: bool,
+    /// Saving after an ending, which asks more.
+    ending: bool,
+    asked: Asked,
     /// The suspended game's screen, and where that game goes on once it is loaded.
     suspended: bool,
     place: Option<Place>,
@@ -244,6 +276,60 @@ fn begin<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>, suspended: bool) -> i32
     s.start(PROCESS, PRIORITY, 0, 0, Some(ProcessFn(run::<C>)), None, None);
     ctx.fade().fade_in(0, 0, 0, FADE_IN);
     1
+}
+
+/// The hooks of saving after an ending.
+pub fn ending_hooks<C: LoadHost>() -> SequenceHooks<C> {
+    SequenceHooks { start: Some(start_ending::<C>), end: Some(end::<C>), check: Some(check::<C>) }
+}
+
+/// The hooks of the sequence other ones fall back to: after a while the title.
+pub fn nowhere_hooks<C: LoadHost>() -> SequenceHooks<C> {
+    SequenceHooks { start: Some(start_nowhere::<C>), end: Some(end_nowhere::<C>), check: None }
+}
+
+fn start_ending<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>, _back: bool, _data: Option<CallData>) -> i32 {
+    finish(ctx.global());
+    begin(ctx, s, false);
+    let l = ctx.load_game();
+    (l.saving, l.ending) = (true, true);
+    1
+}
+
+/// The game was finished: note which ending it was.
+fn finish(g: &mut GlobalWork) {
+    let ending = if g.flag(LAST_ENDING.0) {
+        Some(LAST_ENDING.1 + i32::from(g.flag(OTHER_GUEST)))
+    } else {
+        ENDINGS_BY_STORY.iter().find(|e| g.flag(e.0)).map(|e| e.1)
+    };
+    if let Some(f) = ending {
+        g.set_flag(f);
+    }
+    g.set_flag(ENDING_SEEN);
+    (g.clears, g.cleared) = (g.clears + 1, true);
+}
+
+fn start_nowhere<C: LoadHost>(_: &mut C, s: &mut Scheduler<C>, _back: bool, _data: Option<CallData>) -> i32 {
+    let wait: Box<i32> = Box::new(NOWHERE_WAIT);
+    s.start(NOWHERE_PROCESS, NOWHERE_PRIORITY, 0, 0, Some(ProcessFn(wait_nowhere::<C>)), None, Some(wait));
+    1
+}
+
+/// (Port design: the original's own way from here to the title could not be read.)
+fn wait_nowhere<C: LoadHost>(_: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<ProcessFn<C>> {
+    let wait = s.data_mut(id)?.downcast_mut::<i32>()?;
+    *wait -= 1;
+    if *wait <= 0 {
+        sequence::call(s, title::SEQUENCE, None, 0, false);
+        s.request_end(id);
+    }
+    None
+}
+
+fn end_nowhere<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
+    s.kill_by_name(ctx, NOWHERE_PROCESS, 1);
+    0
 }
 
 /// Open the screen over what is running, to save the game.
@@ -359,11 +445,16 @@ impl LoadGame {
 fn run<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<ProcessFn<C>> {
     draw(ctx);
     match ctx.load_game().step {
-        Step::First => first(ctx),
+        Step::First => {
+            first(ctx);
+            if ctx.load_game().ending {
+                ask(ctx, Asked::Save, 0);
+            }
+        }
         Step::Check => ctx.load_game().step = Step::Headers,
         Step::Headers => read_header(ctx),
         Step::Select => choose(ctx, s),
-        Step::Question => answer(ctx),
+        Step::Question => answer(ctx, s),
         Step::Ask => answer_suspended(ctx),
         Step::GoOn => ctx.load_game().step = Step::Open,
         Step::Open => {
@@ -462,6 +553,15 @@ fn first<C: LoadHost>(ctx: &mut C) {
     (l.info, l.step) = (Info::Checking, Step::Check);
 }
 
+/// Ask, with the cursor on answer `cursor`; the questions about the ending hide the list.
+fn ask<C: LoadHost>(ctx: &mut C, asked: Asked, cursor: usize) {
+    if matches!(asked, Asked::Save | Asked::Leave) {
+        ctx.load_view().set_list_shown(false);
+    }
+    let l = ctx.load_game();
+    (l.info, l.asked, l.question, l.step) = (Info::Nothing, asked, Some(cursor), Step::Question);
+}
+
 /// One slot a tick.
 fn read_header<C: LoadHost>(ctx: &mut C) {
     let file = ctx.saves();
@@ -502,6 +602,7 @@ fn open_list<C: LoadHost>(ctx: &mut C) {
         }
         ctx.load_view().show_list(&animations);
     }
+    ctx.load_view().set_list_shown(true);
     let top = ctx.load_game().top;
     ctx.load_view().scroll_to(top);
 }
@@ -542,11 +643,13 @@ fn choose<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>) {
                 return open_list(ctx);
             }
             ctx.play_se(SE_OK);
-            let l = ctx.load_game();
-            (l.question, l.step) = (Some(1), Step::Question);
+            ask(ctx, Asked::Slot, 1);
         }
         Select::Cancelled => {
             ctx.play_se(SE_CANCEL);
+            if ctx.load_game().ending {
+                return ask(ctx, Asked::Leave, 1);
+            }
             if ctx.load_game().saving {
                 return fade_away(ctx);
             }
@@ -650,7 +753,7 @@ fn answer_suspended<C: LoadHost>(ctx: &mut C) {
     }
 }
 
-fn answer<C: LoadHost>(ctx: &mut C) {
+fn answer<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>) {
     let Some(cursor) = ctx.load_game().question else { return };
     // Later buttons are looked at only when the earlier ones are not pressed.
     let to = if ctx.pad_trigger(PAD_DOWN) {
@@ -658,11 +761,14 @@ fn answer<C: LoadHost>(ctx: &mut C) {
     } else if ctx.pad_trigger(PAD_UP) {
         0
     } else if ctx.pad_trigger(PAD_OK) {
-        ctx.play_se(if cursor == 0 { SE_LOAD } else { SE_OK });
-        return answered(ctx, cursor == 0);
+        let l = ctx.load_game();
+        // After an ending, only saving over a slot for good sounds like it.
+        let goes_on = l.asked == Asked::Over || (l.asked == Asked::Slot && !l.ending);
+        ctx.play_se(if cursor == 0 && goes_on { SE_LOAD } else { SE_OK });
+        return answered(ctx, s, cursor == 0);
     } else if ctx.pad_trigger(PAD_CANCEL) {
         ctx.play_se(SE_CANCEL);
-        return answered(ctx, false);
+        return answered(ctx, s, false);
     } else {
         return;
     };
@@ -672,9 +778,25 @@ fn answer<C: LoadHost>(ctx: &mut C) {
     ctx.load_game().question = Some(to);
 }
 
-fn answered<C: LoadHost>(ctx: &mut C, yes: bool) {
+fn answered<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>, yes: bool) {
     let l = ctx.load_game();
     l.question = None;
+    match (l.asked, yes) {
+        (Asked::Save, true) => {
+            l.headers.clear();
+            (l.chosen, l.top) = (None, 0);
+            (l.info, l.step) = (Info::Checking, Step::Check);
+            return;
+        }
+        (Asked::Save, false) => return ask(ctx, Asked::Leave, 1),
+        (Asked::Leave, false) => return ask(ctx, Asked::Save, 0),
+        (Asked::Leave, true) => {
+            l.back_to_title = true;
+            return sequence::call(s, title::SEQUENCE, Some(Rc::new(0) as CallData), 4, false);
+        }
+        (Asked::Slot, true) if l.ending => return ask(ctx, Asked::Over, 1),
+        _ => {}
+    }
     if yes && l.saving {
         (l.info, l.step) = (Info::Writing, Step::Write);
     } else if yes {
@@ -815,7 +937,14 @@ fn draw_question<C: LoadHost>(ctx: &mut C) -> bool {
     };
     let number = ctx.load_game().chosen.unwrap_or(0) + 1;
     let western = (1..=5).contains(&ctx.language());
-    let asked = if ctx.load_game().saving { "MC_MSGQUERYOVERWRITE" } else { "MC_MSGQUERYLOADFILE" };
+    let l = ctx.load_game();
+    let asked = match l.asked {
+        Asked::Slot if l.saving => "MC_MSGQUERYOVERWRITE",
+        Asked::Slot => "MC_MSGQUERYLOADFILE",
+        Asked::Save => "MC_MSGENDING",
+        Asked::Leave => "MC_MSGENDINGEXIT",
+        Asked::Over => "MC_MSGENDINGQUERYOVERWRITE",
+    };
     let text = ctx.localize(asked);
     let text = color_tag(&text.replacen("<V 0>", &digits(number, western), 1), 0);
     let (yes, no) = (ctx.localize("MC_MSGYES"), ctx.localize("MC_MSGNO"));
@@ -842,6 +971,22 @@ mod tests {
     fn list(times: &[i64]) -> LoadGame {
         let header = |&time: &i64| Some(Header { play_time: i32::from(time > 0), time, ..Header::default() });
         LoadGame { headers: times.iter().map(header).collect(), ..LoadGame::default() }
+    }
+
+    #[test]
+    fn a_finished_game_notes_its_ending() {
+        let mut g = GlobalWork::default();
+        for f in [0x91, 0x92] {
+            g.set_flag(f);
+        }
+        finish(&mut g);
+        assert!(g.flag(0x8A1) && !g.flag(0x8A3) && g.flag(ENDING_SEEN));
+        assert_eq!((g.clears, g.cleared), (1, true));
+        g.set_flag(LAST_ENDING.0);
+        g.set_flag(OTHER_GUEST);
+        finish(&mut g);
+        assert!(g.flag(0x8A7) && !g.flag(0x8A6));
+        assert_eq!(g.clears, 2);
     }
 
     #[test]

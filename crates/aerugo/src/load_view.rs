@@ -228,6 +228,12 @@ impl LoadView for TitleScreens {
         }
     }
 
+    fn set_list_shown(&mut self, shown: bool) {
+        if let Some(n) = self.load_node(LIST) {
+            self.ui.set_active(n, shown);
+        }
+    }
+
     fn scroll_to(&mut self, top: i32) {
         if let Some(l) = &mut self.saves {
             l.top = top;

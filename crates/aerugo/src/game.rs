@@ -800,6 +800,8 @@ impl SequenceHost for Game {
             aerugo_sim::trade::SEQUENCE => Some(aerugo_sim::trade::hooks()),
             aerugo_sim::terminal::SEQUENCE => Some(aerugo_sim::terminal::hooks()),
             load_game::SEQUENCE_SUSPENDED => Some(load_game::suspended_hooks()),
+            load_game::SEQUENCE_ENDING => Some(load_game::ending_hooks()),
+            load_game::SEQUENCE_NOWHERE => Some(load_game::nowhere_hooks()),
             mode_select::SEQUENCE => Some(mode_select::hooks()),
             event::SEQUENCE => Some(event::hooks()),
             field::SEQUENCE => Some(field::hooks()),

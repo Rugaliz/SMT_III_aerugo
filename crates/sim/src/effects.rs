@@ -898,8 +898,18 @@ pub fn unit_scale(id: u16, width: f32, height: f32, scale: f32) -> f32 {
     match id {
         0x102 | 0x103 | 0x108 | 0x123..=0x125 | 0x141 | 0x158 => 3.0,
         0x112 => 2.7,
-        _ => ((height * 0.5 + width) * 0.5 * scale * 0.014_285_714).clamp(0.8, 2.0),
+        _ => size_scale(width, height, scale),
     }
+}
+
+/// How large effects are on something of this size.
+fn size_scale(width: f32, height: f32, scale: f32) -> f32 {
+    ((height * 0.5 + width) * 0.5 * scale * 0.014_285_714).clamp(0.8, 2.0)
+}
+
+/// How large a changing demon's effects are, by its size alone.
+pub fn demon_scale(id: usize) -> Option<f32> {
+    crate::unit_visuals::VISUALS.get(id).map(|v| size_scale(v.size, v.height, v.scale))
 }
 
 /// A part of an effect on a unit made of separate files: its bytes, whether they are particles, where it goes, and the
@@ -1430,6 +1440,13 @@ impl Effect {
         }
         e.stand_on(stand);
         e
+    }
+
+    /// Make all its parts `s` times as large.
+    pub fn set_scale(&mut self, s: f32) {
+        for x in self.parts.iter_mut().filter_map(|p| p.shape.as_mut()) {
+            x.set_scale(s);
+        }
     }
 
     fn stand_on(&mut self, stand: Stand) {

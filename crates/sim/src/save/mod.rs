@@ -617,6 +617,8 @@ impl Slot {
         put(d, at::LEVEL, &level.to_le_bytes());
         put(d, at::DIFFICULTY, &(difficulty as u16).to_le_bytes());
         put(d, at::PLAY_TIME, &g.play_time.to_le_bytes());
+        put(d, at::CLEARS, &(g.clears as i16).to_le_bytes());
+        put(d, at::CLEARED, &i16::from(g.cleared).to_le_bytes());
         put(d, at::STATE_PLAY_TIME, &g.play_time.to_le_bytes());
         let story = STORY_FLAGS.iter().find(|s| g.stored_flag(s.1)).map_or(0, |s| s.0);
         put(d, at::STORY, &story.to_le_bytes());
@@ -667,6 +669,7 @@ impl Slot {
         };
         g.terminal = self.terminal();
         g.play_time = i32_at(d, at::STATE_PLAY_TIME);
+        (g.clears, g.cleared) = (i16_at(d, at::CLEARS), i16_at(d, at::CLEARED) != 0);
         (g.macca, g.spells) = (i32_at(d, at::MACCA), u32_at(d, at::SPELLS));
         g.blocks = Blocks(
             (0..blocks::FIELDS * blocks::AREAS)

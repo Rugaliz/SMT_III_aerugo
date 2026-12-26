@@ -2188,6 +2188,14 @@ impl SceneState {
         }
     }
 
+    /// Make what runs of script effect `n` `scale` times as large.
+    pub fn scale_script_effect(&mut self, n: i32, scale: f32) {
+        let e = self.script_effects.iter_mut().find(|(k, _)| *k == n);
+        if let Some(e) = e.and_then(|(_, e)| e.effect.as_mut()) {
+            e.set_scale(scale);
+        }
+    }
+
     /// Run particle effect `p` from now on; returns its number.
     pub fn add_particle_effect(&mut self, p: ParticleEffect) -> i32 {
         self.particle_count += 1;
