@@ -6,9 +6,11 @@ use anyhow::{Context, Result, ensure};
 
 use crate::automap::{self, AutoMap};
 use crate::blocks::{self, Block, Blocks};
+use crate::chase;
 use crate::global::{self, EVENT_FLAG_WORDS, GlobalWork, ITEMS, MAGATAMA, Moon, Unit};
 use crate::names::PEOPLE;
 use crate::script::GLOBAL_VARIABLES;
+use crate::settings::{self, Values};
 
 /// What the original encrypts its save file with.
 const KEY: &[u8; cipher::BLOCK] = b"GN9lmeVOjQxuGiRHWi0n_g0n3qswWabY";
@@ -49,6 +51,7 @@ mod at {
     pub const NAME_LENGTH: usize = 0x35;
     /// The play time again, with the game's own state.
     pub const STATE_PLAY_TIME: usize = 98;
+    pub const STATE_RUN_TIME: usize = 94;
     pub const STORY: usize = 0x55;
     pub const ENDINGS: usize = 0x57;
     pub const INTS: usize = 102;
@@ -82,6 +85,8 @@ mod at {
     pub const ENCOUNTER_DISTANCE: usize = 7638;
     pub const ENCOUNTER_COUNT: usize = 7642;
     pub const DIGGING: usize = 50302;
+    /// The settings: groups of values.
+    pub const SETTINGS: usize = 50362;
     pub const MAGATAMA_WORN: usize = 7644;
     pub const MAGATAMA: usize = 7645;
     pub const MAGATAMA_GIVEN: usize = 7709;
@@ -160,6 +165,9 @@ pub const ENDINGS: usize = 7;
 /// Places in what newer slots add.
 const SAVE_TIME: usize = 5296;
 const NAME_LANGUAGE: usize = 5449;
+/// The guest who hunts the player, and after him how far a puzzle has come.
+const CHASE: usize = 5340;
+const PUZZLE: usize = CHASE + 0x68;
 
 /// What the list of saves shows of a slot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -257,6 +265,11 @@ pub struct SaveFile {
     pub suspended_at: Place,
     /// Downloadable contents whose message was shown.
     pub contents: Vec<i32>,
+    /// As they were read: what goes with the suspended game, the system's, and what newer versions add to that (counts
+    /// for achievements, which the port only keeps).
+    addition: Vec<u8>,
+    system: Vec<u8>,
+    later_system: Vec<u8>,
 }
 
 impl std::fmt::Debug for SaveFile {
@@ -314,7 +327,15 @@ impl SaveFile {
         }
         let addition = d.get(start..start + ADDITION_BYTES).context("save file too short")?;
         let suspended_at = Place::read(addition);
+        let addition = addition.to_vec();
         start += ADDITION_BYTES;
+        let part = |at: usize, n: usize| {
+            let mut v = d.get(at..(at + n).min(d.len())).unwrap_or_default().to_vec();
+            v.resize(n, 0);
+            v
+        };
+        let system = part(start, SYSTEM_BYTES);
+        let later_system = part(start + SYSTEM_BYTES + (SLOTS + 1) * EXTRA_BYTES, LATER_SYSTEM_BYTES);
         let seen = |i: usize| d.get(start + i).is_some_and(|&b| b != 0);
         let contents = CONTENT_FLAGS.into_iter().filter(|c| seen(c.1)).map(|c| c.0).collect();
         start += SYSTEM_BYTES;
@@ -331,7 +352,7 @@ impl SaveFile {
             })
             .collect();
         let suspended = slots.pop().context("save file too short")?;
-        Ok(Self { slots, suspended, suspended_at, contents })
+        Ok(Self { slots, suspended, suspended_at, contents, addition, system, later_system })
     }
 
     pub fn slot(&self, i: usize) -> Option<&Slot> {
@@ -346,16 +367,42 @@ impl SaveFile {
             suspended: slot,
             suspended_at: Place::default(),
             contents: Vec::new(),
+            addition: vec![0; ADDITION_BYTES],
+            system: vec![0; SYSTEM_BYTES],
+            later_system: vec![0; LATER_SYSTEM_BYTES],
         }
     }
 
     /// Keep a suspended game; none empties its place.
     pub fn suspend(&mut self, game: Option<(Slot, Place)>) {
-        let empty = || {
+        self.addition.fill(0);
+        if let Some((slot, place)) = game {
+            place.write(&mut self.addition);
+            (self.suspended, self.suspended_at) = (slot, place);
+        } else {
             let e = Self::empty();
-            (e.suspended, e.suspended_at)
-        };
-        (self.suspended, self.suspended_at) = game.unwrap_or_else(empty);
+            (self.suspended, self.suspended_at) = (e.suspended, e.suspended_at);
+        }
+    }
+
+    /// Take in the saved games of another file but those it has already, each at its own place if that is free, else at
+    /// the first that is. How many were taken, and how many found no place.
+    pub fn take_in(&mut self, other: &Self) -> (usize, usize) {
+        let (mut taken, mut left) = (0, 0);
+        for (i, slot) in other.slots.iter().enumerate().filter(|(_, s)| s.header.play_time > 0) {
+            if self.slots.iter().any(|s| s.data == slot.data) {
+                continue;
+            }
+            let free = |j: &usize| self.slots[*j].header.play_time == 0;
+            match std::iter::once(i).chain(0..SLOTS).find(free) {
+                Some(j) => {
+                    self.slots[j] = slot.clone();
+                    taken += 1;
+                }
+                None => left += 1,
+            }
+        }
+        (taken, left)
     }
 
     /// Keep a saved game in slot `i`.
@@ -365,7 +412,7 @@ impl SaveFile {
         }
     }
 
-    /// The file as the original writes it (its system settings empty but for the contents seen).
+    /// The file as the original writes it.
     pub fn to_bytes(&self) -> Vec<u8> {
         cipher::encrypt(&self.plain(), KEY, IV)
     }
@@ -382,10 +429,8 @@ impl SaveFile {
             }
             d.extend(data);
         }
-        let mut addition = [0; ADDITION_BYTES];
-        self.suspended_at.write(&mut addition);
-        d.extend(addition);
-        let mut system = [0; SYSTEM_BYTES];
+        d.extend(&self.addition);
+        let mut system = self.system.clone();
         for (_, at) in CONTENT_FLAGS.iter().filter(|c| self.contents.contains(&c.0)) {
             system[*at] = 1;
         }
@@ -395,7 +440,7 @@ impl SaveFile {
             extra.resize(EXTRA_BYTES, 0);
             d.extend(extra);
         }
-        d.resize(d.len() + LATER_SYSTEM_BYTES, 0);
+        d.extend(&self.later_system);
         d
     }
 
@@ -600,8 +645,8 @@ impl Slot {
     }
 
     /// The game's state as a slot. `over`: the slot the game went on from, whose parts the port does not know are
-    /// kept. `time`: now (100 ns steps); `difficulty`: the setting.
-    pub fn new(g: &GlobalWork, over: Option<&Slot>, difficulty: i32, time: i64) -> Self {
+    /// kept. `time`: now (100 ns steps).
+    pub fn new(g: &GlobalWork, over: Option<&Slot>, settings: &Values, time: i64) -> Self {
         let full = over.filter(|s| s.data.len() == SLOT_BYTES);
         let mut data = full.map_or_else(Self::blank, |s| s.data.clone());
         let mut extra = full.map(|s| s.extra.clone()).unwrap_or_default();
@@ -615,11 +660,15 @@ impl Slot {
         }
         let level = g.party.first().map_or(0, |u| u.level);
         put(d, at::LEVEL, &level.to_le_bytes());
-        put(d, at::DIFFICULTY, &(difficulty as u16).to_le_bytes());
+        put(d, at::DIFFICULTY, &(settings[settings::GAME][settings::DIFFICULTY] as u16).to_le_bytes());
+        for (i, v) in settings.iter().flatten().enumerate() {
+            put(d, at::SETTINGS + 4 * i, &v.to_le_bytes());
+        }
         put(d, at::PLAY_TIME, &g.play_time.to_le_bytes());
         put(d, at::CLEARS, &(g.clears as i16).to_le_bytes());
         put(d, at::CLEARED, &i16::from(g.cleared).to_le_bytes());
         put(d, at::STATE_PLAY_TIME, &g.play_time.to_le_bytes());
+        put(d, at::STATE_RUN_TIME, &g.play_time.to_le_bytes());
         let story = STORY_FLAGS.iter().find(|s| g.stored_flag(s.1)).map_or(0, |s| s.0);
         put(d, at::STORY, &story.to_le_bytes());
         for i in 0..ENDINGS {
@@ -630,8 +679,19 @@ impl Slot {
         put(d, at::NAME_LENGTH, &(nick.len() as u16).to_le_bytes());
         put(&mut extra, SAVE_TIME, &time.to_le_bytes());
         put(&mut extra, NAME_LANGUAGE, &(g.names.language as i32).to_le_bytes());
+        put(&mut extra, CHASE, &g.chase);
+        put(&mut extra, PUZZLE, &g.puzzle.map(|v| v as u8));
         write_state(g, d, &mut extra);
         Self { header: Header::read(&data, Some(&extra)), data, extra }
+    }
+
+    /// The settings it was saved with: sound and game (the picture's and the controls' are the computer's). None in slots
+    /// written before the port kept them.
+    pub fn settings(&self) -> Option<Values> {
+        let values: Values = std::array::from_fn(|g| {
+            std::array::from_fn(|i| i32_at(&self.data, at::SETTINGS + 4 * (g * settings::VALUES + i)))
+        });
+        values.iter().flatten().any(|&v| v != 0).then_some(values)
     }
 
     /// Put the game's state back as it was saved.
@@ -668,6 +728,10 @@ impl Slot {
             digging: i32_at(d, at::DIGGING),
         };
         g.terminal = self.terminal();
+        if let Some(e) = self.extra.get(CHASE..PUZZLE + g.puzzle.len()) {
+            g.chase.copy_from_slice(&e[..chase::KEPT_BYTES]);
+            g.puzzle = std::array::from_fn(|i| e[PUZZLE - CHASE + i].into());
+        }
         g.play_time = i32_at(d, at::STATE_PLAY_TIME);
         (g.clears, g.cleared) = (i16_at(d, at::CLEARS), i16_at(d, at::CLEARED) != 0);
         (g.macca, g.spells) = (i32_at(d, at::MACCA), u32_at(d, at::SPELLS));
@@ -871,7 +935,14 @@ mod tests {
         g.moon.walked = 2.5;
         g.treasure_high[3] = 8;
         g.compendium.entries = vec![Unit { id: 5, level: 9, skills: vec![4], ..Unit::default() }];
-        let slot = Slot::new(&g, f.slot(1), 2, 77);
+        g.puzzle = [3, 1];
+        g.chase[4] = 6;
+        let mut values: Values = [[0; settings::VALUES]; settings::GROUPS];
+        values[settings::GAME][settings::DIFFICULTY] = 2;
+        values[settings::AUDIO][settings::MUSIC_VOLUME] = 7;
+        assert!(f.slot(1).unwrap().settings().is_none());
+        let slot = Slot::new(&g, f.slot(1), &values, 77);
+        assert_eq!(slot.settings(), Some(values));
         let h = &slot.header;
         assert_eq!((h.play_time, h.difficulty, h.time, h.name_language), (100, 2, 77, 1));
         assert_eq!((h.small_terminal, h.terminal), (true, 40));
@@ -887,6 +958,36 @@ mod tests {
         let mut back = GlobalWork::default();
         f.suspended().unwrap().restore(&mut back);
         assert_eq!(format!("{g:?}"), format!("{back:?}"));
+    }
+
+    #[test]
+    fn what_the_port_does_not_know_stays() {
+        let mut d = sample_bytes();
+        d.resize(EXTRAS + (SLOTS + 1) * EXTRA_BYTES + LATER_SYSTEM_BYTES, 0);
+        let end = d.len();
+        let system = EXTRAS - SYSTEM_BYTES;
+        for (at, v) in [(end - 300, 5), (end - 290, 6), (system + 20, 7), (system - ADDITION_BYTES + 70, 8)] {
+            d[at] = v;
+        }
+        assert_eq!(SaveFile::parse(&d).unwrap().plain(), d);
+    }
+
+    #[test]
+    fn other_saves_take_free_places() {
+        let (mut own, mut other) = (sample(), sample());
+        // The same game again is left out.
+        assert_eq!(own.take_in(&other), (0, 0));
+        // Its place is taken: the first free one.
+        for n in 1..SLOTS as u8 {
+            other.slots[1].data[at::MACCA] = n;
+            assert_eq!(own.take_in(&other), (1, 0));
+        }
+        assert_eq!((own.slots[0].data[at::MACCA], own.slots[2].data[at::MACCA]), (1, 2));
+        other.slots[1].data[at::MACCA] = 200;
+        assert_eq!(own.take_in(&other), (0, 1));
+        let mut empty = SaveFile::empty();
+        empty.take_in(&other);
+        assert_eq!(empty.slot(1).unwrap().header, other.slot(1).unwrap().header);
     }
 
     #[test]

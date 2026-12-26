@@ -6,6 +6,8 @@ use anyhow::{Context, Result, ensure};
 use crate::battle_camera::atan;
 use crate::rng::Rng;
 
+/// Bytes a suspended game keeps of him.
+pub const KEPT_BYTES: usize = 0x68;
 /// The field he hunts in, and its areas (from 0).
 pub const FIELD: i32 = 43;
 const LATER_AREAS: std::ops::RangeInclusive<i32> = 7..=10;
@@ -154,6 +156,21 @@ pub enum Doing {
     ShootsStanding,
     /// Comes through his door.
     Enters,
+}
+
+impl Doing {
+    const ALL: [Self; 10] = [
+        Self::Nothing,
+        Self::Stands,
+        Self::Waits,
+        Self::Nears,
+        Self::Follows,
+        Self::Stalks,
+        Self::Runs,
+        Self::ShootsWalking,
+        Self::ShootsStanding,
+        Self::Enters,
+    ];
 }
 
 /// Whether the music is his.
@@ -542,6 +559,69 @@ impl Chase {
         self.acts(see, rng, asks);
     }
 
+    /// What a suspended game keeps of him.
+    pub fn keep(&self) -> [u8; KEPT_BYTES] {
+        let mut d = [0; KEPT_BYTES];
+        let mut put = |at: usize, v: &[u8]| d[at..at + v.len()].copy_from_slice(v);
+        let left_as = self.left_as.unwrap_or_default() as u8;
+        put(
+            0,
+            &[
+                self.music as u8,
+                self.motion as u8,
+                left_as,
+                self.stance as u8,
+                self.doing as u8,
+                self.short.into(),
+            ],
+        );
+        let door = self.door.map(|d| DOORS[d]);
+        let cells = [self.left_at, door.map_or([0; 2], |d| d.1), self.goal, self.cell, self.player];
+        for (i, v) in cells.iter().flatten().enumerate() {
+            put(6 + 2 * i, &v.to_le_bytes());
+        }
+        put(0x1A, &i16::from(self.walks).to_le_bytes());
+        let route = self.way.and_then(|w| self.ways.routes.iter().position(|r| r.1 == w));
+        let first = self.way.map_or(0, |w| w as i32);
+        let counts = [self.since, self.last, self.left, self.at, route.map_or(-1, |r| r as i32), first];
+        for (i, v) in counts.into_iter().chain([self.blocked.into()]).enumerate() {
+            put(0x1C + 4 * i, &v.to_le_bytes());
+        }
+        let frames = self.frames.map(|f| f as f32);
+        let turns =
+            [self.far, self.aside, self.toward, self.dir, door.map_or(0.0, |d| d.2), frames[1], frames[0]];
+        for (i, v) in
+            turns.into_iter().chain([self.speed, self.pos[0], 0.0, self.pos[1], self.heading]).enumerate()
+        {
+            put(0x38 + 4 * i, &v.to_le_bytes());
+        }
+        d
+    }
+
+    /// Go on as a suspended game kept him, in the area entered.
+    pub fn take_up(&mut self, d: &[u8; KEPT_BYTES]) {
+        let half = |i: usize| i16::from_le_bytes([d[6 + 2 * i], d[7 + 2 * i]]);
+        let cell = |i: usize| [half(2 * i), half(2 * i + 1)];
+        let word = |at: usize| [d[at], d[at + 1], d[at + 2], d[at + 3]];
+        let count = |i: usize| i32::from_le_bytes(word(0x1C + 4 * i));
+        let float = |i: usize| f32::from_le_bytes(word(0x38 + 4 * i));
+        let doing = |n: u8| Doing::ALL.get(usize::from(n)).copied().unwrap_or_default();
+        self.music = if d[0] == Music::Battle as u8 { Music::Battle } else { Music::Field };
+        (self.motion, self.starts) = (d[1].into(), true);
+        self.left_as = (d[2] != 0).then(|| doing(d[2]));
+        (self.stance, self.doing, self.short) = (d[3].into(), doing(d[4]), d[5] != 0);
+        let door;
+        [self.left_at, door, self.goal, self.cell, self.player] = std::array::from_fn(cell);
+        self.door = DOORS.iter().position(|x| x.1 == door && x.2 == float(4));
+        self.walks = half(10) != 0;
+        [self.since, self.last, self.left, self.at] = std::array::from_fn(count);
+        self.way = usize::try_from(count(4)).ok().and_then(|r| self.ways.routes.get(r)).map(|r| r.1);
+        self.blocked = count(6) & 1 != 0;
+        [self.far, self.aside, self.toward, self.dir] = std::array::from_fn(float);
+        self.frames = [float(6) as i32, float(5) as i32];
+        (self.speed, self.pos, self.heading) = (float(7), [float(8), float(10)], float(11));
+    }
+
     /// After his tick: the frame his motion is at now.
     pub fn at_frame(&mut self, frame: i32) {
         self.frames = if self.starts { [frame; 2] } else { [self.frames[1], frame] };
@@ -776,6 +856,45 @@ mod tests {
 
     fn hunter() -> Chase {
         Chase { ways: row(), ..Chase::default() }
+    }
+
+    #[test]
+    fn a_suspended_hunter_goes_on() {
+        let ways = Ways {
+            size: [2, 1],
+            open: vec![true; 2],
+            routes: vec![([0; 4], 0, 1), ([0, 0, 1, 0], 4, 2)],
+            steps: vec![],
+        };
+        let c = Chase {
+            ways: ways.clone(),
+            area: 4,
+            doing: Doing::Runs,
+            stance: 7,
+            pos: [12.5, -40.0],
+            heading: 30.0,
+            dir: 150.0,
+            speed: 20.0,
+            cell: [1, 0],
+            player: [3, 4],
+            goal: [5, 6],
+            way: Some(4),
+            at: 1,
+            last: 2,
+            left: 9,
+            since: 3,
+            blocked: true,
+            motion: 2,
+            music: Music::Battle,
+            door: Some(2),
+            left_as: Some(Doing::Stands),
+            left_at: [-1, 8],
+            frames: [6, 7],
+            ..Chase::default()
+        };
+        let mut back = Chase { ways, area: 4, ..Chase::default() };
+        back.take_up(&c.keep());
+        assert_eq!(back, Chase { starts: true, ..c });
     }
 
     #[test]

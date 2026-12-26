@@ -246,6 +246,8 @@ pub struct FieldState {
     pub restoring: bool,
     /// The demon asked to dig, and how many there were to ask.
     pub digger: (usize, usize),
+    /// The hunting guest as the suspended game kept him, and whether he moves; until the field is entered.
+    pub chase_kept: Option<([u8; crate::chase::KEPT_BYTES], bool)>,
     left_at: Option<([f32; 3], [f32; 4], f32)>,
     restore_heading: Option<f32>,
     /// The camp menu: the ticks before it opens, or that it is open; and the ticks before it can be asked for.
@@ -340,6 +342,7 @@ impl Default for FieldState {
             after_battle: 0,
             restoring: false,
             digger: (0, 0),
+            chase_kept: None,
             left_at: None,
             restore_heading: None,
             camp: CampState::Closed,
@@ -891,6 +894,11 @@ pub fn call_place<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, at: &Place) {
     if at.music != 0 {
         ctx.field().music = at.music;
     }
+    let g = ctx.global();
+    let kept = std::mem::replace(&mut g.chase, [0; crate::chase::KEPT_BYTES]);
+    let hunted = kept.iter().any(|&b| b != 0) && g.flag(crate::chase::ABOUT_FLAG);
+    let moves = g.flag(crate::chase::MOVES_FLAG);
+    ctx.field().chase_kept = hunted.then_some((kept, moves));
     ctx.load_event_bundle(&key(at.field));
     let entry = Entry {
         field: at.field,
@@ -1926,6 +1934,7 @@ pub fn suspend<C: EventHost>(ctx: &mut C) -> bool {
         camera_mode: f.entry.camera_mode,
         name: place.map_or(0, i32::from),
     };
+    hunter::keep(ctx);
     ctx.suspend_game(place)
 }
 

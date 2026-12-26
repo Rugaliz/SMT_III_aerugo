@@ -266,8 +266,7 @@ impl Game {
 
     /// The game as it is, as a slot.
     fn slot_now(&self) -> Slot {
-        let difficulty = self.settings.asked(DIFFICULTY_NUMBER);
-        Slot::new(&self.global, self.loaded_slot.as_ref(), difficulty, saves_file::now())
+        Slot::new(&self.global, self.loaded_slot.as_ref(), &self.settings.kept, saves_file::now())
     }
 
     /// Change the port's own file of saved games.
@@ -1023,6 +1022,10 @@ impl LoadHost for Game {
         true
     }
     fn loaded(&mut self, slot: Slot, suspended: bool) {
+        // The sound's and the game's settings come with it; the picture's and the controls' stay this computer's.
+        if let Some(values) = slot.settings() {
+            self.settings.take_from(&values);
+        }
         self.settings.set_difficulty(slot.header.difficulty);
         self.loaded_slot = Some(slot);
         if suspended {

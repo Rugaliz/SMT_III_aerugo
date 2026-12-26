@@ -73,6 +73,8 @@ struct Args {
     language: Language,
     /// The file of saved games.
     save: Option<PathBuf>,
+    /// A file of saved games to take into the port's own.
+    import: Option<PathBuf>,
     view_texture: Option<(String, String)>,
     play_sound: Option<String>,
 }
@@ -84,6 +86,7 @@ fn parse_args() -> Result<Args> {
         quality: DEFAULT_QUALITY,
         language: Language::English,
         save: std::env::var_os("AERUGO_SAVE").map(PathBuf::from),
+        import: None,
         view_texture: None,
         play_sound: None,
     };
@@ -102,6 +105,7 @@ fn parse_args() -> Result<Args> {
                     n.parse().with_context(|| format!("--anisotropy {n:?} is not a number"))?;
             }
             "--save" => a.save = Some(it.next().context("--save needs a file")?.into()),
+            "--import-saves" => a.import = Some(it.next().context("--import-saves needs a file")?.into()),
             "--lang" => {
                 let l = it.next().context("--lang needs a language code")?;
                 a.language = Language::parse(&l).with_context(|| format!("unknown language {l:?}"))?;
@@ -352,6 +356,10 @@ fn main() -> Result<()> {
         }
     }
     game.saves_path = saves_file::path(game.settings_path.as_deref());
+    if let (Some(from), Some(own)) = (&args.import, &game.saves_path) {
+        let (taken, left) = saves_file::import(from, own)?;
+        log::info!("{taken} saved games taken from {} ({left} found no free place)", from.display());
+    }
     if let Some(path) = &game.saves_path {
         match saves_file::load(path) {
             Ok(saves) => (game.saves, game.suspended_own) = (saves.map(Rc::new), true),

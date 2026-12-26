@@ -39,6 +39,15 @@ pub fn change(path: &Path, change: impl FnOnce(&mut SaveFile)) -> Result<()> {
     std::fs::rename(&new, path).with_context(|| path.display().to_string())
 }
 
+/// Take the saved games of the file `from` (only read) into the free places of the port's own at `own`: how many were
+/// taken, and how many found none.
+pub fn import(from: &Path, own: &Path) -> Result<(usize, usize)> {
+    let other = load(from)?.with_context(|| format!("{}: no such file", from.display()))?;
+    let mut done = (0, 0);
+    change(own, |f| done = f.take_in(&other))?;
+    Ok(done)
+}
+
 /// Now, as the original counts time: 100 ns steps since the year 1, by the local clock.
 pub fn now() -> i64 {
     const TO_1970: i64 = 719_162;

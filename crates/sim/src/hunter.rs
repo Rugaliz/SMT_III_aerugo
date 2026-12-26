@@ -137,6 +137,14 @@ pub fn enter<C: EventHost>(ctx: &mut C, from: i32, through: bool) {
     let mut rng = ctx.scene().random;
     let moves = with_setting(ctx, |see| h.chase.enter(area, from, ways, see, &mut rng));
     ctx.scene().random = rng;
+    let moves = match ctx.field().chase_kept.take() {
+        // A suspended game goes on: he as well, moving or not as he was.
+        Some((kept, moved)) => {
+            h.chase.take_up(&kept);
+            moved
+        }
+        None => moves,
+    };
     ctx.global().put_flag(chase::MOVES_FLAG, moves);
     let (bundle, dir, prefab) = GUESTS[guest(ctx)];
     h.unit = Some(scene::add_unit_model(ctx, bundle, dir, prefab));
@@ -150,6 +158,13 @@ pub fn enter<C: EventHost>(ctx: &mut C, from: i32, through: bool) {
     pose(ctx, &mut h);
     log::info!("the guest is about in area {field}/{area}: {:?}", h.chase.doing);
     ctx.field().hunter = h;
+}
+
+/// What a suspended game keeps of him (zeros: he is not about).
+pub fn keep<C: ScriptProcessHost>(ctx: &mut C) {
+    let h = &ctx.field().hunter;
+    let kept = if h.here { h.chase.keep() } else { [0; chase::KEPT_BYTES] };
+    ctx.global().chase = kept;
 }
 
 fn with_setting<C: ScriptProcessHost, R>(ctx: &mut C, f: impl FnOnce(&Setting) -> R) -> R {

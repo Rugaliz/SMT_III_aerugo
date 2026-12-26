@@ -58,7 +58,9 @@ pub struct GlobalWork {
     /// Records of the boss rush: the fewest icons used, and the last.
     pub rush_records: [[i32; 2]; 40],
     pub talks: Talks,
-    /// How far a puzzle has come, as its scripts keep it: where, and whether it goes on. (Port: not kept in saves.)
+    /// The guest hunting the player when the game was suspended (zeros: none), as [`crate::chase::Chase::keep`] writes.
+    pub chase: [u8; crate::chase::KEPT_BYTES],
+    /// How far a puzzle has come, as its scripts keep it: where, and whether it goes on.
     pub puzzle: [i32; 2],
     /// The terminal used last: whether it is a small one, and its number.
     pub terminal: (bool, i32),
@@ -288,6 +290,7 @@ impl Default for GlobalWork {
             battle_music: 0,
             rush_records: [[0; 2]; 40],
             talks: Talks::default(),
+            chase: [0; crate::chase::KEPT_BYTES],
             puzzle: [0; 2],
             terminal: (false, 0),
             play_time: 0,

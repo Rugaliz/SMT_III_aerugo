@@ -200,6 +200,14 @@ impl Settings {
         }
     }
 
+    /// The sound's and the game's settings a game was saved with.
+    pub fn take_from(&mut self, values: &Values) {
+        for group in [AUDIO, GAME] {
+            self.now[group] = values[group];
+            self.kept[group] = values[group];
+        }
+    }
+
     /// The difficulty of a game loaded or started.
     pub fn set_difficulty(&mut self, v: i32) {
         self.now[GAME][DIFFICULTY] = v;

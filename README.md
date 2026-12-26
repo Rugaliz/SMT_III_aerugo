@@ -75,6 +75,7 @@ cargo run --release -- --vsync                                              # ve
 cargo run --release -- --msaa 8                                             # samples per pixel while antialiasing is on (4: default)
 cargo run --release -- --anisotropy 8                                       # anisotropic filtering (1: off, 16: default)
 cargo run --release -- --save SMT3HDDATA.sav                                # saved games for LOAD GAME
+cargo run --release -- --import-saves SMT3HDDATA.sav                        # copy them into the port's own saves
 AERUGO_SLOT=3 cargo run --release -- --save SMT3HDDATA.sav                  # go on from a slot at once
 AERUGO_FIELD=14,1,01pos_01 AERUGO_FLAGS=2,1056 cargo run --release          # start in a field, with event flags
 AERUGO_EVENT=603,14 cargo run --release                                      # start with an event, go on in a field
