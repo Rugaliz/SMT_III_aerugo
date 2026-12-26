@@ -258,7 +258,7 @@ impl Fight {
     }
 
     /// The unit at place `i` plays a motion once, in `at` ticks.
-    fn plays(&mut self, at: i32, i: usize, (motion, speed): (i32, f32)) {
+    pub(super) fn plays(&mut self, at: i32, i: usize, (motion, speed): (i32, f32)) {
         let p = self.add(at, 0, K_MOTION, 0, i, motion, 0);
         self.packets[p].f = speed;
     }

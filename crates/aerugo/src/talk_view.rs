@@ -148,6 +148,10 @@ impl TitleScreens {
     }
 }
 
+/// Where the talk windows' panels are, and where the screen's top is for those that scripts place.
+const PANEL_Y: f32 = -352.0;
+const PANEL_TOP: f32 = 380.0;
+
 impl MessageView for TitleScreens {
     fn owner_active(&self) -> bool {
         self.talk_node(|t| t.owner).is_some_and(|n| self.ui.active_self(n))
@@ -203,6 +207,18 @@ impl MessageView for TitleScreens {
     fn set_speaker_text(&mut self, text: &str) {
         if let Some(n) = self.talk_node(|t| t.speaker) {
             self.ui.set_text(n, text);
+        }
+    }
+
+    fn place_window(&mut self, i: usize, down: Option<f32>) {
+        let window = self.talk_node(|t| t.windows.get(i).copied().flatten());
+        let Some(n) = window.and_then(|n| self.ui.node(n).children.first().copied()) else { return };
+        let height = self.ui.node(n).transform.size_delta[1];
+        let p = self.ui.local_position(n);
+        let y = down.map_or(PANEL_Y, |y| PANEL_TOP - (y + height * 0.5));
+        self.ui.set_local_position(n, [p[0], y, p[2]]);
+        if let Some(picture) = &mut self.ui.node_mut(n).image {
+            picture.enabled = down.is_none();
         }
     }
 

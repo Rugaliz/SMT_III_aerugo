@@ -62,6 +62,8 @@ struct Playing {
     user: usize,
     on_enemies: bool,
     left: i32,
+    /// The event and number of an effect of an event's files.
+    item: Option<(i32, i32)>,
     /// The screen's shake it starts, and the ticks until it does.
     shake: Option<(i32, [u16; 3])>,
 }
@@ -208,7 +210,7 @@ impl Playground {
         (place, ticks): (usize, i32),
         (user, on_enemies): (usize, bool),
     ) {
-        let mut p = Playing { id: 0, place, user, on_enemies, left: ticks + 1, shake: None };
+        let mut p = Playing { id: 0, place, user, on_enemies, left: ticks + 1, item: None, shake: None };
         let Some(stand) = stand(ctx, forms, &p) else { return };
         let mut unported = std::collections::HashSet::new();
         let effect = match what {
@@ -228,6 +230,7 @@ impl Playground {
                     return log::error!("event {event} has no effect {item}");
                 };
                 let second = usize::from(crate::battle_events::CUT) - 1;
+                p.item = Some((event, item));
                 p.left = CutTimes::parse(&d).map_or(0, |t| t.length[second]) + 1;
                 p.shake = self.look(forms, &d, second, &stand, &p);
                 let rng = ctx.scene().effect_random();
@@ -435,6 +438,15 @@ impl Playground {
         });
         self.playing = playing;
         self.light(ctx, forms);
+    }
+
+    /// The effects of `event` numbered from `items.0` up to `items.1` end within `ticks`.
+    pub fn end_items(&mut self, event: i32, items: (i32, i32), ticks: i32) {
+        for p in &mut self.playing {
+            if p.item.is_some_and(|(e, n)| e == event && (items.0..items.1).contains(&n)) {
+                p.left = p.left.min(ticks);
+            }
+        }
     }
 
     pub fn clear<C: EventHost>(&mut self, ctx: &mut C) {

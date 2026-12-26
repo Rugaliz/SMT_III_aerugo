@@ -62,7 +62,7 @@ opt-level = 2
 lto = "thin"
 codegen-units = 1
 
-# Builds for players (scripts/build.sh): optimised across crates, no debug info, symbols stripped.
+# Builds for players (scripts/build.sh, scripts/build-windows.sh): optimised across crates, no debug info, symbols stripped.
 [profile.dist]
 inherits = "release"
 debug = false

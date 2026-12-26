@@ -21,8 +21,8 @@ a Vulkan renderer, SDL3 for windowing, input and audio, and a faithful reimpleme
 ## You need your own copy of the game
 
 Aerugo contains **no game data**. It needs the Steam release of *Shin Megami Tensei III: Nocturne HD
-Remaster* installed on your machine. Point Aerugo at the installation folder (the one containing
-`smt3hd_Data`) with `--game <folder>` or the `AERUGO_GAME_DIR` environment variable.
+Remaster* installed on your machine. Put Aerugo in the installation folder (the one containing `smt3hd_Data`),
+or name that folder with `--game <folder>` or the `AERUGO_GAME_DIR` environment variable.
 Please do not open issues asking for game files.
 
 ## Building
@@ -85,9 +85,11 @@ AERUGO_CAPTURE=40:logo.ppm cargo run --release -- --game "/path/to/smt3hd"  # sa
 
 ### Executables for Linux and Windows
 
-`scripts/build.sh` builds optimised executables into `dist/`: `dist/linux/smt_iii_aerugo` and
-`dist/windows/smt_iii_aerugo.exe` (cross-compiled with MinGW-w64, SDL3 built in). `--linux` or `--windows` builds
-one of them; `--clean` removes earlier build output first. Run them with `--game "/path/to/smt3hd"`.
+`scripts/build.sh` makes a clean, optimised build for Linux (`dist/linux/smt_iii_aerugo`) and
+`scripts/build-windows.sh` one for Windows (`dist/windows/smt_iii_aerugo.exe`, cross-compiled with MinGW-w64, SDL3
+built in). Copy the executable into the game's folder, the one with `smt3hd_Data`, and start it there;
+`--install "/path/to/smt3hd"` copies it for you. From anywhere else, start it with `--game "/path/to/smt3hd"`.
+Settings and saved games are kept in `~/.config/aerugo-smt3` (Linux) or `%APPDATA%\aerugo-smt3` (Windows).
 
 Besides the requirements above, the Windows build needs the MinGW-w64 cross compiler and CMake
 (Arch: `pacman -S mingw-w64-gcc cmake`; Debian/Ubuntu: `apt install gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 cmake`).

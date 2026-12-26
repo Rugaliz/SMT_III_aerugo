@@ -35,6 +35,9 @@ const HEAL_SOUND: i32 = 0x10;
 const LEAST_DIRECTION: f32 = 0.01;
 
 /// Script command numbers the port carries out.
+/// The setting of how loud voices are.
+const CONFIG_VOICE_VOLUME: u32 = 2;
+
 mod cmd {
     pub const MESSAGE: u16 = 0;
     pub const OPEN_WINDOW: u16 = 1;
@@ -213,6 +216,10 @@ mod cmd {
     pub const CAMERA_LENS: u16 = 275;
     pub const STOP_PICTURE: u16 = 362;
     pub const RUSH_RECORD: u16 = 368;
+    pub const PLACE_WINDOW: u16 = 279;
+    pub const WINDOW_BACK: u16 = 280;
+    pub const ENDING_SEEN: u16 = 405;
+    pub const WAIT_VOICE: u16 = 411;
     pub const WAIT_MUSIC_FADE: u16 = 402;
     pub const LOOP_PATH: u16 = 232;
     pub const MULTI_BLUR: u16 = 234;
@@ -781,6 +788,30 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 let (n, kind) = (work.int_arg(self, 0), work.int_arg(self, 1));
                 work.set_return(crate::battle_rewards::rush_record(self.ctx.global(), n, kind));
                 true
+            }
+            cmd::PLACE_WINDOW => {
+                if handle >= 0 {
+                    // (How far across is given too; the original does not use it.)
+                    let y = work.int_arg(self, 1);
+                    self.messages(|m, env| m.place_command(Some(y), env.view));
+                }
+                true
+            }
+            cmd::WINDOW_BACK => {
+                if handle >= 0 {
+                    self.messages(|m, env| m.place_command(None, env.view));
+                }
+                true
+            }
+            // Only the store's achievements go by the endings noted here.
+            cmd::ENDING_SEEN => {
+                log::info!("ending {} seen (achievements are not ported)", work.int_arg(self, 0));
+                true
+            }
+            // While voices are on, until the one speaking is through. (The message it also waits for is that of shops,
+            // which no event opens.)
+            cmd::WAIT_VOICE => {
+                self.ctx.config_value(CONFIG_VOICE_VOLUME) == 0 || !self.ctx.sounds().0.voice_playing()
             }
             cmd::WAIT_MUSIC_FADE => !self.ctx.sounds().0.music_fading_out(),
             cmd::PARTICLES_AT => {

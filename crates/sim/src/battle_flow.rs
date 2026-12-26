@@ -11,6 +11,7 @@ pub mod calling;
 pub mod changing;
 mod copies;
 pub mod merging;
+pub mod parts;
 pub use copies::hides_shadow;
 
 use std::rc::Rc;
@@ -87,9 +88,9 @@ const LUCK: usize = 5;
 const BIND: u16 = 0x10;
 const POISON: u16 = 0x40;
 const DEAD: u16 = 0x800;
-/// The statuses skills may put on a unit so far: shock, freeze, sleep, panic, bind, mute, poison, charm,
-/// paralysis, stone and death.
-const ILL_PORTED: u16 = 0xDFF;
+/// The statuses skills may put on a unit: shock, freeze, sleep, panic, bind, mute, poison, charm, paralysis, being a
+/// fly, stone and death.
+const ILL_PORTED: u16 = 0xFFF;
 /// Those a unit waits in another motion under, and those it stands still under.
 const ILL_WAIT: u16 = 0x1EC;
 const ILL_STILL: [u16; 4] = [SHOCK, FREEZE, BIND, 0x400];
@@ -353,7 +354,10 @@ const SWAP_FADE_AT: i32 = 4;
 const FALL_WAITED_MOST: u32 = 180;
 /// The status whose units have the sounds of another shape, and its number.
 const CHANGED: u16 = 0x200;
-const CHANGED_SOUNDS: u16 = 0xFF;
+const CHANGED_SOUNDS: u16 = FLY_DEMON;
+/// The demon a fly looks and moves like, and its figure.
+pub const FLY_DEMON: u16 = 0xFF;
+pub const FLY_FIGURE: Visual = crate::unit_visuals::VISUALS[FLY_DEMON as usize];
 /// A talk's blows: when life goes, and when one who has none left falls.
 const TALK_DRAIN_AT: i32 = 0x2D;
 const TALK_FALL_AT: i32 = 0x4B;
@@ -426,6 +430,8 @@ const APART_MOTION: i32 = 0x17;
 const SCENE_START: i32 = 2;
 /// A status put on a unit (its value) or ended, the motions that go with them, and a hurt that shakes only.
 const K_ILL: u8 = 0x13;
+/// A unit turns into a fly.
+const K_FLY: u8 = 0x2D;
 /// A support skill's effect (its bits, its steps).
 const K_SUPPORT: u8 = 0x32;
 /// The kind of skill that only gives its side more icons (its support bits are not used), and how long after the
@@ -665,6 +671,23 @@ pub enum Event {
         demon: u16,
         encounter: i32,
     },
+    /// An enemy is at `place`, unseen, where the last one there stood (the others stay where they are).
+    Appears {
+        place: usize,
+        demon: u16,
+    },
+    /// The enemies stand in their places again, by who is there.
+    EnemiesLineUp,
+    /// The effects of an event's files with these numbers (the end not counted) end in this many ticks.
+    EffectsEnd {
+        event: i32,
+        items: (i32, i32),
+        ticks: i32,
+    },
+    /// The unit at `place` is a fly from now on.
+    TurnsToFly(usize),
+    /// The unit at `place` is as large as what it is now.
+    Resized(usize),
     /// The music of that encounter starts.
     MusicOf(i32),
     /// The moon is full.
@@ -897,6 +920,9 @@ pub struct Form {
     shown: Option<bool>,
     /// It fell and waits for its script, in the motion of the ill.
     fallen_wait: bool,
+    /// It was turned into a fly: its size follows at the camera's next change, and it turns as fast as it likes.
+    resizes: bool,
+    light: bool,
     rgb: Fade,
     a: Fade,
     mv: Option<Move>,
@@ -1050,6 +1076,7 @@ pub struct Fight {
     merging: Option<merging::Merging>,
     changing: Option<changing::Changing>,
     calling: Option<calling::Calling>,
+    parts: Option<parts::Parts>,
     /// The same as it stands each tick.
     pub looks: Option<changing::Pose>,
     /// Where the points that lead a scene's units are.
@@ -1383,6 +1410,7 @@ impl Fight {
         self.merging_tick(rng, ev);
         self.changing_tick(ev);
         self.calling_tick(ev);
+        self.parts_tick(ev);
         self.main_tick(rng, ev);
         self.shots_tick(rng, ev);
         if self.camera.run {
@@ -1585,6 +1613,11 @@ impl Fight {
     fn restart_motions(&mut self, ev: &mut Vec<Event>) {
         let waiting: Vec<Event> = (0..self.forms.len()).map(|i| self.wait(i)).collect();
         for (i, f) in self.forms.iter_mut().enumerate() {
+            if f.stat & (F_USED | F_MODEL) == F_USED | F_MODEL && f.resizes {
+                f.resizes = false;
+                f.visual = Some(FLY_FIGURE);
+                ev.push(Event::Resized(i));
+            }
             if f.stat & (F_USED | F_MODEL) == F_USED | F_MODEL && f.stat & F_STAY != 0 {
                 f.stat &= !F_STAY;
                 ev.push(waiting[i].clone());
@@ -1693,7 +1726,8 @@ impl Fight {
                 continue;
             }
             let side = dir[2] * v[0] - dir[0] * v[2];
-            let a = (dot.clamp(-1.0, 1.0).acos() * ratio).clamp(-TURN_MOST, TURN_MOST);
+            let most = if f.light { f32::MAX } else { TURN_MOST };
+            let a = (dot.clamp(-1.0, 1.0).acos() * ratio).clamp(-most, most);
             let a = if side < 0.0 { -a } else { a };
             f.rot = crate::scene::quat_mul(crate::scene::quat_y(a), f.rot);
         }
@@ -1708,7 +1742,8 @@ impl Fight {
                 || self.split.is_some()
                 || self.merging.is_some()
                 || self.changing.is_some()
-                || self.calling.is_some() => {}
+                || self.calling.is_some()
+                || self.parts.is_some() => {}
             3 => next = Some(if matches!(self.end, WON | 8) { 11 } else { 5 }),
             5 if self.camera.frame >= PRESS_CAMERA_ON => next = Some(4),
             4 if !self.camera.run => next = Some(6),
@@ -1805,6 +1840,11 @@ impl Fight {
                     self.clear_packets(ev);
                     self.calling = Some(calling::Calling::new());
                 }
+                if matches!(asked, parts::COMES_APART | parts::COMES_BACK) {
+                    self.end = 0;
+                    self.clear_packets(ev);
+                    self.parts = Some(parts::Parts::new(asked));
+                }
                 if asked == copies::SCENE {
                     log::debug!("battle: the boss splits");
                     self.end = 0;
@@ -1857,6 +1897,7 @@ impl Fight {
             11 => {
                 log::debug!("battle: over ({})", self.end);
                 // The ending's own process runs one tick, or as long as a defeat takes.
+                self.ills_end_with_battle();
                 self.after = Some(self.ending_length());
                 if matches!(self.end, HERO_FELL | ALL_UNABLE) {
                     self.panels = false;
@@ -2912,8 +2953,14 @@ impl Fight {
                 // (A fall's script has no action to give.)
                 let choice = self.accept(&run.s, choice);
                 if let (scene @ 1.., false, Some(k)) = (now.scene, self.held, k) {
-                    if matches!(scene, copies::SCENE | merging::SCENE | calling::SCENE)
-                        || changing::scene(scene).is_some()
+                    if matches!(
+                        scene,
+                        copies::SCENE
+                            | merging::SCENE
+                            | calling::SCENE
+                            | parts::COMES_APART
+                            | parts::COMES_BACK
+                    ) || changing::scene(scene).is_some()
                     {
                         self.asked_scene = scene;
                         self.actions[k].command = C_SCENE;
@@ -3786,6 +3833,8 @@ impl Fight {
                 let status = if dead || kills || n + 1 < blows.len() { 0 } else { r.status };
                 if dead {
                     self.fall_visual(f, id, taker, r.shatters);
+                } else if status == CHANGED {
+                    self.add(f, 0, K_FLY, id, taker, 0, 0);
                 } else if status != 0 {
                     self.add(f, 0, K_ILL_HURT, id, taker, i32::from(status), 0);
                     self.add(f, 0, K_ILL, id, taker, i32::from(status), 0);
@@ -3991,6 +4040,9 @@ impl Fight {
             return Some(self.forms[actor].visual.unwrap_or(crate::unit_visuals::HERO).attack);
         }
         let kind = MOTION_KINDS.iter().position(|&k| k == SKILL_LOOKS[skill].motion)?;
+        if self.places[actor].unit.bad_status & STATUS == CHANGED {
+            return Some(SKILL_MOTIONS[usize::from(FLY_DEMON)][kind]);
+        }
         if self.hero(actor) {
             return Some(HERO_SKILL_MOTIONS[kind]);
         }
@@ -4259,6 +4311,20 @@ impl Fight {
         log::debug!("battle: place {actor} calls demon {demon} to place {d}");
     }
 
+    /// An enemy is at `place`, not seen yet, the others where they are.
+    pub fn appears(&mut self, place: usize, unit: Unit, form: Form) {
+        let at = (form.pos, form.home);
+        self.join(place, unit, form, &[]);
+        (self.forms[place].pos, self.forms[place].home) = at;
+    }
+
+    /// Units stand at new spots.
+    pub fn stand_at(&mut self, spots: &[(usize, [f32; 3])]) {
+        for &(i, at) in spots {
+            (self.forms[i].home, self.forms[i].pos) = (at, at);
+        }
+    }
+
     /// The unit called to `place` is there: its side at its new spots, and its turn to come if it is that side's.
     pub fn join(&mut self, place: usize, unit: Unit, form: Form, spots: &[(usize, [f32; 3])]) {
         let enemy = ENEMY.contains(&place);
@@ -4456,6 +4522,52 @@ impl Fight {
             ai.rows.iter().flatten().map(|r| i32::from(r.1)).filter(|s| among.contains(s)).collect()
         };
         (!own.is_empty()).then(|| own[rng.below(own.len() as u32) as usize])
+    }
+
+    /// The unit at place `d` is a fly from now on: every stat but its agility is 1, and its most life and magic go by
+    /// them (not an enemy's).
+    fn turns_to_fly(&mut self, d: usize, ev: &mut Vec<Event>) {
+        let u = &mut self.places[d].unit;
+        battle_rules::set_status(u, CHANGED);
+        if u.flag & 0x20 == 0 {
+            (u.max_hp, u.max_mp) = party::max_hp_mp(u);
+            (u.hp, u.mp) = (u.hp.min(u.max_hp), u.mp.min(u.max_mp));
+        }
+        log::debug!("battle: place {d} turns into a fly (life {}/{})", u.hp, u.max_hp);
+        let f = &mut self.forms[d];
+        let was = f.visual.unwrap_or(crate::unit_visuals::HERO);
+        // Its motions are a fly's at once, its size once the camera changes.
+        f.visual = Some(Visual {
+            center: was.center,
+            size: was.size,
+            height: was.height,
+            scale: was.scale,
+            one_shot: was.one_shot,
+            ..FLY_FIGURE
+        });
+        (f.resizes, f.light, f.shake, f.shake_x) = (true, true, None, 0.0);
+        if d < PLAYER.end {
+            f.rot = [0.0, 1.0, 0.0, 0.0];
+        }
+        ev.push(Event::TurnsToFly(d));
+    }
+
+    /// The battle is over: what does not last beyond it ends (shock, freeze, sleep, panic, bind, charm, being a fly,
+    /// stone).
+    fn ills_end_with_battle(&mut self) {
+        for p in &mut self.places {
+            let u = &mut p.unit;
+            let st = u.bad_status & STATUS;
+            if u.flag & 1 == 0
+                || !matches!(st, SHOCK | FREEZE | SLEEP | PANIC | BIND | CHARM | CHANGED | 0x400)
+            {
+                continue;
+            }
+            u.bad_status &= !STATUS;
+            if st == CHANGED {
+                (u.max_hp, u.max_mp) = party::max_hp_mp(u);
+            }
+        }
     }
 
     /// A turn lost to a status.
@@ -4756,6 +4868,7 @@ impl Fight {
                 }
                 log::debug!("battle: place {d} status {:#x} (its effect is not drawn yet)", u.bad_status);
             }
+            K_FLY => self.turns_to_fly(d, ev),
             K_SUPPORT => {
                 let c = &mut self.places[d].counters;
                 battle_rules::add_support(c, p.a as u32, p.b as u8);
@@ -5146,6 +5259,24 @@ mod tests {
         // It acts after the hero.
         assert_eq!(f.order[f.order_index as usize + 1], 1);
         assert_eq!(f.party_units(), vec![(3, f.places[1].unit.clone())]);
+    }
+
+    #[test]
+    fn a_unit_turned_into_a_fly_until_the_battle_ends() {
+        let mut f = fight(100, 40);
+        f.places[1] = Place { flag: IN, unit: unit(3, 61, 90, 20, [9; 6]), ..Place::default() };
+        let u = &mut f.places[1].unit;
+        (u.max_hp, u.max_mp) = party::max_hp_mp(u);
+        u.hp = u.max_hp;
+        let before = f.places[1].unit.clone();
+        let mut ev = Vec::new();
+        f.turns_to_fly(1, &mut ev);
+        assert_eq!(ev, [Event::TurnsToFly(1)]);
+        let now = &f.places[1].unit;
+        assert_eq!((now.bad_status, party::stat(now, 0), party::stat(now, AGILITY)), (CHANGED, 1, 9));
+        assert!(now.max_hp < before.max_hp && now.hp == now.max_hp);
+        f.ills_end_with_battle();
+        assert_eq!((f.places[1].unit.bad_status, f.places[1].unit.max_hp), (0, before.max_hp));
     }
 
     #[test]

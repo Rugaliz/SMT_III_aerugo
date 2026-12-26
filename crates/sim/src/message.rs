@@ -277,6 +277,8 @@ pub trait MessageView {
     fn set_line(&mut self, i: usize, line: usize, text: &str);
     /// The speaker window's name text.
     fn set_speaker_text(&mut self, text: &str);
+    /// The panel of talk window `i`: at this height with no picture behind it, or (None) as it always is.
+    fn place_window(&mut self, i: usize, down: Option<f32>);
     /// Anchored position of choice window `i`.
     fn set_window_position(&mut self, i: usize, pos: [f32; 2]);
     /// Answer `slot` of choice window `i`: whether it exists, is active, its text.
@@ -522,6 +524,9 @@ impl Default for MessageManager {
 }
 
 /// Is window `i` a talk or speaker window (the others are choice windows).
+/// The talk windows scripts place.
+const PLACED_WINDOWS: [usize; 2] = [0, 3];
+
 fn is_talk_window(i: usize) -> bool {
     i % 3 != 2
 }
@@ -602,6 +607,13 @@ impl MessageManager {
     pub fn open_window_command(&mut self, handle: i32) {
         if let Some(i) = self.inst(handle) {
             i.stat |= OPEN_REQUESTED;
+        }
+    }
+
+    /// The window-place command: the talk windows' text this far down the screen, without their picture; None: back.
+    pub fn place_command(&mut self, down: Option<i32>, view: &mut dyn MessageView) {
+        for i in PLACED_WINDOWS {
+            view.place_window(i, down.map(|y| y as f32));
         }
     }
 

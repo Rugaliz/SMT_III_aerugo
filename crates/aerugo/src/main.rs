@@ -5,7 +5,7 @@
 //!          [--lang ja|en|fr|it|de|es|zh|ko]
 //!          [view-texture <bundle> <asset path substring>] [play-sound <bundle>]
 //!
-//! The installation can also be given with `AERUGO_GAME_DIR`. `AERUGO_CAPTURE=<tick>:<file.ppm>[,...]` saves
+//! Without `--game` (or `AERUGO_GAME_DIR`) the game is looked for in the current folder, then in the program's. `AERUGO_CAPTURE=<tick>:<file.ppm>[,...]` saves
 //! the frame shown at each listed game tick as a PPM image. `AERUGO_KEYS=<tick>:<key>[,...]` presses a key (SDL
 //! scancode name, e.g. `Space`) for that one tick. `AERUGO_EXIT=<tick>` quits once that game tick is reached.
 
@@ -116,6 +116,20 @@ fn parse_args() -> Result<Args> {
         }
     }
     Ok(a)
+}
+
+/// Where the game's data is in its folder.
+const GAME_DATA: &str = "smt3hd_Data/StreamingAssets/PC";
+
+/// The folder this program is in.
+fn program_dir() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.to_path_buf())
+}
+
+/// Port design: without `--game`, the game is looked for in the folder the program is started from, then in
+/// the one it is in. The first that holds the game's data.
+fn find_game(places: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    places.into_iter().find(|dir| dir.join(GAME_DATA).is_dir())
 }
 
 /// Developer viewer: one texture, centered with its aspect ratio kept.
@@ -253,16 +267,22 @@ fn first_display(game: &mut Game, platform: &Platform, vsync: bool) {
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = parse_args()?;
+    let game_dir = match args.game.clone() {
+        Some(dir) => dir,
+        None => find_game([std::env::current_dir().ok(), program_dir()].into_iter().flatten()).context(
+            "game not found: put this program in the game's folder (the one with smt3hd_Data), \
+             or pass --game <dir>",
+        )?,
+    };
+    log::info!("game folder: {}", game_dir.display());
     let mut platform = Platform::new("Aerugo: Shin Megami Tensei III", 1280, 720)?;
     let mut gfx = Gfx::new(&platform.window, args.vsync, args.quality)?;
     log::info!("Vulkan device: {}", gfx.device_name);
 
-    let game_dir =
-        args.game.clone().context("no game installation: pass --game <dir> or set AERUGO_GAME_DIR")?;
     let mut view = None;
     if let Some((bundle, needle)) = &args.view_texture {
         let game = &game_dir;
-        let path = game.join("smt3hd_Data/StreamingAssets/PC").join(bundle);
+        let path = game.join(GAME_DATA).join(bundle);
         let ar = aerugo_unity::Archive::open(&path)?;
         let hit = ar
             .find(needle)

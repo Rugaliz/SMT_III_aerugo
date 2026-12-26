@@ -371,6 +371,12 @@ pub fn pose_of_all(b: &[Body], at: Option<V>) -> (V, V, f32) {
     (target, unit(way), len(way) + sphere(b, false).0.max(250.0) / atan(DEG_30))
 }
 
+/// The enemies' middle, and how far off they are all in view.
+pub fn enemies_ahead(b: &[Body]) -> (V, f32) {
+    let (size, middle) = sphere(b, true);
+    (middle, size / atan(DEG_20))
+}
+
 /// The unit at `of` seen from behind, before the boss at `boss`.
 pub fn before(b: &[Body], of: usize, boss: usize) -> (V, V, f32) {
     let (at, c, h) = (b[boss].middle(), b[of].middle(), b[of].height());

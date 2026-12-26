@@ -10,13 +10,17 @@ const MARK: &str = "aerugo settings 1";
 const FOLDER: &str = "aerugo-smt3";
 const FILE: &str = "settings.txt";
 
-/// `AERUGO_SETTINGS`, or the file in the user's folder of configurations.
+/// `AERUGO_SETTINGS`, or the file in the user's folder of configurations (`%APPDATA%` on Windows, else `~/.config`).
 pub fn path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("AERUGO_SETTINGS") {
         return Some(PathBuf::from(p));
     }
-    let folder = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    let folder = folder.or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))?;
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
+    let folder = if cfg!(windows) {
+        var("APPDATA")?
+    } else {
+        var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")))?
+    };
     Some(folder.join(FOLDER).join(FILE))
 }
 

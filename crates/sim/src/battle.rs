@@ -1181,6 +1181,45 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 f.follows(place, unit, battle_flow::Form::new(form.visual, form.pos, form.rot, false, None));
                 prepare_enemies(ctx, f);
             }
+            Event::Appears { place, demon } => {
+                let last = &b.forms[place];
+                let pos = last.pos;
+                if let Some(id) = b.forms[place].unit.take() {
+                    scene::remove_unit(ctx, id);
+                }
+                b.forms[place] = Form { pos, hidden: true, ..Form::called(demon, None) };
+                let form = &b.forms[place];
+                let form = battle_flow::Form::new(form.visual, form.pos, form.rot, false, None);
+                let unit = battle_flow::enemy_unit(ctx.global(), demon);
+                f.appears(place, unit, form);
+                prepare_enemies(ctx, f);
+            }
+            Event::EnemiesLineUp => {
+                for form in b.forms.iter_mut().filter(|f| f.gone) {
+                    form.used = false;
+                }
+                b.enemy_gap = battle_units::line_up_enemies(&mut b.forms, f.setup.encounter, b.enemy_gap);
+                let there = |form: &Form| form.used && form.enemy;
+                let spots: Vec<_> =
+                    (0..b.forms.len()).filter(|&i| there(&b.forms[i])).map(|i| (i, b.forms[i].pos)).collect();
+                f.stand_at(&spots);
+            }
+            Event::EffectsEnd { event, items, ticks } => b.playground.end_items(event, items, ticks),
+            Event::TurnsToFly(place) => {
+                let form = &mut b.forms[place];
+                (form.demon, form.load, form.called) = (battle_flow::FLY_DEMON, Load::Asked, true);
+                (form.pos, form.rot) = (f.forms[place].pos, f.forms[place].rot);
+                if let Some(id) = form.unit.take() {
+                    scene::remove_unit(ctx, id);
+                }
+            }
+            Event::Resized(place) => {
+                let form = &mut b.forms[place];
+                form.visual = Some(battle_flow::FLY_FIGURE);
+                if let Some(u) = form.unit.and_then(|id| ctx.scene().unit_mut(id)) {
+                    u.place.scale = [battle_flow::FLY_FIGURE.scale; 3];
+                }
+            }
             Event::MusicOf(encounter) => {
                 b.music = music_name(encounter_music(encounter), ctx.global().battle_music);
                 if let Some(name) = &b.music {
@@ -1423,7 +1462,13 @@ fn prepare<C: EventHost>(ctx: &mut C, b: &mut Battle) {
                 let (encounter, pack) = EVENT_PACKS[b.event_row];
                 if encounter != 0 && encounter == b.call.parts().0 && pack != 0 {
                     // (The port loads a scene's pack as the scene needs it: building the stage would drop it.)
-                    let ported = [merging::PACK, battle_flow::calling::PACK].contains(&pack)
+                    let ported = [
+                        merging::PACK,
+                        battle_flow::calling::PACK,
+                        battle_flow::parts::APART_PACK,
+                        battle_flow::parts::BACK_PACK,
+                    ]
+                    .contains(&pack)
                         || battle_flow::changing::SCENES.iter().any(|s| s.pack == pack)
                         || crate::battle_events::SCENES.iter().any(|s| s.pack.is_some_and(|p| p.0 == pack));
                     if !ported {
