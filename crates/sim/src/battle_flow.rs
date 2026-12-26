@@ -7,6 +7,8 @@
 //! the camera's shot changes as far as they move units, winning and escaping. The battle holds with a log line where
 //! it needs what is not ported yet (other skills and actions, some statuses, events at a fall, game over).
 
+pub mod calling;
+pub mod changing;
 mod copies;
 pub mod merging;
 pub use copies::hides_shadow;
@@ -653,6 +655,22 @@ pub enum Event {
         size: f32,
     },
     /// The points a scene's units follow start to move; they are gone.
+    /// The camera goes with two points of a model of an event's files (none: no longer).
+    ModelCamera(Option<(i32, &'static str, [usize; 2])>),
+    /// The enemies are shown, the party not.
+    ShowEnemies,
+    /// The enemy at `place` becomes `demon`, and the battle counts as another encounter from then on.
+    Becomes {
+        place: usize,
+        demon: u16,
+        encounter: i32,
+    },
+    /// The music of that encounter starts.
+    MusicOf(i32),
+    /// The moon is full.
+    FullMoon,
+    /// The files of a scene and its sounds are needed.
+    PackLoads(i32),
     PathStarts,
     PathEnds,
     /// The scene's effect starts; it is gone.
@@ -720,8 +738,16 @@ pub enum Event {
 /// What plays on a unit: a skill's first or second cut, or one of the battle's own effects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
-    Skill { skill: usize, on_target: bool },
+    Skill {
+        skill: usize,
+        on_target: bool,
+    },
     Own(i32),
+    /// An effect of an event's files.
+    Pack {
+        event: i32,
+        item: i32,
+    },
 }
 
 /// An entry of an action's time list: when its place is free again, when it is done, and its life as the action
@@ -951,6 +977,8 @@ pub struct Fight {
     pub turn: i32,
     escapes: i32,
     pub press: Press,
+    /// The icons the player's side has used up in all.
+    pub icons_used: i32,
     order: [i8; ORDER],
     order_index: i32,
     stack: Vec<Waiting>,
@@ -1020,6 +1048,10 @@ pub struct Fight {
     asked_scene: u16,
     split: Option<copies::Split>,
     merging: Option<merging::Merging>,
+    changing: Option<changing::Changing>,
+    calling: Option<calling::Calling>,
+    /// The same as it stands each tick.
+    pub looks: Option<changing::Pose>,
     /// Where the points that lead a scene's units are.
     pub path_points: Option<[[f32; 3]; merging::POINTS]>,
     /// The player's side goes next once the boss has split.
@@ -1349,6 +1381,8 @@ impl Fight {
         self.scene_tick(ev);
         self.split_tick(rng, ev);
         self.merging_tick(rng, ev);
+        self.changing_tick(ev);
+        self.calling_tick(ev);
         self.main_tick(rng, ev);
         self.shots_tick(rng, ev);
         if self.camera.run {
@@ -1670,7 +1704,11 @@ impl Fight {
     fn main_tick(&mut self, rng: &mut Rng, ev: &mut Vec<Event>) {
         let mut next = None;
         match self.phase {
-            3 if self.scene.is_some() || self.split.is_some() || self.merging.is_some() => {}
+            3 if self.scene.is_some()
+                || self.split.is_some()
+                || self.merging.is_some()
+                || self.changing.is_some()
+                || self.calling.is_some() => {}
             3 => next = Some(if matches!(self.end, WON | 8) { 11 } else { 5 }),
             5 if self.camera.frame >= PRESS_CAMERA_ON => next = Some(4),
             4 if !self.camera.run => next = Some(6),
@@ -1756,6 +1794,16 @@ impl Fight {
                     self.end = 0;
                     self.clear_packets(ev);
                     self.merging = Some(merging::Merging::new());
+                }
+                if let Some(what) = changing::scene(asked) {
+                    self.end = 0;
+                    self.clear_packets(ev);
+                    self.changing = Some(changing::Changing::new(what));
+                }
+                if asked == calling::SCENE {
+                    self.end = 0;
+                    self.clear_packets(ev);
+                    self.calling = Some(calling::Calling::new());
                 }
                 if asked == copies::SCENE {
                     log::debug!("battle: the boss splits");
@@ -2737,32 +2785,48 @@ impl Fight {
                     self.add_ill_end(0, 0, i);
                 }
             }
+            if let Some((pack, _)) = s.pack {
+                ev.push(Event::PackLoads(pack));
+            }
             ev.push(Event::SeNamed(s.sound));
         }
         if t < 0 {
             return;
         }
-        let Some(place) = ENEMY.clone().find(|&i| self.forms[i].stat & F_USED != 0) else {
+        let there = |i: usize| self.forms[i].stat & F_USED != 0;
+        let Some(place) = s.place().filter(|&i| there(i)).or_else(|| ENEMY.clone().find(|&i| there(i)))
+        else {
             (self.scene, self.end) = (None, s.end);
             return;
         };
         if t >= s.length {
             log::debug!("battle: scene {} is over", s.number);
+            ev.push(Event::ModelCamera(None));
             (self.scene, self.end) = (None, s.end);
             return;
         }
-        if t == 0 && s.alone {
-            log::debug!("battle: the effects of scene {} are not drawn yet", s.number);
+        if t == 0 && (s.alone || s.enemies) {
             self.pop_positions(None);
             self.turn_home();
-            ev.push(Event::ShowOnly(place));
+            ev.push(if s.enemies { Event::ShowEnemies } else { Event::ShowOnly(place) });
             ev.push(Event::Motion { place, motion: APART_MOTION, mode: 2, speed: 1.0 });
-            if let Some(white) = s.white_at {
-                self.add(white, 0, K_FADE_OUT, 0, place, battle_events::WHITE_TICKS, 0);
+            for &item in s.pack.map_or(&[][..], |p| p.1) {
+                let what = Effect::Pack { event: s.pack.map_or(0, |p| p.0), item };
+                ev.push(Event::Effect { what, place, ticks: 0, user: place, on_enemies: true });
+            }
+            if let Some((white, ticks)) = s.white {
+                self.add(white, 0, K_FADE_OUT, 0, place, ticks, 0);
             }
         }
         if s.gone_at == Some(t) {
             ev.push(Event::ShowOnly(PLACES));
+        }
+        if let Some(&(_, model, points)) = s.cameras.iter().find(|c| c.0 == t) {
+            let event = s.pack.map_or(0, |p| p.0);
+            ev.push(Event::ModelCamera(Some((event, model, points))));
+        }
+        if let Some((_, ticks, range)) = s.shake.filter(|k| k.0 == t) {
+            ev.push(Event::Shake { ticks, range });
         }
         if let Some((target, direction)) = battle_events::view(s.number, t) {
             ev.push(Event::Look { target, direction });
@@ -2848,7 +2912,9 @@ impl Fight {
                 // (A fall's script has no action to give.)
                 let choice = self.accept(&run.s, choice);
                 if let (scene @ 1.., false, Some(k)) = (now.scene, self.held, k) {
-                    if matches!(scene, copies::SCENE | merging::SCENE) {
+                    if matches!(scene, copies::SCENE | merging::SCENE | calling::SCENE)
+                        || changing::scene(scene).is_some()
+                    {
                         self.asked_scene = scene;
                         self.actions[k].command = C_SCENE;
                     } else {
@@ -4639,8 +4705,12 @@ impl Fight {
             }
             K_PRESS => {
                 if self.state & KEEP_ICONS == 0 {
+                    let before = self.press.total;
                     self.press.full = (self.press.full + p.a).max(0);
                     self.press.total = (self.press.total + p.b).max(0);
+                    if self.state & ENEMY_TURN == 0 {
+                        self.icons_used += before - self.press.total;
+                    }
                     log::debug!("battle: icons {} ({} full)", self.press.total, self.press.full);
                 }
             }

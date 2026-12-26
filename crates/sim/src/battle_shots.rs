@@ -47,6 +47,9 @@ const DEG_35: f32 = 0.610_865_24;
 const DEG_40: f32 = 0.698_131_7;
 const DEG_45: f32 = std::f32::consts::FRAC_PI_4;
 const FOVY: f32 = 0.698_131_7;
+/// How far behind a unit the camera stands before the biggest bosses, and the least height it keeps there.
+const BEHIND: f32 = 950.0;
+const LEAST_UP: f32 = -10.0;
 /// The eye stays this far over the ground.
 const FLOOR: f32 = -20.0;
 /// An attack's camera stays with its first pose for this long, and a reach from which it keeps it.
@@ -356,6 +359,25 @@ fn pop(b: &mut [Body], places: bool, turns: bool) {
             f.heading = f.home_heading;
         }
     }
+}
+
+/// Everyone in view, from beside the party: around the enemies' place, or around `at`. (A camera is what it looks at,
+/// the way there and how far it is.)
+pub fn pose_of_all(b: &[Body], at: Option<V>) -> (V, V, f32) {
+    let tallest = |enemy| side(b, enemy).map(Body::height).fold(0.0, f32::max);
+    let target = at.unwrap_or([0.0, -tallest(true) / 4.0, 400.0]);
+    let up = if at.is_some() { 0.75 } else { 1.0 };
+    let way = sub(target, [0.0, -tallest(false) * up, -400.0]);
+    (target, unit(way), len(way) + sphere(b, false).0.max(250.0) / atan(DEG_30))
+}
+
+/// The unit at `of` seen from behind, before the boss at `boss`.
+pub fn before(b: &[Body], of: usize, boss: usize) -> (V, V, f32) {
+    let (at, c, h) = (b[boss].middle(), b[of].middle(), b[of].height());
+    let back = unit(sub([c[0], -h, c[2]], at));
+    let eye = [c[0] + back[0] * BEHIND, (back[1] * BEHIND - h).min(LEAST_UP), c[2] + back[2] * BEHIND];
+    let way = sub(at, eye);
+    (at, unit(way), len(way))
 }
 
 fn show_all(b: &mut [Body], shown: bool) {
@@ -668,8 +690,18 @@ impl Shots {
     /// Behind the unit whose command is chosen, looking at the enemies.
     fn behind(&mut self, b: &mut [Body], i: &Info) {
         let Some(a) = i.commander.filter(|&a| b[a].there && !b[a].enemy) else { return };
+        let boss = b.iter().position(|f| f.there && f.enemy);
+        if i.formation == 10
+            && let Some(boss) = boss.filter(|&n| matches!(b[n].id, 0x108 | 0x125))
+        {
+            (self.target, self.direction, self.distance) = before(b, a, boss);
+            let at = self.target;
+            b[a].face(at);
+            return;
+        }
         let own = side(b, true).any(|f| matches!(f.id, 0x109 | 0x10D | 0x114 | 0x11F | 0x129));
-        if own || matches!(i.formation, 8..=13) {
+        let own = own || i.formation == 9 && boss.is_some_and(|n| b[n].id == 0x123);
+        if own || i.formation == 13 {
             return self.stand_in(b, "this boss's command view");
         }
         let Some(low) = heights(side(b, true)) else { return };

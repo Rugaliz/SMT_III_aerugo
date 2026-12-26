@@ -86,7 +86,38 @@ pub fn levels_wait(g: &GlobalWork) -> bool {
 
 /// Whether encounter `n` is fought again as part of the boss rush.
 pub fn in_boss_rush(g: &GlobalWork, n: i32) -> bool {
-    BOSS_RUSH.iter().any(|&(flag, e)| e == n && flag != 0 && g.flag(flag))
+    BOSS_RUSH.iter().any(|&(flag, e, ..)| e == n && flag != 0 && g.flag(flag))
+}
+
+/// What stands for a battle of the boss rush not won yet.
+const NO_RECORD: i32 = 999;
+/// Later forms of a boss count as the encounter it began with.
+const FORMS: [(i32, i32); 2] = [(993, 0x1D8), (992, 0x14E)];
+
+/// A record of the boss rush for encounter `n`, in icons used: the fewest (0), the last while it is being fought again
+/// (1), or the fewest there can be.
+pub fn rush_record(g: &GlobalWork, n: i32, kind: i32) -> i32 {
+    let Some(i) = BOSS_RUSH.iter().position(|r| r.1 == n) else { return 0 };
+    let [fewest, last] = g.rush_records[i];
+    match kind {
+        0 if fewest < 1 => NO_RECORD,
+        0 => fewest,
+        1 if !g.flag(BOSS_RUSH[i].0) => 0,
+        1 => last.max(i32::from(last == 0)),
+        _ => BOSS_RUSH[i].3,
+    }
+}
+
+/// Encounter `n` was won with `icons` used: kept when it is fought again as part of the boss rush.
+pub fn record_rush(g: &mut GlobalWork, n: i32, icons: i32) {
+    let n = FORMS.iter().find(|f| f.0 == n).map_or(n, |f| f.1);
+    let icons = if icons == 0 { 1 } else { icons };
+    let Some(i) = BOSS_RUSH.iter().position(|r| r.1 == n).filter(|&i| g.flag(BOSS_RUSH[i].0)) else { return };
+    g.rush_records[i][1] = icons;
+    if icons < rush_record(g, n, 0) {
+        g.rush_records[i][0] = icons;
+        g.set_flag(BOSS_RUSH[i].2);
+    }
 }
 
 /// What the battle has given so far: experience, macca, and up to four kinds of items with their counts.
@@ -596,5 +627,23 @@ mod tests {
         assert_eq!((g.macca, g.party[1].exp), (50, before));
         assert_eq!(level_with(&g.party[0], g.party[0].exp.into()), 7);
         assert!(levels_wait(&g));
+    }
+
+    #[test]
+    fn records_are_kept_only_in_the_boss_rush() {
+        let mut g = GlobalWork::default();
+        let (flag, n, new, fewest) = BOSS_RUSH[5];
+        record_rush(&mut g, n, 9);
+        assert_eq!([0, 1, 2].map(|k| rush_record(&g, n, k)), [NO_RECORD, 0, fewest]);
+        g.set_flag(flag);
+        assert_eq!(rush_record(&g, n, 1), 1);
+        record_rush(&mut g, n, 9);
+        record_rush(&mut g, n, 12);
+        assert_eq!([0, 1].map(|k| rush_record(&g, n, k)), [9, 12]);
+        assert!(g.flag(new));
+        // A later form counts for its boss.
+        g.set_flag(BOSS_RUSH.iter().find(|r| r.1 == 0x1D8).unwrap().0);
+        record_rush(&mut g, 993, 40);
+        assert_eq!(rush_record(&g, 0x1D8, 0), 40);
     }
 }

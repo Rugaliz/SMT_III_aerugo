@@ -215,6 +215,8 @@ struct Battle {
     /// The points a scene's units follow, and the scene's light.
     path: Option<i32>,
     path_light: Option<i32>,
+    /// The model the camera goes with, and the points it looks at and stands at.
+    model_camera: Option<(i32, [usize; 2])>,
     /// What the banner says before the turns start; the party stands further back until then.
     notice: battle_panel::Banner,
     stands_back: bool,
@@ -860,6 +862,8 @@ const IN_STOCK: u32 = 1;
 const IN_BATTLE: u32 = 2;
 /// The sound of an enemy's arrival.
 use merging::ARRIVAL_SOUND;
+/// The moon's age when it is full.
+const FULL_MOON_AGE: i32 = 8;
 /// The most macca the party carries.
 pub(crate) const MOST_MACCA: i32 = 9_999_999;
 
@@ -978,6 +982,16 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
         let points: Vec<_> = (0..merging::POINTS).map_while(point).collect();
         f.path_points = points.try_into().ok();
     }
+    f.looks = Some((b.camera.target, b.camera.direction, b.camera.distance));
+    if let Some((id, points)) = b.model_camera {
+        let (scene, view) = ctx.scene_view();
+        let unit = scene.units.iter().find(|u| u.id == id);
+        let point = |n: usize| view.bone_point(unit?, &format!("node{n:03}"), [0.0; 3]);
+        if let (Some(at), Some(eye)) = (point(points[0]), point(points[1])) {
+            b.old_view = None;
+            b.camera.look_between(at, eye);
+        }
+    }
     f.loading = b.forms.iter().any(|f| f.used && !f.gone && f.load != Load::In);
     let mut rng = ctx.scene().random;
     let mut ev = Vec::new();
@@ -1051,6 +1065,9 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
             Event::FadeIn(ticks) => ctx.fade().fade_in_from_current(ticks),
             Event::Look { target, direction } => {
                 b.old_view = None;
+                if let Some((id, _)) = b.model_camera.take() {
+                    scene::remove_unit(ctx, id);
+                }
                 b.camera.look(target, direction, 1.0);
             }
             Event::LookFrom { target, direction, distance } => {
@@ -1071,7 +1088,7 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 let away = |i: usize| without & 1 << i != 0;
                 let absent: Vec<usize> = (0..b.forms.len().min(16)).filter(|&i| away(i)).collect();
                 let used: Vec<bool> = absent.iter().map(|&i| std::mem::take(&mut b.forms[i].used)).collect();
-                b.enemy_gap = battle_units::line_up(&mut b.forms, true, b.enemy_gap);
+                b.enemy_gap = battle_units::line_up_enemies(&mut b.forms, f.setup.encounter, b.enemy_gap);
                 for (i, form) in b.forms.iter().enumerate().filter(|(_, form)| form.used && form.enemy) {
                     (f.forms[i].home, f.forms[i].pos) = (form.pos, form.pos);
                 }
@@ -1123,7 +1140,7 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 for (i, form) in battle_units::enemies(encounter) {
                     b.forms[i] = Form { load: Load::Asked, ..form };
                 }
-                b.enemy_gap = battle_units::line_up(&mut b.forms, true, b.enemy_gap);
+                b.enemy_gap = battle_units::line_up_enemies(&mut b.forms, f.setup.encounter, b.enemy_gap);
                 for (i, form) in b.forms.iter().enumerate().filter(|(_, f)| f.used && f.enemy) {
                     let unit = battle_flow::enemy_unit(ctx.global(), form.demon);
                     f.follows(i, unit, battle_flow::Form::new(form.visual, form.pos, form.rot, false, None));
@@ -1136,6 +1153,48 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
             Event::MoveIn(place) => {
                 b.old_view = None;
                 b.camera.move_in(place);
+            }
+            Event::PackLoads(event) => {
+                scene::load_pack(ctx, event, false);
+                ctx.sounds().0.load_effects(&format!("e{event:03}"));
+            }
+            Event::ModelCamera(model) => {
+                if let Some((id, _)) = b.model_camera.take() {
+                    scene::remove_unit(ctx, id);
+                }
+                if let Some((event, prefab, points)) = model {
+                    let bundle = format!("e{event:03}");
+                    let id =
+                        scene::add_unit_model(ctx, &bundle, &format!("dds3data/event_pb/{bundle}"), prefab);
+                    ctx.scene().start_motion(id, 0, 0, 0, 2);
+                    b.model_camera = Some((id, points));
+                }
+            }
+            Event::Becomes { place, demon, encounter } => {
+                if let Some(id) = b.forms[place].unit.take() {
+                    scene::remove_unit(ctx, id);
+                }
+                b.forms[place] = Form { called: false, ..Form::called(demon, None) };
+                b.enemy_gap = battle_units::line_up_enemies(&mut b.forms, encounter, b.enemy_gap);
+                let form = &b.forms[place];
+                let unit = battle_flow::enemy_unit(ctx.global(), demon);
+                f.follows(place, unit, battle_flow::Form::new(form.visual, form.pos, form.rot, false, None));
+                prepare_enemies(ctx, f);
+            }
+            Event::MusicOf(encounter) => {
+                b.music = music_name(encounter_music(encounter), ctx.global().battle_music);
+                if let Some(name) = &b.music {
+                    let (sounds, backend) = ctx.sounds();
+                    sounds.play_music_named(backend, name);
+                }
+            }
+            Event::FullMoon => ctx.global().moon.set_age(FULL_MOON_AGE),
+            Event::ShowEnemies => {
+                for form in b.forms.iter().filter(|f| f.used && !f.gone) {
+                    if let Some(id) = form.unit {
+                        ctx.scene().show_unit(id, form.enemy);
+                    }
+                }
             }
             Event::ShowOnly(place) => {
                 for (i, form) in b.forms.iter().enumerate() {
@@ -1157,6 +1216,7 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 store_party(g, f);
                 b.stored = true;
                 b.results = Some(Results::new(g, f.rewards, f.setup.encounter));
+                battle_rewards::record_rush(g, f.setup.encounter, f.icons_used);
                 ctx.load_more_text("battle", "MISCACTION");
                 ctx.load_more_text(MESSAGES.0, MESSAGES.1);
             }
@@ -1203,7 +1263,7 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                 }
                 b.forms[place] = Form::called(demon, stock);
                 if enemy {
-                    b.enemy_gap = battle_units::line_up(&mut b.forms, true, b.enemy_gap);
+                    b.enemy_gap = battle_units::line_up_enemies(&mut b.forms, f.setup.encounter, b.enemy_gap);
                 } else {
                     battle_units::line_up(&mut b.forms, false, 0.0);
                 }
@@ -1278,6 +1338,12 @@ fn store_party(g: &mut crate::global::GlobalWork, f: &Fight) {
             *slot = u;
         }
     }
+}
+
+/// The kind of music encounter `encounter` has.
+fn encounter_music(encounter: i32) -> usize {
+    let row = usize::try_from(encounter).ok().and_then(|i| ENCOUNTERS.get(i));
+    row.map_or(1, |e| usize::from(e.music.max(1)))
 }
 
 fn fade_music<C: EventHost>(ctx: &mut C, name: Option<&str>) {
@@ -1357,7 +1423,10 @@ fn prepare<C: EventHost>(ctx: &mut C, b: &mut Battle) {
                 let (encounter, pack) = EVENT_PACKS[b.event_row];
                 if encounter != 0 && encounter == b.call.parts().0 && pack != 0 {
                     // (The port loads a scene's pack as the scene needs it: building the stage would drop it.)
-                    if pack != merging::PACK {
+                    let ported = [merging::PACK, battle_flow::calling::PACK].contains(&pack)
+                        || battle_flow::changing::SCENES.iter().any(|s| s.pack == pack)
+                        || crate::battle_events::SCENES.iter().any(|s| s.pack.is_some_and(|p| p.0 == pack));
+                    if !ported {
                         log::warn!("battle event pack e{pack:03} is not ported");
                     }
                     b.event_loading = true;
@@ -1457,16 +1526,7 @@ fn main<C: EventHost>(ctx: &mut C, b: &mut Battle) {
             b.step = 1;
         }
         (2, 1) => {
-            let formation = usize::try_from(b.call.parts().0)
-                .ok()
-                .and_then(|i| crate::encounter_tables::ENCOUNTERS.get(i))
-                .map_or(0, |e| e.formation);
-            if ![0, 2, 6, 12].contains(&formation) {
-                log::warn!(
-                    "formation {formation} (a boss's own placing) is not ported: the usual one is used"
-                );
-            }
-            b.enemy_gap = battle_units::line_up(&mut b.forms, true, b.enemy_gap);
+            b.enemy_gap = battle_units::line_up_enemies(&mut b.forms, b.call.parts().0, b.enemy_gap);
             b.step = 2;
         }
         // The start camera, and the encounter blur is let go of.

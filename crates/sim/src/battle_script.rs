@@ -49,6 +49,7 @@ const CERTAIN_CRITICAL: u16 = 246;
 const PRESS_ACTIONS: u16 = 332;
 const ALL_ACTIONS: u16 = 333;
 const MY_LEVEL: u16 = 334;
+const MY_AFFINITY: u16 = 342;
 const HALF_MOON_AGE: u16 = 349;
 const CAN_LEAVE: u16 = 361;
 const STEP_CLEAR: u16 = 376;
@@ -255,6 +256,10 @@ impl ScriptHost for Host<'_, '_> {
             PRESS_ACTIONS => work.set_return(i32::from(self.places[me].counters[PRESS_COUNTER])),
             ALL_ACTIONS => work.set_return(i32::from(self.places[me].counters[ALL_COUNTER])),
             MY_LEVEL => work.set_return(i32::from(self.places[me].unit.level)),
+            MY_AFFINITY => {
+                let p = &self.places[me];
+                work.set_return(crate::battle_rules::affinity_in_force(&p.unit, &p.counters));
+            }
             HALF_MOON_AGE => work.set_return(self.around.moon_age / 2),
             CAN_LEAVE => work.set_return(i32::from(self.around.can_leave)),
             STEP_CLEAR => *self.around.step = 0,

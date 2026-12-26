@@ -28,10 +28,13 @@ use crate::sound::{self, SoundBackend, Sounds};
 /// Priority of an event's main script.
 pub const EVENT_SCRIPT_PRIORITY: u32 = 0x3EB;
 
-/// Script command numbers the port carries out.
 /// The sound of the party healed.
 const HEAL_SOUND: i32 = 0x10;
 
+/// A direction this short along every axis is none.
+const LEAST_DIRECTION: f32 = 0.01;
+
+/// Script command numbers the port carries out.
 mod cmd {
     pub const MESSAGE: u16 = 0;
     pub const OPEN_WINDOW: u16 = 1;
@@ -201,6 +204,16 @@ mod cmd {
     pub const LOAD_PACK: u16 = 200;
     pub const ADD_UNIT: u16 = 201;
     pub const SHOW_FIELD: u16 = 202;
+    pub const SHOW_STAGE: u16 = 77;
+    pub const EFFECT_ENDS: u16 = 159;
+    pub const EFFECT_LINK: u16 = 160;
+    pub const EFFECT_PUT: u16 = 156;
+    pub const UNIT_LIGHT_COLOR: u16 = 175;
+    pub const UNIT_LIGHT_DIRECTION: u16 = 176;
+    pub const CAMERA_LENS: u16 = 275;
+    pub const STOP_PICTURE: u16 = 362;
+    pub const RUSH_RECORD: u16 = 368;
+    pub const WAIT_MUSIC_FADE: u16 = 402;
     pub const LOOP_PATH: u16 = 232;
     pub const MULTI_BLUR: u16 = 234;
     pub const MULTI_BLUR_COLOR: u16 = 235;
@@ -503,6 +516,24 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
                 scene::load_pack(self.ctx, i[0], english);
             }
             cmd::SHOW_FIELD => scene::load_field(self.ctx, i[0], i[1]),
+            cmd::SHOW_STAGE => scene::load_numbered_stage(self.ctx, i[0], i[1]),
+            cmd::EFFECT_ENDS => self.ctx.scene().end_effect_loop(i[0]),
+            cmd::EFFECT_LINK => self.ctx.scene().link_effect(i[0], i[1]),
+            cmd::EFFECT_PUT => {
+                let v = self.floats(work, 1);
+                self.ctx.scene().put_effect(i[0], v);
+            }
+            cmd::UNIT_LIGHT_COLOR => {
+                let [r, g, b, ar, ag, ab] = self.floats(work, 2);
+                self.ctx.scene().change_unit_light(i[0], i[1], [[r, g, b], [ar, ag, ab]]);
+            }
+            cmd::UNIT_LIGHT_DIRECTION => {
+                let v: [f32; 3] = self.floats(work, 2);
+                if v.iter().any(|c| c.abs() > LEAST_DIRECTION) {
+                    self.ctx.scene().change_unit_light_dir(i[0], i[1], v);
+                }
+            }
+            cmd::STOP_PICTURE => self.ctx.scene().stop_picture(i[0]),
             cmd::REMOVE_FIELD => scene::clear_field(self.ctx),
             cmd::CLEAR_SCENE => scene::clear(self.ctx),
             cmd::ADD_UNIT => {
@@ -741,6 +772,17 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 work.set_return(n);
                 true
             }
+            cmd::CAMERA_LENS => {
+                let n = work.int_arg(self, 0);
+                self.ctx.field().walk.lens = usize::try_from(n).unwrap_or(0);
+                true
+            }
+            cmd::RUSH_RECORD => {
+                let (n, kind) = (work.int_arg(self, 0), work.int_arg(self, 1));
+                work.set_return(crate::battle_rewards::rush_record(self.ctx.global(), n, kind));
+                true
+            }
+            cmd::WAIT_MUSIC_FADE => !self.ctx.sounds().0.music_fading_out(),
             cmd::PARTICLES_AT => {
                 let (n, point) = (work.int_arg(self, 0), work.int_arg(self, 1));
                 self.ctx.scene().place_particles(n, point);

@@ -55,6 +55,8 @@ pub struct GlobalWork {
     pub encounters: crate::encounter::Counters,
     /// Which variant of the battle music comes next (moves on with each result screen; not saved).
     pub battle_music: u32,
+    /// Records of the boss rush: the fewest icons used, and the last.
+    pub rush_records: [[i32; 2]; 40],
     pub talks: Talks,
     /// How far a puzzle has come, as its scripts keep it: where, and whether it goes on. (Port: not kept in saves.)
     pub puzzle: [i32; 2],
@@ -253,6 +255,7 @@ impl Default for GlobalWork {
             treasure_high: [0; TREASURE_HIGH_BYTES],
             encounters: crate::encounter::Counters::default(),
             battle_music: 0,
+            rush_records: [[0; 2]; 40],
             talks: Talks::default(),
             puzzle: [0; 2],
             terminal: (false, 0),

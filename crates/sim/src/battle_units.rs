@@ -187,6 +187,113 @@ pub fn line_up(forms: &mut [Form], enemy: bool, last_gap: f32) -> f32 {
     gap
 }
 
+/// Line the enemies of encounter `encounter` up; bosses then take places and sizes of their own.
+pub fn line_up_enemies(forms: &mut [Form], encounter: i32, last_gap: f32) -> f32 {
+    let gap = line_up(forms, true, last_gap);
+    let row = usize::try_from(encounter).ok().and_then(|i| ENCOUNTERS.get(i));
+    place_bosses(forms, row.map_or(0, |e| e.formation));
+    gap
+}
+
+/// Their size, height and the middle of their sphere.
+fn resize(form: &mut Form, size: f32, height: f32, middle: [f32; 3]) {
+    if let Some(v) = &mut form.visual {
+        (v.size, v.height) = (size, height);
+        v.center[..3].copy_from_slice(&middle);
+    }
+}
+
+/// The places of bosses, by the encounter's formation.
+fn place_bosses(forms: &mut [Form], formation: u8) {
+    let there: Vec<usize> = ENEMIES.filter(|&i| forms[i].used && forms[i].enemy).collect();
+    let [first, second, third] = [0, 1, 2].map(|i| ENEMIES.start + i);
+    match formation {
+        1 | 3 => {
+            let back = if formation == 1 { 300.0 } else { 420.0 };
+            there.iter().for_each(|&i| forms[i].pos[2] += back);
+        }
+        // Three sisters beside the middle one, or the last beside the first.
+        4 => {
+            let middle = there.contains(&second);
+            let from = if middle { second } else { first };
+            if !there.contains(&from) {
+                return;
+            }
+            let [x, _, z] = forms[from].pos;
+            if middle && there.contains(&first) {
+                (forms[first].pos[0], forms[first].pos[2]) = (x - 231.0, z);
+            }
+            if there.contains(&third) {
+                let aside = if middle { 268.5 } else { 345.0 };
+                (forms[third].pos[0], forms[third].pos[2]) = (x + aside, z);
+            }
+        }
+        // One with four others about it.
+        5 => {
+            for i in there {
+                let (aside, back) = match forms[i].demon {
+                    0x116 => (0.0, 900.0),
+                    0x117 => (-100.0, 600.0),
+                    0x118 => (-200.0, 600.0),
+                    0x119 => (200.0, 600.0),
+                    0x11A => (100.0, 600.0),
+                    _ => continue,
+                };
+                forms[i].pos[0] += aside;
+                forms[i].pos[2] += back;
+            }
+        }
+        _ if !there.contains(&first) => {}
+        7 => forms[first].pos[0] -= 120.0,
+        8 => {
+            let f = &mut forms[first];
+            f.pos = [410.0, 0.0, 600.0];
+            match f.demon {
+                0x103 => resize(f, 400.0, 780.0, [410.0, -450.0, -150.0]),
+                0x124 => resize(f, 400.0, 780.0, [410.0, -450.0, -220.0]),
+                _ => {}
+            }
+        }
+        9 | 11 => {
+            let f = &mut forms[first];
+            f.pos = [0.0, 0.0, 600.0];
+            match f.demon {
+                0x102 => resize(f, 350.0, 650.0, [0.0, -390.0, -150.0]),
+                0x123 => resize(f, 350.0, 750.0, [0.0, -650.0, -230.0]),
+                0x156 => {
+                    f.pos[2] = 1000.0;
+                    let s = f.size().1;
+                    resize(f, 200.0 / s, 700.0 / s, [0.0, -375.0 / s, 250.0 / s]);
+                }
+                _ => {}
+            }
+        }
+        10 => {
+            let f = &mut forms[first];
+            f.pos = [0.0; 3];
+            match f.demon {
+                0x108 => {
+                    f.pos[2] = 1450.0;
+                    resize(f, 500.0, 1000.0, [0.0, -800.0, 150.0]);
+                }
+                0x125 => {
+                    f.pos = [0.0, -660.0, 960.0];
+                    resize(f, 600.0, 900.0, [0.0, 300.0, 100.0]);
+                }
+                _ => {}
+            }
+        }
+        13 => {
+            let f = &mut forms[first];
+            let (x, s) = (f.pos[0], f.size().1);
+            f.pos[1] -= 200.0;
+            f.pos[2] += 700.0;
+            resize(f, 200.0 / s, 1500.0 / s, [x / s, -800.0 / s, 300.0 / s]);
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +307,23 @@ mod tests {
         assert_eq!(entrance(19).1, 19);
         assert_eq!(entrance(36), (None, 128));
         assert!(alpha_fading(15) && !alpha_fading(16));
+    }
+
+    #[test]
+    fn bosses_take_their_own_places() {
+        let placed = |encounter| {
+            let mut forms = vec![Form::default(); FORMS];
+            for (i, f) in enemies(encounter) {
+                forms[i] = f;
+            }
+            line_up_enemies(&mut forms, encounter, 0.0);
+            forms
+        };
+        assert_eq!(placed(334)[4].pos, [0.0, 0.0, 600.0]);
+        assert_eq!(placed(472)[4].pos, [410.0, 0.0, 600.0]);
+        let first = &placed(473)[4];
+        assert_eq!((first.pos, first.size().0), ([0.0, -660.0, 960.0], 600.0));
+        assert_eq!(placed(782)[4].pos, [0.0, 0.0, 1450.0]);
     }
 
     #[test]

@@ -384,7 +384,9 @@ impl KernelHost for Game {
                 self.sounds.play_effect(&mut self.game_sound, n);
             }
         }
-        self.scene_screen.tick(&self.scene);
+        if !self.scene.picture_stopped() {
+            self.scene_screen.tick(&self.scene);
+        }
     }
 }
 

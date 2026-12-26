@@ -58,6 +58,8 @@ pub struct Door {
     pub back: i16,
     pub point: String,
     pub camera_mode: u8,
+    /// The settings of the camera there.
+    pub camera_lens: u8,
     pub camera: String,
     pub music: u8,
     /// Bit 1: a script runs after arriving.
@@ -122,6 +124,7 @@ pub fn parse_doors(d: &[u8]) -> Result<Vec<Door>> {
             back: i16_at(r, 54),
             point: name(&r[56..56 + NAME_BYTES]),
             camera_mode: r[68],
+            camera_lens: r[69],
             camera: name(&r[70..70 + NAME_BYTES]),
             music: r[82],
             after_flag: r[84],

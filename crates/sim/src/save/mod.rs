@@ -55,6 +55,7 @@ mod at {
     pub const FLOATS: usize = 1126;
     pub const FLAGS: usize = 2150;
     pub const ITEMS: usize = 7082;
+    pub const RUSH_RECORDS: usize = 7242;
     pub const LOANS: usize = 7562;
     pub const QUESTIONS: usize = 7626;
     pub const BELIEFS: usize = 7630;
@@ -480,6 +481,9 @@ fn write_state(g: &GlobalWork, d: &mut [u8], extra: &mut [u8]) {
         put(d, at::STOCK_LIST + 4 * i, &s.to_le_bytes());
     }
     put(d, at::STOCK_COUNT, &g.stock_count.to_le_bytes());
+    for (i, v) in g.rush_records.iter().flatten().enumerate() {
+        put(d, at::RUSH_RECORDS + 4 * i, &v.to_le_bytes());
+    }
     put(d, at::LOANS, &g.talks.loans);
     put(d, at::QUESTIONS, &g.talks.questions);
     put(d, at::BELIEFS, &g.talks.beliefs);
@@ -721,6 +725,8 @@ impl Slot {
         g.max_stock = i32_at(d, at::MAX_STOCK);
         g.stock_list = std::array::from_fn(|i| i32_at(d, at::STOCK_LIST + 4 * i));
         g.stock_count = i32_at(d, at::STOCK_COUNT);
+        g.rush_records =
+            std::array::from_fn(|i| std::array::from_fn(|k| i32_at(d, at::RUSH_RECORDS + 8 * i + 4 * k)));
         g.talks = crate::global::Talks {
             loans: std::array::from_fn(|i| d[at::LOANS + i]),
             questions: std::array::from_fn(|i| d[at::QUESTIONS + i]),

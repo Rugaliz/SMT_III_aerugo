@@ -954,6 +954,19 @@ impl ParticleEffect {
         p.color = to_bytes(std::array::from_fn(|i| c[i] * e[i]));
     }
 
+    /// Its particles don't start over any more.
+    pub fn end_loop(&mut self) {
+        match &mut self.kind {
+            Kind::Smoke { repeat, .. }
+            | Kind::Spark { repeat, .. }
+            | Kind::SparkOffset { repeat, .. }
+            | Kind::Spiral { repeat, .. }
+            | Kind::SphereAtom { repeat, .. }
+            | Kind::SphereSpiral { repeat, .. } => *repeat = false,
+            Kind::Nop => {}
+        }
+    }
+
     /// The index of the place's picture the sprites use, while not yet resolved to a file.
     pub fn own_picture(&self) -> Option<u32> {
         if let Picture::Own(i) = self.picture { Some(i) } else { None }
@@ -988,6 +1001,11 @@ impl ParticleEffect {
     pub fn place(&mut self, pos: [f32; 3], rot: [f32; 4]) {
         self.pos = pos;
         self.rot = mul(&self.file_rot, &rotation(rot));
+    }
+
+    /// Where the effect stands, turned as it is.
+    pub fn put(&mut self, pos: [f32; 3]) {
+        self.pos = pos;
     }
 
     fn start(&mut self, n: usize, rng: &mut Rng, order: &mut Rng) {

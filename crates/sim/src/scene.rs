@@ -936,6 +936,10 @@ pub struct SceneState {
     /// Effect files scripts placed, and flash shapes the field placed (their numbers shared with the particle effects').
     script_effects: Vec<(i32, ScriptEffect)>,
     flashes: Vec<(i32, FlashShape)>,
+    /// Effects that go with an object, and how far from it.
+    effect_links: Vec<(i32, i32, [f32; 3])>,
+    /// Ticks the picture still stands still.
+    stopped: i32,
     /// Particle effects and frame-animated pictures the area places at its points.
     area_particles: Vec<AreaParticles>,
     area_pictures: Vec<AreaPicture>,
@@ -2180,11 +2184,99 @@ impl SceneState {
         self.particle_count
     }
 
+    /// Particle effect `n` runs out.
+    pub fn end_effect_loop(&mut self, n: i32) {
+        if let Some((_, e)) = self.particles.iter_mut().find(|(k, _)| *k == n) {
+            e.end_loop();
+        }
+    }
+
+    /// Put effect `n` at `pos` (one that goes with an object: that far from it).
+    pub fn put_effect(&mut self, n: i32, pos: [f32; 3]) {
+        if let Some(l) = self.effect_links.iter_mut().find(|l| l.0 == n) {
+            l.2 = pos;
+        } else {
+            self.set_effect_place(n, pos, None);
+        }
+    }
+
+    fn set_effect_place(&mut self, n: i32, pos: [f32; 3], rot: Option<[f32; 4]>) {
+        if let Some((_, e)) = self.particles.iter_mut().find(|(k, _)| *k == n) {
+            match rot {
+                Some(r) => e.place(pos, r),
+                None => e.put(pos),
+            }
+        }
+        if let Some((_, e)) = self.script_effects.iter_mut().find(|(k, _)| *k == n) {
+            (e.centre, e.rot) = (pos, rot.unwrap_or(e.rot));
+        }
+    }
+
+    /// Effect `n` goes with an object from now on.
+    pub fn link_effect(&mut self, n: i32, object: i32) {
+        self.effect_links.retain(|l| l.0 != n);
+        if self.object_place(object).is_some() {
+            self.effect_links.push((n, object, [0.0; 3]));
+        } else {
+            log::warn!("effect {n}: there is no object {object} to go with");
+        }
+    }
+
+    /// Where an object is.
+    fn object_place(&self, id: i32) -> Option<([f32; 3], [f32; 4])> {
+        let p = match self.object(id)? {
+            Object::Unit(i) => &self.units.get(*i)?.place,
+            Object::Camera(i) => &self.cameras.get(*i)?.place,
+            Object::Point(i) => self.objects.points.get(*i)?,
+            _ => return None,
+        };
+        Some((p.pos, p.rot))
+    }
+
+    /// The effects that go with objects follow them.
+    fn follow_objects(&mut self) {
+        for (n, object, off) in self.effect_links.clone() {
+            if let Some((pos, rot)) = self.object_place(object) {
+                let off = turned(rot, off);
+                self.set_effect_place(n, std::array::from_fn(|i| pos[i] + off[i]), Some(rot));
+            }
+        }
+    }
+
+    /// The picture stands still for `ticks`.
+    pub fn stop_picture(&mut self, ticks: i32) {
+        self.stopped = ticks.max(1);
+    }
+
+    /// Whether the picture stands still this tick.
+    pub fn picture_stopped(&mut self) -> bool {
+        self.stopped = (self.stopped - 1).max(-1);
+        self.stopped >= 0
+    }
+
+    /// Change the light and ambient colour on a unit over `ticks`, or the way its light shines.
+    pub fn change_unit_light(&mut self, unit: i32, ticks: i32, colors: [[f32; 3]; 2]) {
+        let to = self.unit_light_now(unit);
+        self.throw_light(unit, ticks, (colors[0], colors[1], to.2));
+    }
+
+    pub fn change_unit_light_dir(&mut self, unit: i32, ticks: i32, dir: [f32; 3]) {
+        let to = self.unit_light_now(unit);
+        self.throw_light(unit, ticks, (to.0, to.1, normalized(dir)));
+    }
+
+    /// What the light on a unit is, or is changing to.
+    fn unit_light_now(&mut self, unit: i32) -> LightLook {
+        let scene = self.scene_light();
+        self.unit_mut(unit).and_then(|u| u.thrown).map_or(scene, |t| t.to.unwrap_or(t.now))
+    }
+
     /// Remove particle effect, script effect or flash shape `n`.
     pub fn remove_effect_object(&mut self, n: i32) {
         self.particles.retain(|(k, _)| *k != n);
         self.flashes.retain(|(k, _)| *k != n);
         self.script_effects.retain(|(k, _)| *k != n);
+        self.effect_links.retain(|l| l.0 != n);
     }
 
     /// Place an effect; returns its number.
@@ -2223,6 +2315,7 @@ impl SceneState {
     }
 
     fn draw_effects(&mut self) {
+        self.follow_objects();
         self.sprite_batches.clear();
         self.effect_meshes.clear();
         self.effect_models.clear();
@@ -2690,6 +2783,24 @@ pub fn load_field<C: SceneHost + ?Sized>(ctx: &mut C, event: i32, id: i32) {
         ctx.scene().map = (f, a - 1);
     }
     show_stage(ctx, event, objects, lights, field);
+}
+
+/// Show the stage of field `field`, area `area` (from 1) in place of the scene, when it isn't there already.
+pub fn load_numbered_stage<C: SceneHost + ?Sized>(ctx: &mut C, field: i32, area: i32) {
+    let name = format!("f{field:03}_{area:03}");
+    if ctx.scene().map == (field, area - 1) {
+        return;
+    }
+    let Some(model) = own_stage(&name) else { return log::error!("there is no stage {name}") };
+    let file = format!("dds3data/fld/{}/{name}.f2.bytes", model.dir.trim_start_matches("field/"));
+    let objects = match ctx.scene_file(&model.bundle, &file).map(|d| FieldObjects::parse(&d)) {
+        Some(Ok(o)) => o,
+        Some(Err(e)) => return log::error!("objects of stage {name}: {e:#}"),
+        None => return log::error!("stage {name} has no objects ({file})"),
+    };
+    let scene = ctx.scene();
+    scene.begin_area((field, area - 1));
+    place_area(ctx, objects, model);
 }
 
 /// Show the stage `prefab` an event lists, with its objects and lights (from their files).

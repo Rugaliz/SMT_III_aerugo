@@ -9,7 +9,6 @@ use crate::process::Scheduler;
 use crate::scene;
 use crate::screen_effects::{Blend, FieldDistortion};
 use crate::script_process::ScriptProcessHost;
-use crate::walk;
 
 /// What the camera looks at: nobody, a person, a box.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -337,7 +336,7 @@ pub fn camera<C: ScriptProcessHost>(ctx: &mut C) -> Option<([f32; 3], [f32; 3], 
     let fovy = match now {
         Now::Box => BOX_FOVY,
         Now::Person => PERSON_FOVY,
-        Now::Nobody => walk::FOVY,
+        Now::Nobody => ctx.field().walk.view_angle(),
     };
     if let Some(u) = ctx.scene().player_unit() {
         u.shown = false;

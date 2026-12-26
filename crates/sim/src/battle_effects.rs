@@ -223,6 +223,16 @@ impl Playground {
                 e.set_models(|n| skill_model(skill, n), &mut unported);
                 e
             }
+            What::Pack { event, item } => {
+                let Some(d) = ctx.scene().pack_item(event, item) else {
+                    return log::error!("event {event} has no effect {item}");
+                };
+                let second = usize::from(crate::battle_events::CUT) - 1;
+                p.left = CutTimes::parse(&d).map_or(0, |t| t.length[second]) + 1;
+                p.shake = self.look(forms, &d, second, &stand, &p);
+                let rng = ctx.scene().effect_random();
+                Effect::on_unit(&format!("{event}/{item}"), &d, SECOND, stand, rng, &mut unported)
+            }
             What::Own(n) => {
                 if let Some(&(_, name)) = FILES.iter().find(|f| f.0 == n) {
                     let key = format!("dds3data/battle/bed/{name}");

@@ -541,6 +541,11 @@ impl Sounds {
         }
     }
 
+    /// Whether some music is still fading out.
+    pub fn music_fading_out(&self) -> bool {
+        self.music.iter().any(|m| m.playing.is_some() && matches!(m.fade, Fade::Out { .. }))
+    }
+
     fn fade_out_channels(&mut self, b: &mut dyn SoundBackend, id: i32, seconds: f32) {
         for i in 0..MUSIC_CHANNELS {
             if self.music[i].id != id && id != -1 {

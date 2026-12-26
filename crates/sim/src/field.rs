@@ -542,6 +542,7 @@ fn go_through<C: ScriptProcessHost>(
         ctx.field().music = i32::from(door.music);
     }
     let f = ctx.field();
+    f.walk.lens = door.camera_lens.into();
     if door.after_flag != 0 {
         f.after = After {
             flags: door.after_flag,
@@ -2166,7 +2167,7 @@ fn camera<C: ScriptProcessHost>(ctx: &mut C) {
         (None, None) => {
             f.walk.tick_camera(&input, control);
             let (eye, target) = f.walk.eye_and_target();
-            (eye, target, Some(walk::FOVY))
+            (eye, target, Some(f.walk.view_angle()))
         }
     };
     if let Some(c) = &mut ctx.scene().follow {
@@ -2393,8 +2394,9 @@ fn enter<C: EventHost>(ctx: &mut C) {
             (f.walk, f.pad) = (w, false);
             return;
         }
+        let lens = Walk::lasting(ctx.field().walk.lens);
         let scene = ctx.scene();
-        let mut w = Walk::new(collision, pos, heading);
+        let mut w = Walk::new(collision, pos, heading, lens);
         if camera_mode == CAMERA_FIXED {
             let eye = scene.objects().cameras.iter().find(|c| c.place.name == camera).map(|c| c.place.pos);
             match eye {

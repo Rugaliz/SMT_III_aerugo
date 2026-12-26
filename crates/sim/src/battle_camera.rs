@@ -41,6 +41,8 @@ pub(crate) const ALL_TARGET: [f32; 3] = [-195.3, -321.2, -884.7];
 pub(crate) const ALL_DIRECTION: [f32; 3] = [0.2207, 0.2273, 0.9485];
 const ALL_DISTANCE: f32 = 1.0;
 pub const FOVY: f32 = 0.698_131_7;
+/// The field of view of cameras led by a model.
+const MODEL_FOVY: f32 = std::f32::consts::FRAC_PI_4;
 
 impl Default for BattleCamera {
     fn default() -> Self {
@@ -201,6 +203,16 @@ impl BattleCamera {
         (self.target, self.direction) = (target, direction);
         (self.distance, self.fovy) = (distance, FOVY);
         self.close = None;
+    }
+
+    /// Look at `target` from `eye`, as the models that lead the camera have it.
+    pub fn look_between(&mut self, target: [f32; 3], eye: [f32; 3]) {
+        let way: [f32; 3] = std::array::from_fn(|i| target[i] - eye[i]);
+        let distance = way.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if distance > 0.0 {
+            self.look(target, way.map(|v| v / distance), distance);
+            self.fovy = MODEL_FOVY;
+        }
     }
 
     /// Stand at `pos`, turned by `rot`.

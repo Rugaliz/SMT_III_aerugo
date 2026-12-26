@@ -32,11 +32,38 @@ const CAMERA_SPEED: [f32; 3] = [12.0, 22.0, 3.0];
 const AUTO_STARTED: f32 = 0.01;
 /// A quarter turn to the side while walking carefully (snapped to 90 degrees).
 const SIDE_TURN: f32 = 88.0;
-/// The follow camera: distance, heights of target and camera over the player, field of view (degrees).
-const DISTANCE: f32 = 500.0;
-const TARGET_Y: f32 = -150.0;
-const CAMERA_Y: f32 = -170.0;
-pub(crate) const FOVY: f32 = 43.0;
+/// The settings of the camera that follows the player, by number (those past the last are as the first): its distance,
+/// how high it looks and stands over the player, and its field of view.
+#[rustfmt::skip]
+const CAMERAS: [[f32; 4]; 25] = [
+    [500.0, -150.0, -170.0, 43.0],
+    [385.0, -160.0, -100.0, 72.0],
+    [450.0, -180.0, -220.0, 55.0],
+    [189.0, -200.0, -1240.0, 56.0],
+    [900.0, -110.0, -390.0, 30.0],
+    [470.0, -170.0, -250.0, 55.0],
+    [10.0, -50.0, -1450.0, 60.0],
+    [1200.0, -100.0, -1200.0, 60.0],
+    [1500.0, -200.0, -900.0, 60.0],
+    [700.0, -500.0, -1180.0, 60.0],
+    [1500.0, -90.0, -1600.0, 60.0],
+    [1200.0, -100.0, -850.0, 60.0],
+    [1100.0, -100.0, -1400.0, 60.0],
+    [1200.0, -100.0, -1200.0, 60.0],
+    [1000.0, -100.0, -1600.0, 60.0],
+    [1200.0, -100.0, -1200.0, 60.0],
+    [440.0, -200.0, -100.0, 60.0],
+    [500.0, -150.0, -170.0, 35.0],
+    [440.0, -190.0, -130.0, 60.0],
+    [470.0, -150.0, -210.0, 50.0],
+    [500.0, -150.0, -170.0, 43.0],
+    [500.0, -150.0, -170.0, 43.0],
+    [500.0, -150.0, -170.0, 43.0],
+    [500.0, -150.0, -170.0, 43.0],
+    [500.0, -150.0, -250.0, 45.0],
+];
+/// Settings of the overview and of close quarters, which don't last into another field.
+const PASSING: [usize; 3] = [6, 7, 1];
 /// Distance ahead of the player a reset camera first looks at.
 const TARGET_AHEAD: f32 = 80.0;
 /// Greatest distance to what is in the way, and the part of it used.
@@ -127,6 +154,8 @@ pub struct Walk {
     snap: bool,
     /// Where the camera stands, when it does not follow.
     fixed: Option<Vec3>,
+    /// The number of the camera's settings.
+    pub lens: usize,
 }
 
 /// How much of the way a fixed camera moves and turns each tick: where it looks (across, up), where it is.
@@ -210,7 +239,7 @@ impl Walk {
         &mut self.collision
     }
 
-    pub fn new(collision: Collision, pos: Vec3, heading: f32) -> Self {
+    pub fn new(collision: Collision, pos: Vec3, heading: f32, lens: usize) -> Self {
         let mut w = Self {
             collision,
             direction: -1,
@@ -219,6 +248,7 @@ impl Walk {
             heading,
             motion: motion::IDLE,
             changed: motion::IDLE,
+            lens,
             ..Self::default()
         };
         w.reset_camera();
@@ -242,6 +272,7 @@ impl Walk {
             eye: old.eye,
             target: old.target,
             fixed: old.fixed,
+            lens: old.lens,
             ..Self::default()
         }
     }
@@ -302,11 +333,25 @@ impl Walk {
         h
     }
 
+    fn lens(&self) -> [f32; 4] {
+        CAMERAS.get(self.lens).copied().unwrap_or(CAMERAS[0])
+    }
+
+    /// The camera's field of view, in degrees.
+    pub fn view_angle(&self) -> f32 {
+        self.lens()[3]
+    }
+
+    /// The settings another field starts with after `lens`.
+    pub fn lasting(lens: usize) -> usize {
+        if PASSING.contains(&lens) { 0 } else { lens }
+    }
+
     /// Keep the camera at `eye`, looking at the player.
     pub fn fix_camera(&mut self, eye: Vec3) {
         self.heading_goal = self.heading;
         let [x, y, z] = self.pos;
-        (self.eye, self.target, self.fixed) = (eye, [x, y + TARGET_Y, z], Some(eye));
+        (self.eye, self.target, self.fixed) = (eye, [x, y + self.lens()[1], z], Some(eye));
         self.camera = direction_of(self.eye, self.target);
     }
 
@@ -324,11 +369,11 @@ impl Walk {
         self.camera_goal = -self.heading;
         let (s, c) = self.camera.to_radians().sin_cos();
         let [x, y, z] = self.pos;
-        self.target = [x - s * TARGET_AHEAD, y + TARGET_Y, z - c * TARGET_AHEAD];
-        let eye = [x + s * DISTANCE, y + CAMERA_Y, z + c * DISTANCE];
+        self.target = [x - s * TARGET_AHEAD, y + self.lens()[1], z - c * TARGET_AHEAD];
+        let eye = [x + s * self.lens()[0], y + self.lens()[2], z + c * self.lens()[0]];
         (self.camera_rise, self.old_camera_rise) = (0.0, 0.0);
         (self.body.floor, self.body.slope) = (None, None);
-        let display = [x, y + TARGET_Y, z];
+        let display = [x, y + self.lens()[1], z];
         self.eye = self.in_front(eye, display, f32::MAX);
         self.snap = true;
     }
@@ -367,7 +412,11 @@ impl Walk {
     }
 
     pub fn camera_view(&self) -> FollowCamera {
-        FollowCamera { eye: Moving::at(self.eye), target: Moving::at(self.target), fovy: FOVY.to_radians() }
+        FollowCamera {
+            eye: Moving::at(self.eye),
+            target: Moving::at(self.target),
+            fovy: self.view_angle().to_radians(),
+        }
     }
 
     pub fn eye_and_target(&self) -> (Vec3, Vec3) {
@@ -561,7 +610,11 @@ impl Walk {
         let Some(face) = self.body.slope.or(self.body.floor) else { return };
         let ahead = |angle: f32| {
             let (s, c) = angle.to_radians().sin_cos();
-            let y = self.collision.height_at(face, self.pos[0] - DISTANCE * s, self.pos[2] - DISTANCE * c);
+            let y = self.collision.height_at(
+                face,
+                self.pos[0] - self.lens()[0] * s,
+                self.pos[2] - self.lens()[0] * c,
+            );
             y.map_or(0.0, |y| self.pos[1] - y)
         };
         (self.camera_rise, self.rise) = (ahead(self.camera), ahead(-self.heading));
@@ -574,7 +627,7 @@ impl Walk {
             return;
         }
         let [x, y, z] = self.pos;
-        let display = [x, y + TARGET_Y, z];
+        let display = [x, y + self.lens()[1], z];
         if let Some(fixed) = self.fixed {
             let (across, up) = FIXED_TARGET;
             for (i, share) in [across, up, across].into_iter().enumerate() {
@@ -620,10 +673,10 @@ impl Walk {
         let (hs, hc) = self.camera.to_radians().sin_cos();
         let tilt = (self.tilt + 360.0) % 360.0;
         let (vs, vc) = tilt.to_radians().sin_cos();
-        let leng = DISTANCE * tilt_factor(tilt / 360.0);
+        let leng = self.lens()[0] * tilt_factor(tilt / 360.0);
         let rise = (self.camera_rise - self.old_camera_rise) * 0.0625 + self.old_camera_rise;
         self.old_camera_rise = self.camera_rise;
-        let to = [x + hs * vc * leng, y + vs * leng + CAMERA_Y + rise, z + hc * vc * leng];
+        let to = [x + hs * vc * leng, y + vs * leng + self.lens()[2] + rise, z + hc * vc * leng];
         let to = self.in_front(to, display, VIEW_DISTANCE);
         for i in 0..3 {
             self.target[i] += (display[i] - self.target[i]) / target[i];
@@ -686,7 +739,7 @@ mod tests {
 
     #[test]
     fn running_ahead_follows_the_camera() {
-        let mut w = Walk::new(floor(), [0.0; 3], 0.0);
+        let mut w = Walk::new(floor(), [0.0; 3], 0.0, 0);
         w.give_control();
         let ahead = WalkInput { up: true, ..input() };
         for _ in 0..NO_INPUT - 1 {
@@ -702,13 +755,13 @@ mod tests {
 
     #[test]
     fn the_camera_stands_behind_and_shortens() {
-        let mut w = Walk::new(floor(), [0.0; 3], 90.0);
+        let mut w = Walk::new(floor(), [0.0; 3], 90.0, 0);
         for _ in 0..100 {
             w.tick_camera(&input(), true);
         }
         // Heading 90 faces +x, so the camera is on the -x side.
         assert!(w.eye[0] < -400.0 && w.eye[0] > -440.0, "{:?}", w.eye);
-        assert!((w.target[1] - TARGET_Y).abs() < 1.0);
+        assert!((w.target[1] - CAMERAS[0][1]).abs() < 1.0);
     }
 
     #[test]
@@ -716,5 +769,16 @@ mod tests {
         assert_eq!(tilt_factor(0.0), 1.0);
         assert_eq!(tilt_factor(0.25), 0.5);
         assert!(tilt_factor(0.1) < 1.0);
+    }
+
+    #[test]
+    fn the_camera_has_settings_by_number() {
+        let near = Walk::new(floor(), [0.0; 3], 0.0, 0);
+        let far = Walk::new(floor(), [0.0; 3], 0.0, 8);
+        assert_eq!((near.view_angle(), far.view_angle()), (43.0, 60.0));
+        assert!(far.eye[2].abs() > near.eye[2].abs());
+        assert_eq!([0, 1, 6, 7, 8].map(Walk::lasting), [0, 0, 0, 0, 8]);
+        // Those past the last are as the first.
+        assert_eq!(Walk::new(floor(), [0.0; 3], 0.0, 30).view_angle(), 43.0);
     }
 }

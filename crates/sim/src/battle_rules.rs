@@ -345,6 +345,17 @@ pub fn affinity_row(u: &Unit) -> i32 {
     demon(u).1.into()
 }
 
+/// The number of the affinity row that holds for a unit now.
+pub fn affinity_in_force(u: &Unit, counters: &[i16; COUNTERS]) -> i32 {
+    match (status(u), counters[ROW_OVERRIDE]) {
+        (FLY, _) => FLY_ROW as i32,
+        (STONE, _) => STONE_ROW as i32,
+        (_, row @ 1..) => row.into(),
+        _ if u.flag & HERO != 0 => 0,
+        _ => affinity_row(u),
+    }
+}
+
 /// A unit's own affinity: its demon's row (the hero: row 0), the petrified row when petrified.
 fn unit_affinity(u: &Unit, attr: usize, difficulty: i32) -> u32 {
     let row = if u.flag & HERO != 0 { 0 } else { usize::try_from(demon(u).1).unwrap_or(0) };
