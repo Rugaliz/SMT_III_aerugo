@@ -89,6 +89,7 @@ pub mod people;
 pub mod picture;
 pub mod process;
 pub mod puzzle;
+pub mod puzzle_game;
 pub mod quake;
 mod reward_tables;
 pub mod rings;

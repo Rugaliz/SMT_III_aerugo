@@ -30,6 +30,7 @@ mod movie;
 mod name_view;
 mod place_view;
 mod player_files;
+mod puzzle_view;
 mod saves_file;
 mod scene_view;
 mod settings_file;

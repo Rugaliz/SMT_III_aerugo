@@ -59,6 +59,10 @@ impl FieldView for TitleScreens {
         self.draw_terminal(screen);
     }
 
+    fn show_puzzle(&mut self, screen: Option<&aerugo_sim::puzzle_game::PuzzleScreen>) {
+        self.draw_puzzle(screen);
+    }
+
     fn show_place(&mut self, screen: Option<&PlaceScreen>) {
         self.draw_place(screen);
     }

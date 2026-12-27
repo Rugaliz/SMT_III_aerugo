@@ -97,12 +97,12 @@ const TEXT_NEXT: u8 = 0xE;
 const MODELS: i32 = 6;
 const CAMERA_BACK: f32 = -400.0;
 const CAMERA_FOVY: f32 = 0.755_19;
-const LIGHT: [f32; 3] = [1.0; 3];
+pub const LIGHT: [f32; 3] = [1.0; 3];
 const LIGHT_DIR: [f32; 3] = [0.96, 0.36, 0.44];
-const AMBIENT: [f32; 3] = [0.48, 0.45, 0.54];
+pub const AMBIENT: [f32; 3] = [0.48, 0.45, 0.54];
 const FOG_COLOR: [f32; 3] = [0.1; 3];
 const FOG: [f32; 4] = [255.0, 255.0, 2000.0, 30000.0];
-const SOFTEN: (f32, f32) = (0.0, 5.0);
+pub const SOFTEN: (f32, f32) = (0.0, 5.0);
 /// Ticks a new model waits before it is shown.
 const MODEL_WAITS: u8 = 3;
 /// A cursed hero's waiting motion, and the demons whose picture is added to what is behind.

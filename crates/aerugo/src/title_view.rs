@@ -133,6 +133,7 @@ pub struct TitleScreens {
     pub(crate) terminal: Option<Option<NodeId>>,
     /// The map, while it is open.
     pub(crate) map: Option<crate::map_view::MapNodes>,
+    pub(crate) puzzle: Option<crate::puzzle_view::PuzzleNodes>,
     pub(crate) prompt: Option<NodeId>,
     pub(crate) location: Option<NodeId>,
     pub(crate) location_shown: bool,
@@ -176,6 +177,7 @@ impl TitleScreens {
             camp: None,
             place: None,
             map: None,
+            puzzle: None,
             terminal: None,
             prompt: None,
             location: None,

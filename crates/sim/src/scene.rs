@@ -957,6 +957,8 @@ pub struct SceneState {
     pub sprite_batches: Vec<SpriteBatch>,
     effect_rng: Rng,
     pub effect_meshes: Vec<EffectMesh>,
+    /// Meshes of a game of its own (the block puzzle's board), drawn until they are changed.
+    pub board: Vec<EffectMesh>,
     pub effect_models: Vec<EffectModel>,
     /// An effect asked for the stage's light to swing round.
     pub light_swings: bool,
@@ -2401,6 +2403,7 @@ impl SceneState {
         self.follow_objects();
         self.sprite_batches.clear();
         self.effect_meshes.clear();
+        self.effect_meshes.extend_from_slice(&self.board);
         self.effect_models.clear();
         // From the camera to what it looks at: its forward way as drawn (the view turns by (x, -y, z, w), `turned`
         // by the inverse of its rotation), back in the original's axes (y down).

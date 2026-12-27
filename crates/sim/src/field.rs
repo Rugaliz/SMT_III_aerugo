@@ -426,6 +426,8 @@ pub trait FieldView {
     fn show_terminal(&mut self, screen: Option<&crate::terminal::TerminalScreen>);
     /// Show a fountain's or shop's interface as it is this tick, or put it away.
     fn show_place(&mut self, screen: Option<&crate::facility::PlaceScreen>);
+    /// Show the block puzzle's interface, or take it away.
+    fn show_puzzle(&mut self, _screen: Option<&crate::puzzle_game::PuzzleScreen>) {}
     /// Show the prompt; a prompt already shown keeps its text.
     fn show_prompt(&mut self, text: &str);
     fn hide_prompt(&mut self);
@@ -798,6 +800,18 @@ pub fn variable_text<C: ScriptProcessHost>(ctx: &mut C, kind: i32, n: i32) -> Op
             None
         }
     }
+}
+
+/// Events a field goes on with after a level of the block puzzle.
+const PUZZLE_EVENTS: i32 = 1000;
+
+/// Play a level of the block puzzle.
+pub fn call_puzzle<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, level: i32) {
+    fade_music_out(ctx);
+    let f = ctx.field();
+    f.next = (f.field, level + PUZZLE_EVENTS);
+    let call = crate::puzzle_game::Call { level };
+    sequence::call(s, crate::puzzle_game::SEQUENCE, Some(Rc::new(call) as CallData), 4, false);
 }
 
 /// Start event `event`; scripts end.

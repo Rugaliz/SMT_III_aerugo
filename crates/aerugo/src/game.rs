@@ -869,6 +869,7 @@ impl SequenceHost for Game {
         match number {
             2 => Some(title::hooks()),
             credits::SEQUENCE => Some(credits::hooks()),
+            aerugo_sim::puzzle_game::SEQUENCE => Some(aerugo_sim::puzzle_game::hooks()),
             config::SEQUENCE => Some(config::hooks()),
             load_game::SEQUENCE => Some(load_game::hooks()),
             aerugo_sim::fountain::SEQUENCE => Some(aerugo_sim::fountain::hooks()),

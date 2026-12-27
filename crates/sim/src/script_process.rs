@@ -105,6 +105,7 @@ mod cmd {
     pub const PICTURE_ORDER: u16 = 486;
     pub const PICTURE_SWAP: u16 = 480;
     pub const PICTURE_CHANGING: u16 = 487;
+    pub const PLAY_PUZZLE: u16 = 87;
     pub const PACK_PICTURE: u16 = 204;
     pub const PRELOAD_AREA: u16 = 190;
     pub const ADD_MACCA: u16 = 313;
@@ -1660,6 +1661,12 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
             cmd::CALL_NEXT => {
                 let (field, event) = (work.int_arg(self, 1), work.int_arg(self, 2));
                 self.ctx.field().next = (field, event);
+                true
+            }
+            cmd::PLAY_PUZZLE => {
+                let level = work.int_arg(self, 0);
+                field::call_puzzle(self.ctx, self.s, level);
+                self.s.request_end(self.me);
                 true
             }
             cmd::CALL_EVENT => {
