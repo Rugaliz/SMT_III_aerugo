@@ -74,6 +74,7 @@ pub struct Situation {
     pub players: i32,
     pub enemies: i32,
     pub hero_level: i32,
+    pub difficulty: i32,
     /// The empty places an enemy may call another to (bit per place).
     pub open: u16,
     /// What the choice needed that is not ported, once it met such a thing: the choice then does not count.
@@ -190,6 +191,14 @@ fn condition(p: &mut [Place], s: &Situation, check_row: usize, jo: u32) -> Optio
         28 => {
             (battle_rules::can_use(&p[me].unit, v as usize) != battle_rules::Usable::Yes).then_some(bit(me))
         }
+        27 => mask(
+            foes(p)
+                .filter(|&i| {
+                    let a = battle_rules::plain_affinity(&p[i].unit, battle_rules::LIGHT, s.difficulty);
+                    a & battle_rules::BLOCKS == 0
+                })
+                .collect(),
+        ),
         _ => {
             s.miss(&format!("condition {code}"));
             None

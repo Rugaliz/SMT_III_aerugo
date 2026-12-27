@@ -321,7 +321,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
         intro(ctx, &mut b);
     }
     main(ctx, &mut b);
-    let over = fight(ctx, &mut b);
+    let over = fight(ctx, s, id, &mut b);
     if b.phase >= 1 {
         camera(ctx, &mut b);
         let forms = b.fight.as_ref().map_or_else(|| b.forms.clone(), |f| standing(&b.forms, f));
@@ -711,11 +711,15 @@ fn first_strike<C: EventHost>(ctx: &mut C, b: &mut Battle) {
 /// What the enemies' scripts reach while they run.
 struct ScriptStage<'a, C> {
     ctx: &'a mut C,
+    processes: &'a mut Scheduler<C>,
+    battle: ProcessId,
     forms: &'a [Form],
     camera: &'a mut BattleCamera,
     /// The camera as it was before scripts placed it.
     old: &'a mut Option<BattleCamera>,
 }
+
+use battle_script::PictureChange;
 
 impl<C: EventHost> battle_script::Stage for ScriptStage<'_, C> {
     fn global(&mut self) -> &mut crate::global::GlobalWork {
@@ -775,6 +779,22 @@ impl<C: EventHost> battle_script::Stage for ScriptStage<'_, C> {
     fn show(&mut self, place: usize, shown: bool) {
         if let Some(id) = self.forms.get(place).filter(|f| f.used && !f.gone).and_then(|f| f.unit) {
             self.ctx.scene().show_unit(id, shown);
+        }
+    }
+
+    fn load_picture(&mut self, path: &str) -> i32 {
+        crate::picture::load(self.ctx, self.processes, self.battle, path)
+    }
+
+    fn picture(&mut self, number: i32, change: PictureChange) {
+        use crate::picture;
+        match change {
+            PictureChange::Show(shown) => picture::show(self.ctx, self.processes, number, shown),
+            PictureChange::Remove => picture::remove(self.ctx, self.processes, number),
+            PictureChange::Move(from, to, time) => picture::set_pos(self.processes, number, from, to, time),
+            PictureChange::Fade(from, to, time) => {
+                picture::set_alpha(self.processes, number, from, to, time);
+            }
         }
     }
 }
@@ -907,7 +927,7 @@ fn prepare_enemies<C: EventHost>(ctx: &mut C, fight: &mut Fight) {
 
 /// The turns: started once both sides stand, run each tick, and the party's units handed back at the end. Whether
 /// the battle is over.
-fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
+fn fight<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId, b: &mut Battle) -> bool {
     if b.phase == 3 && b.fight.is_none() {
         let difficulty = ctx.config_value(crate::script_process::CONFIG_DIFFICULTY);
         let area = ctx.field().field;
@@ -1013,8 +1033,14 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
         f.tick(&pad, &mut rng, &mut ev);
     }
     {
-        let mut stage =
-            ScriptStage { ctx: &mut *ctx, forms: &b.forms, camera: &mut b.camera, old: &mut b.old_view };
+        let mut stage = ScriptStage {
+            ctx: &mut *ctx,
+            processes: &mut *s,
+            battle: id,
+            forms: &b.forms,
+            camera: &mut b.camera,
+            old: &mut b.old_view,
+        };
         f.script_tick(&mut stage, &mut rng);
     }
     talk(ctx, b, &mut rng, &mut ev);
@@ -1240,6 +1266,7 @@ fn fight<C: EventHost>(ctx: &mut C, b: &mut Battle) -> bool {
                     sounds.play_music_named(backend, name);
                 }
             }
+            Event::Moon(age) => ctx.global().moon.set_age(age),
             Event::FullMoon => ctx.global().moon.set_age(FULL_MOON_AGE),
             Event::ShowEnemies => {
                 for form in b.forms.iter().filter(|f| f.used && !f.gone) {

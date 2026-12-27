@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use aerugo_sim::Rng;
 use aerugo_sim::battle_ai::{self, Choice, Place, Situation};
-use aerugo_sim::battle_script::{self, Around, Progress, Running, Stage};
+use aerugo_sim::battle_script::{self, Around, PictureChange, Progress, Running, Stage};
 use aerugo_sim::devil_ai_tables::DevilAi;
 use aerugo_sim::effect_files::number_blocks;
 use aerugo_sim::effects::{Effect, EffectMesh, Stand};
@@ -429,6 +429,10 @@ impl Stage for Quiet {
             self.hidden.push(place);
         }
     }
+    fn load_picture(&mut self, _: &str) -> i32 {
+        1
+    }
+    fn picture(&mut self, _: i32, _: PictureChange) {}
 }
 
 #[test]
@@ -523,4 +527,13 @@ fn every_skill_effect_plays_through() {
         }
     }
     assert!(files > 290 && drew > 10_000, "{files} files, {drew} meshes");
+}
+
+#[test]
+fn the_guests_partner_has_a_picture() {
+    let Some(file) = enemy_scripts(0) else {
+        eprintln!("AERUGO_GAME_DIR not set, skipping");
+        return;
+    };
+    assert_eq!(file.string(0), b"/battle/aibo.tmx");
 }

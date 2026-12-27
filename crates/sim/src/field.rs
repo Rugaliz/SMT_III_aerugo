@@ -1703,6 +1703,8 @@ pub fn load_picture<C: ScriptProcessHost>(ctx: &mut C, path: &str) -> i32 {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     let bundle = match parts.as_slice() {
         ["fld", _, bundle, ..] | ["event", bundle, ..] => bundle,
+        // The guest's partner, the only picture battles show.
+        ["battle", _] => "extrar_o",
         _ => {
             log::warn!("picture {path} is not ported");
             return 0;

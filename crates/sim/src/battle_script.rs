@@ -31,6 +31,19 @@ const PLACES: usize = 16;
 const PANELS_OFF_ENDS_EFFECTS: i32 = 0x5D;
 
 /// Commands: flags, the draw, the actions, the targets, the table, values and the turn order.
+/// Pictures, as events show them. (Their size is always their own.)
+const LOAD_PICTURE: u16 = 42;
+const SHOW_PICTURE: u16 = 43;
+const HIDE_PICTURE: u16 = 44;
+const REMOVE_PICTURE: u16 = 45;
+const PICTURE_SIZE: u16 = 482;
+const PICTURE_POS: u16 = 483;
+const PICTURE_ALPHA: u16 = 484;
+const NEXT_TICK: u16 = 13;
+/// A flag, or whether the difficulty is one of the two easier ones.
+const FLAG_CHECK_2: u16 = 410;
+const EASIER_FLAG: i32 = 0xAF2;
+const HARDER: i32 = 2;
 const FLAG_CHECK: u16 = 7;
 const FLAG_SET: u16 = 8;
 const FLAG_CLEAR: u16 = 9;
@@ -127,6 +140,18 @@ pub trait Stage {
     fn close_up(&mut self, place: usize, side: bool) -> bool;
     /// Show or hide the unit at `place`, if there is one.
     fn show(&mut self, place: usize, shown: bool);
+    /// Load a picture. Returns its number.
+    fn load_picture(&mut self, path: &str) -> i32;
+    fn picture(&mut self, number: i32, change: PictureChange);
+}
+
+/// What a script does with a picture. Moving and fading: from, to and the ticks they take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureChange {
+    Show(bool),
+    Remove,
+    Move([i32; 2], [i32; 2], i32),
+    Fade(i32, i32, i32),
 }
 
 /// A view a script asked for: a fixed one, or a close-up of its unit alone or from its side.
@@ -177,7 +202,11 @@ impl ScriptHost for Host<'_, '_> {
     }
 
     fn command(&mut self, index: u16, work: &mut ScriptWork) -> bool {
-        let v = if self.command_arguments(index) > 0 { work.int_arg(self, 0) } else { 0 };
+        let v = if index != LOAD_PICTURE && self.command_arguments(index) > 0 {
+            work.int_arg(self, 0)
+        } else {
+            0
+        };
         let me = self.s.me;
         if let Some(code) = condition(index) {
             let met = battle_ai::ask(self.places, self.s, code << 16 | v as u32, &mut self.found);
@@ -207,6 +236,24 @@ impl ScriptHost for Host<'_, '_> {
             PANELS_OFF if self.around.encounter == PANELS_OFF_ENDS_EFFECTS => {
                 self.s.miss("the effects that end as the panels go");
             }
+            LOAD_PICTURE => {
+                let path = String::from_utf8_lossy(work.str_arg(0)).trim_end_matches('\0').to_string();
+                work.set_return(self.stage.load_picture(&path));
+            }
+            SHOW_PICTURE | HIDE_PICTURE => {
+                self.stage.picture(v, PictureChange::Show(index == SHOW_PICTURE));
+            }
+            REMOVE_PICTURE => self.stage.picture(v, PictureChange::Remove),
+            PICTURE_SIZE => {}
+            PICTURE_POS => {
+                let a = [1, 2, 3, 4, 5].map(|n| work.int_arg(self, n));
+                self.stage.picture(v, PictureChange::Move([a[0], a[1]], [a[2], a[3]], a[4]));
+            }
+            PICTURE_ALPHA => {
+                let a = [1, 2, 3].map(|n| work.int_arg(self, n));
+                self.stage.picture(v, PictureChange::Fade(a[0], a[1], a[2]));
+            }
+            NEXT_TICK => return work.command_timer != 0,
             PANELS_OFF => *self.around.panels = false,
             PANELS_ON => *self.around.panels = true,
             // The camera goes back by its next shot.
@@ -229,6 +276,10 @@ impl ScriptHost for Host<'_, '_> {
                 }
             }
             FLAG_CHECK => work.set_return(i32::from(self.stage.global().flag(v))),
+            FLAG_CHECK_2 if v == EASIER_FLAG => {
+                work.set_return(i32::from(self.s.difficulty < HARDER));
+            }
+            FLAG_CHECK_2 => work.set_return(i32::from(self.stage.global().flag(v))),
             FLAG_SET => self.stage.global().set_flag(v),
             FLAG_CLEAR => self.stage.global().clear_flag(v),
             RANDOM => work.set_return(self.rng.below(v as u32) as i32 + 1),

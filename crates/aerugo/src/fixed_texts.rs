@@ -21,6 +21,10 @@ const MESSAGE_MARK: &[u8] = b"MSG1";
 const MESSAGE_MARK_AT: usize = 8;
 /// A script file's mark (as far into it as a message file's).
 const SCRIPT_MARK: &[u8] = b"FLW0";
+/// Its sections: how many, where their entries start (kind, item size, items, place) and an entry's size.
+const SECTION_COUNT_AT: usize = 16;
+const SECTIONS_AT: usize = 32;
+const SECTION_BYTES: usize = 16;
 
 pub struct FixedTexts {
     data: Vec<u8>,
@@ -78,7 +82,13 @@ impl FixedTexts {
         let marks = self.data.windows(SCRIPT_MARK.len()).enumerate();
         let mark = marks.filter(|(_, w)| *w == SCRIPT_MARK).map(|(i, _)| i).nth(n);
         let start = mark.and_then(|m| m.checked_sub(MESSAGE_MARK_AT)).context("no script file")?;
-        let d = self.data.get(start..start + self.at(start + 4)?).context("script file cut short")?;
+        // The strings come after what the file's size counts: up to the end of its last section.
+        let mut size = self.at(start + 4)?;
+        for section in 0..self.at(start + SECTION_COUNT_AT)? {
+            let s = start + SECTIONS_AT + section * SECTION_BYTES;
+            size = size.max(self.at(s + 12)? + self.at(s + 4)? * self.at(s + 8)?);
+        }
+        let d = self.data.get(start..start + size).context("script file cut short")?;
         Ok(d.to_vec())
     }
 

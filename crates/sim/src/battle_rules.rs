@@ -30,6 +30,11 @@ pub const PARALYZE: u16 = 0x100;
 pub const FLY: u16 = 0x200;
 pub const STONE: u16 = 0x400;
 pub const DEAD: u16 = 0x800;
+/// What Root of Evil may do instead of a status: take a share of the life.
+const LOSES_HALF: u16 = 0x1000;
+const LOSES_QUARTERS: u16 = 0x2000;
+const LOSES_TENTHS: u16 = 0x4000;
+pub const ROOT_OF_EVIL: usize = 0x110;
 const STATUS_KIND: u16 = 0xFFF;
 /// Statuses a target can't dodge in.
 const HELPLESS: [u16; 6] = [SHOCK, FREEZE, SLEEP, BIND, PARALYZE, STONE];
@@ -113,7 +118,7 @@ pub const REPEL: u32 = 0x20000;
 pub const DRAIN: u32 = 0x40000;
 pub const WEAK: u32 = 0x8000_0000;
 /// The bits that block a repelled action on its user.
-const BLOCKS: u32 = NULL | REPEL | DRAIN;
+pub const BLOCKS: u32 = NULL | REPEL | DRAIN;
 /// Affinity bit: statuses of this attribute never take.
 const STATUS_PROOF: u32 = 0x10_0000;
 /// Support bits: a target's raised counters fall back, or its lowered ones.
@@ -146,8 +151,8 @@ const ANTI_LIGHT_SKILL: i32 = 0x13E;
 /// What boosts and Son's Oath multiply the rate by.
 const BOOST_RATE: f32 = 1.5;
 /// The melodies (they never touch an enemy in the wrong battle).
-const HOLY_MELODY: usize = 0x9E;
-const EVIL_MELODY: usize = 0x9F;
+pub const HOLY_MELODY: usize = 0x9E;
+pub const EVIL_MELODY: usize = 0x9F;
 /// Skills whose fail value is `HARDEST_FAIL` on the hardest difficulty.
 const HARDEST_FAIL_SKILLS: [usize; 6] = [0x83, 0x8F, 0x90, 0x93, 0xA0, 0xA3];
 const HARDEST_FAIL: i32 = 30;
@@ -258,6 +263,15 @@ impl<'a> Fighter<'a> {
             copy: false,
         }
     }
+}
+
+/// A unit's own affinity to `attr`, whatever its counters and skills: the hero's as without a magatama.
+pub fn plain_affinity(u: &Unit, attr: i32, difficulty: i32) -> u32 {
+    let a = attr as usize;
+    if status(u) == STONE {
+        return table_affinity(STONE_ROW, a, u.flag, difficulty);
+    }
+    entry_affinities(u, None, difficulty)[a]
 }
 
 /// The rules of skill `skill` (0: the normal attack), if it has them.
@@ -1152,7 +1166,11 @@ pub fn strike_target(
         out.status = st;
     }
     for _ in 0..hits {
-        let dmg = hp_damage(b, skill, s, taker, rate, count, false, rng);
+        let mut dmg = hp_damage(b, skill, s, taker, rate, count, false, rng);
+        if let Some(part) = share_lost(st, taker.unit.max_hp) {
+            dmg = Some(part);
+            (st, out.status) = (0, 0);
+        }
         let mended = hp_damage(b, skill, s, taker, rate, count, true, rng);
         out.mended += mended.unwrap_or(0).max(0);
         let mut mp_lost = mp_change(b, skill, s, taker, rate, count, false, rng);
@@ -1206,6 +1224,18 @@ pub fn strike_target(
     out
 }
 
+/// The life a "status" that is none takes at once: a half, three quarters or nine tenths of the most there can be.
+fn share_lost(st: u16, max_hp: u16) -> Option<i32> {
+    let most = i32::from(max_hp);
+    let left = match st {
+        LOSES_HALF => return Some(most / 2),
+        LOSES_QUARTERS => most / 4,
+        LOSES_TENTHS => most / 10,
+        _ => return None,
+    };
+    Some((most - left).min(most - 1).max(0))
+}
+
 /// The affinity a status answers to (none: only the skill's own).
 fn status_attr(st: u16, difficulty: i32) -> i32 {
     match st {
@@ -1215,7 +1245,7 @@ fn status_attr(st: u16, difficulty: i32) -> i32 {
         BIND | PARALYZE => 9,
         CLOSE | POISON => 8,
         STONE => 7,
-        0x1000 | 0x2000 | 0x4000 if difficulty != HARDEST => 5,
+        LOSES_HALF | LOSES_QUARTERS | LOSES_TENTHS if difficulty != HARDEST => 5,
         _ => -1,
     }
 }
@@ -1225,7 +1255,16 @@ fn status_attr(st: u16, difficulty: i32) -> i32 {
 pub fn ailment_roll(b: &Battle, skill: usize, d: &Fighter, rate: f32, rng: &mut Rng) -> u16 {
     let Some(r) = rule(skill).filter(|r| matches!(r.ailment_kind, 1 | 3)) else { return 0 };
     let mut st = r.ailments & 0x7FFF;
-    if r.ailment_kind == 3 {
+    if skill == ROOT_OF_EVIL {
+        st = match rng.below(100) {
+            0..40 => LOSES_HALF,
+            40..60 => LOSES_QUARTERS,
+            60..70 => LOSES_TENTHS,
+            70..80 => CLOSE,
+            80..90 => PARALYZE,
+            _ => POISON,
+        };
+    } else if r.ailment_kind == 3 {
         let bits: Vec<u16> = (0..14).map(|i| 1 << i).filter(|i| st & i != 0).collect();
         st = bits[rng.below(bits.len() as u32) as usize];
     }
@@ -1813,6 +1852,29 @@ mod tests {
         assert!((n as f64 / 20.0 - level).abs() < 5.0, "{n} of 2000 at level {level}");
         d.affinities = [100 | STATUS_PROOF; 16];
         assert_eq!(ailment_roll(&b, skill, &d, 1.0, &mut rng), 0);
+    }
+
+    #[test]
+    fn root_of_evil_takes_a_share_of_the_life_or_gives_a_status() {
+        let b =
+            Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1, enemies: 1 };
+        let su = Unit { flag: 0x21, id: 61, hp: 50, max_hp: 50, level: 20, stats: [5; 6], ..Unit::default() };
+        let du = Unit { flag: 7, hp: 300, max_hp: 300, level: 20, ..Unit::default() };
+        let (s, mut d) = (Fighter::new(4, &su, None, 2), Fighter::new(0, &du, None, 2));
+        d.affinities = [100; 16];
+        let mut seen = std::collections::BTreeSet::new();
+        for n in 0..300 {
+            let r = strike_target(&b, ROOT_OF_EVIL, &s, &d, 1, 1.0, &mut Rng::seeded(n));
+            seen.insert((r.damage, r.status));
+        }
+        for part in [150, 225, 270] {
+            assert!(seen.contains(&(vec![part], 0)), "{part} {seen:?}");
+        }
+        for st in [CLOSE, POISON, PARALYZE] {
+            assert!(seen.contains(&(vec![], st)), "{st:#x} {seen:?}");
+        }
+        assert_eq!(seen.len(), 6);
+        assert_eq!((share_lost(LOSES_TENTHS, 1), share_lost(POISON, 9)), (Some(0), None));
     }
 
     #[test]

@@ -91,6 +91,11 @@ const DEAD: u16 = 0x800;
 /// The statuses skills may put on a unit: shock, freeze, sleep, panic, bind, mute, poison, charm, paralysis, being a
 /// fly, stone and death.
 const ILL_PORTED: u16 = 0xFFF;
+/// The melodies, and what a skill may do besides damage.
+const MELODIES: [usize; 2] = [battle_rules::HOLY_MELODY, battle_rules::EVIL_MELODY];
+/// Those that only do that.
+const NO_BLOW: [u8; 3] = [RETREAT, AURORA, PHASE_SHIFT];
+const PROGRAMS: [u8; 6] = [0, MORE_ICONS, ON_SLEEPERS, RETREAT, AURORA, PHASE_SHIFT];
 /// Those a unit waits in another motion under, and those it stands still under.
 const ILL_WAIT: u16 = 0x1EC;
 const ILL_STILL: [u16; 4] = [SHOCK, FREEZE, BIND, 0x400];
@@ -305,6 +310,7 @@ const K_LET_GO: u8 = 0x21;
 const K_MP: u8 = 0xF0;
 /// Analyze's panel comes.
 const K_ANALYZE: u8 = 0x22;
+const K_MOON: u8 = 0x33;
 /// Another enemy joins at a place (its value: the demon).
 const K_CALL: u8 = 0xC;
 const K_SKILL_SE: u8 = 0xF1;
@@ -567,6 +573,18 @@ const UNREMEMBERED: [i32; 4] = [0xA4, 0xA5, 0xA6, 0xF7];
 const R_ANALYZE: u8 = 7;
 const ANALYZE: u8 = 1;
 const ANALYZE_AT: i32 = 2;
+/// Retreat (its program and its handler): a unit leaves as when it flees, and how long that holds its place.
+const RETREAT: u8 = 7;
+const R_RETREAT: u8 = 10;
+const RETREAT_TICKS: i32 = 30;
+/// Aurora: the affinities its user takes on in turn (rows of the table).
+const AURORA: u8 = 0xC;
+const AURORA_ROWS: [i16; 4] = [0xF8, 0xF9, 0xFA, 0xFB];
+const SAYS_AURORA: u8 = 0x5A;
+/// Phase Shift: the moon moves on by two of its sixteen ages.
+const PHASE_SHIFT: u8 = 0xE;
+const MOON_STEP: i32 = 2;
+const MOON_AGES: i32 = 16;
 const ANALYZE_AFTER: u32 = 0x15;
 /// The pad's button for auto battle (in the menus' context).
 const PAD_AUTO: (u32, i32) = (2, 2);
@@ -715,6 +733,8 @@ pub enum Event {
     MusicOf(i32),
     /// The moon is full.
     FullMoon,
+    /// The moon is this old now.
+    Moon(i32),
     /// The files of a scene and its sounds are needed.
     PackLoads(i32),
     PathStarts,
@@ -1347,6 +1367,26 @@ fn random_targets(from: &[usize], hits: u32, rng: &mut Rng) -> Vec<(usize, u32)>
         }
     }
     list
+}
+
+/// The affinities after `row` (none: the first).
+fn next_aurora(row: i16) -> i16 {
+    let at = AURORA_ROWS.iter().position(|&r| r == row);
+    match (at, row) {
+        (Some(i), _) => AURORA_ROWS[(i + 1) % AURORA_ROWS.len()],
+        (None, 0) => AURORA_ROWS[0],
+        _ => row,
+    }
+}
+
+/// The one a melody is for: the unit with the smallest share of its life, a drawn one of several.
+fn weakest(from: &[usize], places: &[Place], rng: &mut Rng) -> Option<usize> {
+    let share = |i: usize| u32::from(places[i].unit.hp) * 100 / u32::from(places[i].unit.max_hp).max(1);
+    let up: Vec<usize> = from.iter().copied().filter(|&i| places[i].unit.hp != 0).collect();
+    let least = up.iter().map(|&i| share(i)).min()?;
+    let them: Vec<usize> = up.into_iter().filter(|&i| share(i) == least).collect();
+    let n = them.len() as u32;
+    Some(them[(rng.below(n * 10) % n) as usize])
 }
 
 fn tl_set(t: &mut Times, start: i32, lock: i32, end: i32) {
@@ -2863,6 +2903,7 @@ impl Fight {
             players: self.players,
             enemies: self.enemies,
             hero_level: i32::from(self.places[0].unit.level),
+            difficulty: self.setup.difficulty,
             open: self.open_places(),
             ..Situation::default()
         }
@@ -3432,14 +3473,14 @@ impl Fight {
         (dest, flat_dir(ct, dest))
     }
 
-    /// The enemy at `i` leaves, from tick `start` on.
-    fn sends_away(&mut self, k: usize, start: i32, i: usize) {
+    /// The unit at `i` leaves, from tick `start` on; its place is held for `ticks`.
+    fn sends_away(&mut self, k: usize, start: i32, i: usize, ticks: i32) {
         let id = self.actions[k].id;
         self.places[i].flag |= LEAVING;
         self.add(start, 0, K_COLOUR, id, i, LEAVE_FADE, 0);
         self.add(start + LEAVE_CLEAR_AT, 0, K_ALPHA, id, i, LEAVE_FADE, 0);
         self.add(start + LEAVE_GONE_AT, 0, K_RETURN, id, i, 0, 0);
-        tl_set(&mut self.actions[k].times[i], start, LEAVE_TICKS, LEAVE_TICKS);
+        tl_set(&mut self.actions[k].times[i], start, ticks, ticks);
     }
 
     /// What a talk's end does.
@@ -3449,12 +3490,12 @@ impl Fight {
         let press = match a.talk_result {
             battle_talk::NOTHING => Some(Outcome::Normal),
             battle_talk::LEAVES => {
-                self.sends_away(k, 0, demon);
+                self.sends_away(k, 0, demon, LEAVE_TICKS);
                 Some(Outcome::Normal)
             }
             battle_talk::SPARED => {
                 ev.push(Event::Joins(self.places[demon].unit.id));
-                self.sends_away(k, 0, demon);
+                self.sends_away(k, 0, demon, LEAVE_TICKS);
                 None
             }
             battle_talk::ANGER => Some(Outcome::Repel),
@@ -3464,7 +3505,7 @@ impl Fight {
                     if self.places[i].flag & (IN | ENEMY_SIDE | LEAVING) == IN | ENEMY_SIDE {
                         let start = rng.below(ALL_LEAVE_WITHIN) as i32;
                         if self.places[i].flag & RETURNED == 0 {
-                            self.sends_away(k, start, i);
+                            self.sends_away(k, start, i, LEAVE_TICKS);
                         }
                     }
                 }
@@ -3782,7 +3823,9 @@ impl Fight {
             }
             _ => {}
         }
-        let list: Vec<(usize, u32)> = if look.random {
+        let list: Vec<(usize, u32)> = if MELODIES.contains(&skill) {
+            weakest(&list, &self.places, rng).map(|d| (d, 1)).into_iter().collect()
+        } else if look.random {
             random_targets(&list, count, rng)
         } else {
             list.into_iter().map(|d| (d, count)).collect()
@@ -3852,6 +3895,20 @@ impl Fight {
             if r.hit == Hit::Special(R_ANALYZE) {
                 self.add(frame + ANALYZE_AT, 0, K_ANALYZE, id, d, 0, 0);
                 self.actions[k].analyzing = true;
+                continue;
+            }
+            if r.hit == Hit::Special(R_RETREAT) {
+                self.sends_away(k, frame, d, RETREAT_TICKS);
+                continue;
+            }
+            if r.hit == Hit::Special(AURORA) {
+                let c = &mut self.places[d].counters[battle_rules::ROW_OVERRIDE];
+                *c = next_aurora(*c);
+                self.say(k, SAYS_AURORA, self.speaks_of(d));
+                continue;
+            }
+            if r.hit == Hit::Special(PHASE_SHIFT) {
+                self.add(frame, 0, K_MOON, id, d, 0, 0);
                 continue;
             }
             if r.hit == Hit::Special(R_CALL) {
@@ -4195,7 +4252,9 @@ impl Fight {
         };
         let ails = matches!(r.ailment_kind, 1 | 3);
         let cures = r.ailment_kind == 2 && r.ailment_level == 0xFF;
-        let bare = r.hp_kind == 0 && (ails || cures || r.support != 0 || r.mp_kind != 0) && r.hits_max <= 1;
+        let bare = r.hp_kind == 0
+            && (ails || cures || r.support != 0 || r.mp_kind != 0 || NO_BLOW.contains(&r.program))
+            && r.hits_max <= 1;
         let healing = matches!(r.hp_kind, 2 | 5 | 11 | 15) && r.kind == 1;
         let calls = battle_ai::SUMMONS.contains(&c.index);
         // Another is called, or macca scattered: nobody is struck.
@@ -4214,13 +4273,13 @@ impl Fight {
         if r.support & !SUPPORT_PORTED != 0 {
             return Err("its support");
         }
-        if ails && r.ailments & 0x7FFF & !ILL_PORTED != 0 {
+        if ails && s != battle_rules::ROOT_OF_EVIL && r.ailments & 0x7FFF & !ILL_PORTED != 0 {
             return Err("its status");
         }
-        if !ails && !cures && r.ailment_kind != 0 || !matches!(r.program, 0 | MORE_ICONS | ON_SLEEPERS) {
+        if !ails && !cures && r.ailment_kind != 0 || !PROGRAMS.contains(&r.program) {
             return Err("more than damage");
         }
-        if matches!(s, 0x9E | 0x9F) || usize::from(look.order) >= ORDER_GAPS.len() {
+        if usize::from(look.order) >= ORDER_GAPS.len() {
             return Err("its own choice of targets");
         }
         if r.mp_kind != 0 && (!matches!(r.mp_kind, 5 | 0xB | 0xC) || r.kind != 1 || r.hits_max > 1) {
@@ -4911,6 +4970,11 @@ impl Fight {
         let d = p.place;
         match p.kind {
             K_HP => battle_rules::add_hp(&mut self.places[d].unit, p.a),
+            K_MOON => {
+                self.setup.moon_age = (self.setup.moon_age + MOON_STEP) % MOON_AGES;
+                log::debug!("battle: the moon moves on to {}", self.setup.moon_age);
+                ev.push(Event::Moon(self.setup.moon_age));
+            }
             K_ANALYZE => {
                 // (Not if it was closed before it came.)
                 if self.actions.iter().any(|a| a.id == p.id && a.analyzing) {
@@ -5785,6 +5849,58 @@ mod tests {
             f.skill_ported(4, &Choice { command: C_SKILL, index: 0xD4, select: 1, summon: 0 }),
             Ok(())
         );
+    }
+
+    #[test]
+    fn moves_that_do_no_damage_have_their_say() {
+        let use_on = |skill: usize| {
+            let mut f = against(61, skill);
+            let c = Choice { command: C_SKILL, index: skill as i32, select: 1 << 4, summon: 0 };
+            assert_eq!(f.skill_ported(4, &c), Ok(()), "{skill:#x}");
+            f.actions = vec![Action {
+                id: 1,
+                actor: 4,
+                command: C_SKILL,
+                index: skill as i32,
+                select: 1 << 4,
+                ..Action::default()
+            }];
+            for (i, t) in f.actions[0].times.iter_mut().enumerate() {
+                t.hp = i32::from(f.places[i].unit.hp);
+            }
+            f.attack(0, &mut Rng::seeded(1));
+            f
+        };
+        let f = use_on(0xE1);
+        assert!(f.places[4].flag & LEAVING != 0 && f.packets.iter().any(|p| p.kind == K_RETURN));
+        let f = use_on(0xEA);
+        assert_eq!(f.places[4].counters[battle_rules::ROW_OVERRIDE], 0xF8);
+        assert_eq!([0xF8, 0xF9, 0xFA, 0xFB].map(next_aurora), [0xF9, 0xFA, 0xFB, 0xF8]);
+        let mut f = use_on(0xFE);
+        assert!(f.packets.iter().any(|p| p.kind == K_MOON));
+        f.setup.moon_age = 15;
+        let p = f.packets.iter().position(|p| p.kind == K_MOON).unwrap();
+        let mut ev = Vec::new();
+        f.packets.swap(0, p);
+        f.packets.truncate(1);
+        f.packets[0].start = 0;
+        for _ in 0..60 {
+            f.packets_tick(&mut ev);
+        }
+        assert!(f.setup.moon_age == 1 && ev.iter().filter(|e| matches!(e, Event::Moon(1))).count() == 1);
+    }
+
+    #[test]
+    fn a_melody_is_for_the_weakest() {
+        let mut places = vec![Place::default(); 4];
+        for (p, hp) in places.iter_mut().zip([0, 50, 20, 20]) {
+            (p.unit.hp, p.unit.max_hp) = (hp, 100);
+        }
+        let mut rng = Rng::seeded(1);
+        let got: std::collections::BTreeSet<_> =
+            (0..50).map(|_| weakest(&[0, 1, 2, 3], &places, &mut rng).unwrap()).collect();
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(weakest(&[0], &places, &mut Rng::seeded(1)), None);
     }
 
     #[test]
