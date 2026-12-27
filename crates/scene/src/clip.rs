@@ -11,6 +11,10 @@ use serde_json::Value;
 const CLASS_OBJECT: u64 = 1;
 const CLASS_TRANSFORM: u64 = 4;
 const CLASS_SKINNED_MESH: u64 = 137;
+const CLASS_RENDERER: u64 = 23;
+/// A renderer's attribute: what kind of value it is above the hash of its name, and the kind of plain numbers.
+pub const MATERIAL_KIND_BITS: u32 = 28;
+const MATERIAL_FLOAT: u64 = 8;
 /// Attribute numbers of a transform's parts.
 const ATTRIBUTE_POSITION: u64 = 1;
 const ATTRIBUTE_ROTATION: u64 = 2;
@@ -41,6 +45,8 @@ pub enum Property {
     Active,
     /// Weight of the blend shape whose name hashes to this.
     BlendShape(u32),
+    /// A number of the object's materials, by the hash of its name (its low 28 bits).
+    MaterialFloat(u32),
     /// Something else: one curve that is not applied.
     Other,
 }
@@ -56,7 +62,7 @@ impl Property {
         match self {
             Property::Position | Property::Scale | Property::Euler(_) => 3,
             Property::Rotation => 4,
-            Property::BlendShape(_) | Property::Active | Property::Other => 1,
+            Property::BlendShape(_) | Property::MaterialFloat(_) | Property::Active | Property::Other => 1,
         }
     }
 }
@@ -86,7 +92,7 @@ struct Dense {
     samples: Vec<f32>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Clip {
     pub name: String,
     pub start: f32,
@@ -112,6 +118,12 @@ fn floats(v: &Value) -> Result<Vec<f32>> {
 }
 
 impl Clip {
+    /// A clip that moves nothing.
+    #[cfg(test)]
+    pub fn still(name: &str, stop: f32) -> Self {
+        Self { name: name.into(), stop, ..Self::default() }
+    }
+
     /// Load an `AnimationClip` object value.
     pub fn load(v: &Value) -> Result<Self> {
         let mc = &v["m_MuscleClip"];
@@ -167,6 +179,9 @@ impl Clip {
                 }
                 (CLASS_OBJECT, _) => Property::Active,
                 (CLASS_TRANSFORM, a) => bail!("transform attribute {a} is not supported"),
+                (CLASS_RENDERER, a) if a >> MATERIAL_KIND_BITS == MATERIAL_FLOAT => {
+                    Property::MaterialFloat(a as u32 & ((1 << MATERIAL_KIND_BITS) - 1))
+                }
                 (CLASS_SKINNED_MESH, a) => Property::BlendShape(a as u32),
                 _ => Property::Other,
             };

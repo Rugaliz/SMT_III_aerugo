@@ -1281,6 +1281,14 @@ impl SceneView for SceneScreen {
         }
     }
 
+    fn run_field_part(&mut self, name: &str, state: &str, speed: f32, go: bool) {
+        let Some(f) = &mut self.field else { return };
+        // The animator of the area itself.
+        if let Some((_, a)) = f.animators.iter_mut().find(|(o, _)| *o == 0) {
+            a.run_part(name, state, speed, go);
+        }
+    }
+
     fn add_unit(&mut self, unit: &Unit) {
         match self.load(&unit.bundle, &unit.dir, &unit.prefab) {
             Ok(instance) => {

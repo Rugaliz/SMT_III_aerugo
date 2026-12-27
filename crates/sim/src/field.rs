@@ -1499,6 +1499,90 @@ struct AreaModel {
     on: Option<bool>,
     /// The see-through alpha last given to the view (None: as its materials say).
     drawn: Option<f32>,
+    run: Run,
+}
+
+/// How a model's animation runs: its mode, and its speed (1: as made).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Run {
+    mode: u8,
+    speed: f32,
+}
+
+/// The modes of an animation: running, starting by a twentieth or a fortieth a tick, stopped, stopping by a
+/// twentieth or a fiftieth, held at rest, and let on to what follows.
+const RUNS: u8 = 0;
+const RUNS_UP: u8 = 1;
+const RUNS_UP_SLOWLY: u8 = 2;
+const STOPPED: u8 = 3;
+const RUNS_DOWN: u8 = 4;
+const RUNS_DOWN_SLOWLY: u8 = 5;
+const HELD: u8 = 6;
+const GOES_ON: u8 = 7;
+/// The modes scripts pick by speed to run and to stop a model's animation.
+const RUN_MODES: [u8; 5] = [RUNS, RUNS_UP, RUNS_UP_SLOWLY, HELD, GOES_ON];
+const STOP_MODES: [u8; 3] = [STOPPED, RUNS_DOWN, RUNS_DOWN_SLOWLY];
+/// The fields (and the one area of field 20) whose models have animations of their own.
+const RUN_FIELDS: [i32; 11] = [31, 34, 35, 38, 39, 40, 41, 42, 43, 44, 45];
+const RUN_AREA: (i32, i32) = (20, 5);
+
+impl Run {
+    fn new(mode: u8) -> Self {
+        Self {
+            mode,
+            speed: if matches!(mode, RUNS | RUNS_DOWN | RUNS_DOWN_SLOWLY | GOES_ON) { 1.0 } else { 0.0 },
+        }
+    }
+
+    /// One tick; `off`: scripts switched the block's animation off.
+    fn tick(&mut self, off: bool) {
+        if off {
+            match self.mode {
+                RUNS | RUNS_UP | RUNS_UP_SLOWLY => *self = Self::new(STOPPED),
+                STOPPED => self.speed = 0.0,
+                RUNS_DOWN => self.speed = (self.speed - 0.05).max(0.0),
+                RUNS_DOWN_SLOWLY => self.speed = (self.speed - 0.02).max(0.0),
+                _ => {}
+            }
+        } else {
+            match self.mode {
+                RUNS => self.speed = 1.0,
+                RUNS_UP => self.speed = (self.speed + 0.05).min(1.0),
+                RUNS_UP_SLOWLY => self.speed = (self.speed + 0.025).min(1.0),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Run or stop (`off`) the animation of the area's model `name`, the way `speed` says.
+pub fn run_model<C: ScriptProcessHost>(ctx: &mut C, name: &str, off: bool, speed: i32) {
+    let modes: &[u8] = if off { &STOP_MODES } else { &RUN_MODES };
+    let mode = usize::try_from(speed).ok().and_then(|s| modes.get(s));
+    if let (Some(&mode), Some(m)) = (mode, ctx.field().models.iter_mut().find(|m| m.name == name)) {
+        m.run = Run::new(mode);
+    }
+}
+
+/// One tick of the animations of the area's models that belong to a block, while they can be seen.
+fn run_models<C: ScriptProcessHost>(ctx: &mut C) {
+    let (field, area) = (ctx.field().field, ctx.field().area);
+    if !RUN_FIELDS.contains(&field) && (field, area) != RUN_AREA {
+        return;
+    }
+    for i in 0..ctx.field().models.len() {
+        let m = &ctx.field().models[i];
+        let block = m.block;
+        if block < 1 || m.alpha == 0 {
+            continue;
+        }
+        let off = ctx.global().blocks.get(field, (field, area), blocks::Kind::AnimationOff, block);
+        let m = &mut ctx.field().models[i];
+        m.run.tick(off);
+        let (name, run) = (m.name.clone(), m.run);
+        let state = format!("f{field:03}_{area:03}_{name}");
+        ctx.scene_view().1.run_field_part(&name, &state, run.speed, run.mode == GOES_ON);
+    }
 }
 
 impl AreaModel {
@@ -1510,6 +1594,7 @@ impl AreaModel {
             alpha: MODEL_OPAQUE,
             on: None,
             drawn: None,
+            run: Run::new(RUNS),
         }
     }
 }
@@ -2138,6 +2223,7 @@ fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option
         tick_ride(ctx);
         tick_leaves(ctx);
         tick_models(ctx);
+        run_models(ctx);
         field_effects::tick(ctx);
     }
     let phase = ctx.field().phase;
@@ -3247,6 +3333,24 @@ mod tests {
 
     fn record(kind: i16, area: i32, name: &str) -> Look {
         Look { kind, area, name: name.into(), ..Look::default() }
+    }
+
+    #[test]
+    fn animations_of_models_start_and_stop_by_their_mode() {
+        let after = |mode, off, ticks| {
+            let mut r = Run::new(mode);
+            (0..ticks).for_each(|_| r.tick(off));
+            r
+        };
+        assert_eq!(after(RUNS, false, 1), Run { mode: RUNS, speed: 1.0 });
+        assert_eq!(after(RUNS, true, 1), Run { mode: STOPPED, speed: 0.0 });
+        assert!((after(RUNS_UP, false, 10).speed - 0.5).abs() < 1e-4);
+        assert_eq!(
+            (after(RUNS_UP_SLOWLY, false, 60).speed, after(RUNS_DOWN_SLOWLY, true, 60).speed),
+            (1.0, 0.0)
+        );
+        assert!((after(RUNS_DOWN, true, 10).speed - 0.5).abs() < 1e-4);
+        assert_eq!((after(HELD, false, 9).speed, after(GOES_ON, true, 9).speed), (0.0, 1.0));
     }
 
     #[test]

@@ -52,6 +52,12 @@ impl Material {
         self.floats.get(name).copied()
     }
 
+    /// The number whose name hashes to `hash` (its low bits), and its name.
+    fn float_hashed(&self, hash: u32) -> Option<(&str, f32)> {
+        let same = |k: &str| crc32(k.as_bytes()) & ((1 << crate::clip::MATERIAL_KIND_BITS) - 1) == hash;
+        self.floats.iter().find(|(k, _)| same(k)).map(|(k, &v)| (k.as_str(), v))
+    }
+
     pub fn set_float(&mut self, name: &str, v: f32) {
         self.floats.insert(name.to_string(), v);
     }
@@ -213,6 +219,7 @@ impl Model {
             facing: Vec::new(),
         };
         l.game_object(root.path_id, None)?;
+        l.model.part_animated_materials();
         for (o, ids) in std::mem::take(&mut l.bones) {
             let bones: Vec<Option<usize>> = ids.iter().map(|id| l.transforms.get(id).copied()).collect();
             if let Some(r) = &mut l.model.nodes[o].renderer {
@@ -222,6 +229,31 @@ impl Model {
         l.model.facing = l.facing.iter().filter_map(|id| l.game_objects.get(id).copied()).collect();
         l.model.name = l.model.nodes.first().map(|n| n.name.clone()).unwrap_or_default();
         Ok(l.model)
+    }
+
+    /// Give the objects whose materials animators change copies of their own, as others may share them.
+    fn part_animated_materials(&mut self) {
+        let mut own: Vec<usize> = Vec::new();
+        for (root, c) in &self.animators {
+            let paths: Vec<u32> = c
+                .clips
+                .iter()
+                .flat_map(|c| &c.bindings)
+                .filter(|b| matches!(b.property, crate::clip::Property::MaterialFloat(_)))
+                .map(|b| b.path)
+                .collect();
+            if !paths.is_empty() {
+                let hash = |o| self.path_below(*root, o).map(|p| crc32(p.as_bytes()));
+                own.extend((0..self.nodes.len()).filter(|&o| hash(o).is_some_and(|h| paths.contains(&h))));
+            }
+        }
+        for o in own {
+            let Some(r) = &mut self.nodes[o].renderer else { continue };
+            for m in &mut r.materials {
+                self.materials.push(self.materials[*m].clone());
+                *m = self.materials.len() - 1;
+            }
+        }
     }
 
     /// The object's path below `root`, as bindings name it.
@@ -571,22 +603,8 @@ impl ModelInstance {
             return;
         }
         self.shown_for += dt;
-        for (_, a) in &mut self.animators {
-            a.advance(dt);
-        }
-        let animators = std::mem::take(&mut self.animators);
-        for (i, (_, a)) in animators.iter().enumerate() {
-            a.apply(&mut Pose { instance: self, paths: i });
-        }
-        self.animators = animators;
+        // Materials' own curves first: what an animator moves is the animator's.
         let model = self.model.clone();
-        for (i, n) in model.nodes.iter().enumerate() {
-            if let (Some(s), Some(state)) = (&n.particles, &mut self.particles[i])
-                && self.node_active[i]
-            {
-                state.step(s, dt);
-            }
-        }
         for n in &model.nodes {
             let Some(r) = &n.renderer else { continue };
             for (name, curve) in &n.material_curves {
@@ -595,6 +613,21 @@ impl ModelInstance {
                         self.materials[m].set_float(name, v);
                     }
                 }
+            }
+        }
+        for (_, a) in &mut self.animators {
+            a.advance(dt);
+        }
+        let mut animators = std::mem::take(&mut self.animators);
+        for (i, (_, a)) in animators.iter_mut().enumerate() {
+            a.apply(&mut Pose { instance: self, paths: i });
+        }
+        self.animators = animators;
+        for (i, n) in model.nodes.iter().enumerate() {
+            if let (Some(s), Some(state)) = (&n.particles, &mut self.particles[i])
+                && self.node_active[i]
+            {
+                state.step(s, dt);
             }
         }
     }
@@ -743,6 +776,23 @@ impl Target for Pose<'_> {
     fn set_shape(&mut self, object: usize, shape: u32, weight: f32) {
         if let Some(i) = self.shape_index(object, shape) {
             self.instance.shapes[object][i] = weight;
+        }
+    }
+    fn material_float(&self, object: usize, name: u32) -> Option<(f32, f32)> {
+        let model = &self.instance.model;
+        let r = model.nodes[object].renderer.as_ref()?;
+        r.materials.iter().find_map(|&m| {
+            let (k, now) = self.instance.materials[m].float_hashed(name)?;
+            Some((now, model.materials[m].float(k).unwrap_or(now)))
+        })
+    }
+    fn set_material_float(&mut self, object: usize, name: u32, value: f32) {
+        let model = self.instance.model.clone();
+        for &m in model.nodes[object].renderer.iter().flat_map(|r| &r.materials) {
+            let m = &mut self.instance.materials[m];
+            if let Some(k) = m.float_hashed(name).map(|f| f.0.to_string()) {
+                m.set_float(&k, value);
+            }
         }
     }
 }

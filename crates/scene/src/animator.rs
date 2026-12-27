@@ -30,6 +30,10 @@ pub struct Transition {
 /// The motion parameter, and the condition that a parameter equals a value.
 const MOTION: &str = "anim";
 const EQUALS: u64 = 6;
+/// Layers for parts of the scenery: what their names start with, their idle state, and the motion that lets them on.
+const PART_LAYER: &str = "layer_";
+const IDLE: &str = "default";
+const GO: i32 = 1;
 
 /// The transitions of a list the motion parameter causes.
 fn transitions(list: &Value) -> Vec<Transition> {
@@ -51,6 +55,8 @@ fn transitions(list: &Value) -> Vec<Transition> {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LayerDef {
+    /// Hash of its name.
+    pub name: u32,
     pub weight: f32,
     pub default_state: usize,
     pub states: Vec<StateDef>,
@@ -89,6 +95,7 @@ impl Controller {
                 });
             }
             layers.push(LayerDef {
+                name: l["m_Binding"].as_u64().unwrap_or(0) as u32,
                 // The first layer always counts fully.
                 weight: if i == 0 { 1.0 } else { l["m_DefaultWeight"].as_f64().unwrap_or(0.0) as f32 },
                 default_state: sm["m_DefaultState"].as_u64().unwrap_or(0) as usize,
@@ -130,6 +137,9 @@ pub trait Target {
     /// The blend shape's current and unanimated weight.
     fn shape(&self, object: usize, shape: u32) -> Option<(f32, f32)>;
     fn set_shape(&mut self, object: usize, shape: u32, weight: f32);
+    /// The current and unanimated value of the object's materials whose name hashes to `name`.
+    fn material_float(&self, object: usize, name: u32) -> Option<(f32, f32)>;
+    fn set_material_float(&mut self, object: usize, name: u32, value: f32);
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +147,10 @@ pub struct Animator {
     pub def: Rc<Controller>,
     motion: Option<i32>,
     layers: Vec<LayerState>,
+    /// How fast all of it runs.
+    speed: f32,
+    /// Clips stopped by states without one: what they moved goes back to rest.
+    stopped: Vec<usize>,
 }
 
 impl Animator {
@@ -150,7 +164,7 @@ impl Animator {
                 wanted: None,
             })
             .collect();
-        Self { def, motion: None, layers }
+        Self { def, motion: None, layers, speed: 1.0, stopped: Vec::new() }
     }
 
     fn state(&self, layer: usize, name: &str) -> Option<usize> {
@@ -238,6 +252,42 @@ impl Animator {
         (len > 0.0).then(|| (l.current.time / len, len, clip.looping))
     }
 
+    /// Run the layer made for a part of the scenery as scripts want it (asked every tick): `state` is the part's own
+    /// state and clip. A layer with nothing to play takes the state up; one that plays the part's clip has all of the
+    /// animator run at `speed`; `go` lets it on to the state its motion parameter leads to. Without speed, the
+    /// first layer that plays the part's clip goes back to its idle state.
+    pub fn run_part(&mut self, part: &str, state: &str, speed: f32, go: bool) {
+        let layer = crc32(format!("{PART_LAYER}{part}").as_bytes());
+        for i in 0..self.layers.len() {
+            let playing = self.clip(i, self.layers[i].current.state).map(|c| c.name == state);
+            if speed == 0.0 {
+                if playing == Some(true) {
+                    self.stopped.extend(self.def.layers[i].states[self.layers[i].current.state].clip);
+                    log::debug!("scenery: {part} stops");
+                    self.play(i, IDLE);
+                    return;
+                }
+                continue;
+            }
+            if self.def.layers[i].name != layer {
+                continue;
+            }
+            if playing.is_none() {
+                log::debug!(
+                    "scenery: {part} runs{}",
+                    if self.has_state(i, state) { "" } else { " (it has no animation)" }
+                );
+                self.play(i, state);
+            } else if go {
+                self.motion = Some(GO);
+            }
+            if playing != Some(false) {
+                self.speed = speed;
+                return;
+            }
+        }
+    }
+
     fn clip(&self, layer: usize, state: usize) -> Option<&Clip> {
         self.def.clips.get(self.def.layers.get(layer)?.states.get(state)?.clip?)
     }
@@ -250,6 +300,7 @@ impl Animator {
     }
 
     pub fn advance(&mut self, dt: f32) {
+        let dt = dt * self.speed;
         for (l, def) in self.layers.iter_mut().zip(&self.def.layers) {
             // Backwards states count up too; their clips are read from the end.
             let speed = |s: usize| def.states.get(s).map_or(1.0, |s| s.speed.abs());
@@ -282,7 +333,11 @@ impl Animator {
     }
 
     /// Pose the target from the current states.
-    pub fn apply(&self, target: &mut impl Target) {
+    pub fn apply(&mut self, target: &mut impl Target) {
+        for c in std::mem::take(&mut self.stopped) {
+            let still = Clip::default();
+            fade_missing(target, &self.def.clips[c], &still, 1.0);
+        }
         for (li, l) in self.layers.iter().enumerate() {
             if self.def.layers[li].weight <= 0.0 {
                 continue;
@@ -333,6 +388,12 @@ fn apply_clip(target: &mut impl Target, clip: &Clip, t: f32, k: f32) {
                 continue;
             }
             Property::Scale => s = lerp3(s, [v(0), v(1), v(2)], k),
+            Property::MaterialFloat(name) => {
+                if let Some((w, _)) = target.material_float(o, name) {
+                    target.set_material_float(o, name, w + (v(0) - w) * k);
+                }
+                continue;
+            }
             Property::BlendShape(shape) => {
                 if let Some((w, _)) = target.shape(o, shape) {
                     target.set_shape(o, shape, w + (v(0) - w) * k);
@@ -365,6 +426,12 @@ fn fade_missing(target: &mut impl Target, old: &Clip, new: &Clip, k: f32) {
                 continue;
             }
             Property::Scale => s = lerp3(s, rest.2, k),
+            Property::MaterialFloat(name) => {
+                if let Some((w, rest)) = target.material_float(o, name) {
+                    target.set_material_float(o, name, w + (rest - w) * k);
+                }
+                continue;
+            }
             Property::BlendShape(shape) => {
                 if let Some((w, rest)) = target.shape(o, shape) {
                     target.set_shape(o, shape, w + (rest - w) * k);
@@ -387,6 +454,7 @@ mod tests {
             |name: &str| StateDef { name: crc32(name.as_bytes()), clip: None, speed: 1.0, next: Vec::new() };
         // Motion 13 is state "b0d" here, although there is a "b13" as well (motion 19).
         let layer = LayerDef {
+            name: 0,
             weight: 1.0,
             default_state: 0,
             states: ["b00", "b13", "b0d"].map(state).to_vec(),
@@ -399,5 +467,33 @@ mod tests {
         assert!(a.enter_motion(0, 13, 0.0));
         assert_eq!(a.layers[0].current.state, 2);
         assert!(!a.enter_motion(0, 40, 0.0) && !a.enter_motion(3, 13, 0.0));
+    }
+
+    #[test]
+    fn a_part_of_the_scenery_runs_as_told() {
+        let hash = |s: &str| crc32(s.as_bytes());
+        let state = |name: &str, clip| StateDef { name: hash(name), clip, speed: 1.0, next: Vec::new() };
+        let layer = |name: &str| LayerDef {
+            name: hash(name),
+            weight: 1.0,
+            default_state: 0,
+            states: vec![state("default", None), state("f031_007_md_hoji_01", Some(0))],
+            from_any: Vec::new(),
+        };
+        let clip = Clip::still("f031_007_md_hoji_01", 4.0);
+        let layers = vec![layer("layer_md_hoji_02"), layer("layer_md_hoji_01")];
+        let mut a = Animator::new(Rc::new(Controller { layers, clips: vec![clip] }));
+        let run = |a: &mut Animator, speed| a.run_part("md_hoji_01", "f031_007_md_hoji_01", speed, false);
+        run(&mut a, 0.0);
+        assert_eq!(a.layers[1].current.state, 0);
+        run(&mut a, 0.5);
+        a.advance(1.0);
+        assert_eq!((a.layers[0].current.state, a.layers[1].current), (0, Playing { state: 1, time: 0.5 }));
+        // Asked again it goes on; without speed it is idle, and what moved goes back.
+        run(&mut a, 1.0);
+        a.advance(1.0);
+        assert_eq!(a.layers[1].current.time, 1.5);
+        run(&mut a, 0.0);
+        assert_eq!((a.layers[1].current.state, a.stopped.as_slice()), (0, &[0][..]));
     }
 }

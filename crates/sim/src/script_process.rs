@@ -1454,7 +1454,10 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                             field::set_block_mode(self.ctx, block, mode);
                         }
                     }
-                    Kind::AnimationOff if here => log::warn!("animations of field models are not ported"),
+                    Kind::AnimationOff if here => {
+                        let speed = work.int_arg(self, 3);
+                        field::run_model(self.ctx, &name, off, speed);
+                    }
                     Kind::CollisionOff if here => field::refresh_walls(self.ctx),
                     Kind::PersonOff if here => field::refresh_people(self.ctx),
                     _ => {}

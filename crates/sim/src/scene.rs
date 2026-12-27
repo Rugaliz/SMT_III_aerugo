@@ -827,6 +827,9 @@ pub trait SceneView {
     /// Draw the part of the field's model named `name` (and what hangs from it) see-through with `alpha` (None: as its
     /// materials say).
     fn field_part_alpha(&mut self, name: &str, alpha: Option<f32>);
+    /// Run the animation of the part of the field's model named `name` (its own state and clip named `state`) at
+    /// `speed`; `go`: on to what follows its idle one. Asked every tick.
+    fn run_field_part(&mut self, _name: &str, _state: &str, _speed: f32, _go: bool) {}
     fn add_unit(&mut self, unit: &Unit);
     fn remove_unit(&mut self, id: i32);
     /// Hold a unit's animation, or let it run.
