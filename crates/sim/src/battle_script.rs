@@ -28,7 +28,7 @@ const SHOW_ENEMIES: u16 = 341;
 const PLAYER_PLACES: usize = 4;
 const PLACES: usize = 16;
 /// The encounter in which hiding the panels also ends some effects.
-const PANELS_OFF_ENDS_EFFECTS: i32 = 0x5D;
+const PANELS_OFF_ENDS_NUMBERS: i32 = 0x5D;
 
 /// Commands: flags, the draw, the actions, the targets, the table, values and the turn order.
 /// Pictures, as events show them. (Their size is always their own.)
@@ -121,6 +121,8 @@ pub struct Around<'a> {
     pub step: &'a mut i32,
     /// Whether the battle's panels are shown.
     pub panels: &'a mut bool,
+    /// Set when the numbers and words still rising are to go.
+    pub numbers_end: &'a mut bool,
 }
 
 /// What the scripts reach outside the turns: the global work, the messages, the camera and the units shown.
@@ -233,9 +235,6 @@ impl ScriptHost for Host<'_, '_> {
             OPEN_WINDOW if handle >= 0 => self.stage.open_window(handle),
             CLOSE_WINDOW => return handle < 0 || self.stage.close_window(handle),
             WAIT => return v < 1 || work.command_timer >= v,
-            PANELS_OFF if self.around.encounter == PANELS_OFF_ENDS_EFFECTS => {
-                self.s.miss("the effects that end as the panels go");
-            }
             LOAD_PICTURE => {
                 let path = String::from_utf8_lossy(work.str_arg(0)).trim_end_matches('\0').to_string();
                 work.set_return(self.stage.load_picture(&path));
@@ -254,7 +253,10 @@ impl ScriptHost for Host<'_, '_> {
                 self.stage.picture(v, PictureChange::Fade(a[0], a[1], a[2]));
             }
             NEXT_TICK => return work.command_timer != 0,
-            PANELS_OFF => *self.around.panels = false,
+            PANELS_OFF => {
+                *self.around.panels = false;
+                *self.around.numbers_end |= self.around.encounter == PANELS_OFF_ENDS_NUMBERS;
+            }
             PANELS_ON => *self.around.panels = true,
             // The camera goes back by its next shot.
             OPEN_WINDOW | LOOK_BACK => {}

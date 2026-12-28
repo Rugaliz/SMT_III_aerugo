@@ -359,9 +359,10 @@ impl GlobalWork {
         if (1..=ORDINARY_MAGATAMA).all(|m| self.owns_magatama(m)) {
             self.set_flag(ALL_MAGATAMA_FLAG);
         }
-        log::info!(
-            "magatama {id}: skill counters, default skills and the collection record are not ported yet"
-        );
+        // (None has a skill it gives at once.)
+        if let Some(given) = self.magatama_given.get_mut(usize::from(id)) {
+            *given = 0;
+        }
         true
     }
 

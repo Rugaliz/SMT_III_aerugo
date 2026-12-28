@@ -8,6 +8,7 @@
 //! Without `--game` (or `AERUGO_GAME_DIR`) the game is looked for in the current folder, then in the program's. `AERUGO_CAPTURE=<tick>:<file.ppm>[,...]` saves
 //! the frame shown at each listed game tick as a PPM image. `AERUGO_KEYS=<tick>:<key>[,...]` presses a key (SDL
 //! scancode name, e.g. `Space`) for that one tick. `AERUGO_EXIT=<tick>` quits once that game tick is reached. `AERUGO_SPEED=<n>` runs the game `n` times as fast.
+//! `AERUGO_DRIVE=1`: another program plays (see `drive`).
 
 mod assets;
 mod battle_view;
@@ -15,6 +16,7 @@ mod camp_view;
 mod cathedral_view;
 mod config_view;
 mod credits_view;
+mod drive;
 mod field_view;
 mod fixed_texts;
 mod game;
@@ -384,7 +386,7 @@ fn main() -> Result<()> {
     }
     let mut captures = capture_requests()?;
     let mut scripted_keys = key_script()?;
-    let unattended = !scripted_keys.is_empty();
+    let unattended = !scripted_keys.is_empty() || std::env::var_os("AERUGO_DRIVE").is_some();
     let exit_tick: Option<u32> = match std::env::var("AERUGO_EXIT") {
         Ok(v) => Some(v.parse().with_context(|| format!("AERUGO_EXIT {v:?}"))?),
         Err(_) => None,
@@ -393,6 +395,7 @@ fn main() -> Result<()> {
     let mut capture_path: Option<PathBuf> = None;
     let mut clock = FixedTimestep::new();
     clock.speed = std::env::var("AERUGO_SPEED").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let mut drive = drive::Drive::asked();
     let started = Instant::now();
     let mut last_frame = started;
     let (mut frames, mut fps_t) = (0u32, Instant::now());
@@ -422,9 +425,19 @@ fn main() -> Result<()> {
         applied.update(&mut game, &mut platform, &mut gfx, &sound, &args)?;
         game.movies.update();
         let now = Instant::now();
-        let frame_dt = now.duration_since(last_frame).as_secs_f32();
+        let mut frame_dt = now.duration_since(last_frame).as_secs_f32();
         last_frame = now;
-        let steps = clock.advance();
+        let mut steps = clock.advance();
+        if let Some(d) = &mut drive {
+            match d.next(|| format!("{} {}", kernel.frame_count(), game.place_line())) {
+                Some(ticks) => {
+                    (steps.ticks, steps.alpha) = (ticks, 1.0);
+                    frame_dt = ticks as f32 / GAME_TICK_HZ as f32;
+                }
+                None => break 'main,
+            }
+            captures.extend(d.shots.drain(..).map(|p| (0, p)));
+        }
         for _ in 0..steps.ticks {
             let (mut pressed_keys, _pressed_buttons) = platform.input.latch();
             let mut held = platform.input.keys.clone();
@@ -433,6 +446,9 @@ fn main() -> Result<()> {
                 log::info!("tick {}: scripted key {sc:?}", kernel.frame_count());
                 held.insert(sc);
                 pressed_keys.insert(sc);
+            }
+            if let Some(d) = &mut drive {
+                d.keys(&mut held, &mut pressed_keys);
             }
             game.keys.set(&held, &pressed_keys);
             game.keyboard.config.copy_from_slice(&game.settings.kept[settings::KEYBOARD][..CONFIG_LEN]);
@@ -456,6 +472,9 @@ fn main() -> Result<()> {
         game.screens.ui.advance_animators(frame_dt);
         game.screens.ui.advance_clips(frame_dt);
         game.scene_screen.advance(frame_dt);
+        if captures.is_empty() && capture_path.is_none() && drive.as_mut().is_some_and(|d| !d.draws()) {
+            continue;
+        }
         // Layout groups place their children from the current sizes and visibility, as the engine does before drawing.
         ui_renderer.measure_layout_texts(&mut game.screens.ui, game.language as usize);
         game.screens.ui.rebuild_layout();

@@ -872,6 +872,20 @@ impl FieldState {
         self.phase == 6 && self.pad && self.battle.is_none()
     }
 
+    /// Where the player (or the mark on the overview) is, and the camera's way.
+    pub fn place(&self) -> ([f32; 3], f32) {
+        self.overview.as_ref().map_or_else(|| (self.walk.pos, self.walk.camera()), |o| (o.pos, 0.0))
+    }
+
+    /// Whether the prompt is up.
+    pub fn prompts(&self) -> bool {
+        self.prompt.shown
+    }
+
+    pub fn in_battle(&self) -> bool {
+        self.battle.is_some()
+    }
+
     /// Another game begins.
     pub fn reset(&mut self) {
         let (loaded, search, look_record, talk) =
@@ -1670,7 +1684,10 @@ fn tick_models<C: ScriptProcessHost>(ctx: &mut C) {
                 ctx.field().models[i].alpha = MODEL_OPAQUE;
                 (false, None)
             }
-            MODE_SHOWN => (true, Some(true)),
+            MODE_SHOWN => {
+                ctx.field().models[i].alpha = MODEL_OPAQUE;
+                (true, Some(true))
+            }
             MODE_CLEAR => {
                 ctx.field().models[i].alpha = 0;
                 (true, None)
@@ -2708,7 +2725,7 @@ fn enter<C: EventHost>(ctx: &mut C) {
     let Some((pos, heading)) = scene.player_unit().map(|u| (u.place.pos, u.heading())) else { return };
     log::debug!("player at {pos:?}, heading {heading}");
     if overview {
-        let o = Overview::new(collision, pos, std::mem::take(&mut ctx.field().arriving));
+        let o = Overview::new(field, collision, pos, std::mem::take(&mut ctx.field().arriving));
         let scene = ctx.scene();
         scene.follow = Some(o.camera_view());
         scene.select_follow_camera();

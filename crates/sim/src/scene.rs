@@ -757,10 +757,10 @@ pub struct Controlled {
     pub mark: Option<Mark>,
 }
 
-/// A mark: how it leans (degrees), and its size.
+/// A mark: how it leans (degrees: forward, to the side), and its size.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mark {
-    pub lean: f32,
+    pub lean: Moving<[f32; 2]>,
     pub size: Moving<f32>,
 }
 
@@ -1203,7 +1203,7 @@ impl SceneState {
         self.object_name(object)
     }
 
-    fn object_name(&self, object: i32) -> Option<String> {
+    pub fn object_name(&self, object: i32) -> Option<String> {
         self.ids.iter().find(|o| o.0 == object).map(|o| o.1.clone())
     }
 
@@ -1991,7 +1991,9 @@ impl SceneState {
                 m.advance(last);
             }
             if let Some(at) = at {
-                let name = self.objects.collision_names[i].clone();
+                // The model moves, and its walls with it; walls of no model move by themselves.
+                let model = self.objects.collision_models.get(i).filter(|m| !m.is_empty());
+                let name = model.unwrap_or(&self.objects.collision_names[i]).clone();
                 self.place_part(&name, at);
             }
         }
@@ -3523,6 +3525,10 @@ mod tests {
         assert_eq!(s.parts["door"].last, [10.0, 0.0, 0.0]);
         s.move_part(part, p, true);
         assert!(!s.path_ended(part));
+        // Walls of a model take the model along.
+        s.objects.collision_models = vec!["md_door".into()];
+        s.tick(&mut v);
+        assert_eq!(s.parts["md_door"].now, [20.0, 0.0, 0.0]);
     }
 
     #[test]

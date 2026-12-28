@@ -388,6 +388,10 @@ const SAYS_TURNED: u8 = 0x36;
 const SAYS_STRANGE: u8 = 0x38;
 const SAYS_STONE: u8 = 0x3A;
 const SAYS_NOTHING: u8 = 0x3E;
+/// Why a skill cannot be used.
+const SAYS_SEALED: u8 = 0x3C;
+const SAYS_NO_HP: u8 = 0xE;
+const SAYS_NO_MP: u8 = 0xC;
 const SAYS_LIMIT: u8 = 0x44;
 const SAYS_CURSED: u8 = 0x4A;
 const SAYS_CURSE_HURTS: u8 = 0x4C;
@@ -2327,7 +2331,7 @@ impl Fight {
                         select: 1 << a.target,
                         ..Choice::default()
                     };
-                    if let Err(why) = self.playable(a.actor, &c, true) {
+                    if let Err(why) = self.skill_ported(a.actor, &c) {
                         self.hold(&format!("a blow struck back ({why})"));
                         return false;
                     }
@@ -2863,6 +2867,10 @@ impl Fight {
 
     /// Whether skill `skill` may be chosen by the player: its targets and what it does are ported.
     fn choosable(&self, actor: usize, skill: i32, item: bool) -> Result<(), &'static str> {
+        let paid = |s| battle_rules::can_use(&self.places[actor].unit, s) == battle_rules::Usable::Yes;
+        if !item && !usize::try_from(skill).is_ok_and(paid) {
+            return Err("its user cannot pay or is sealed");
+        }
         let (kind, area, rule) = battle_ai::target_kind(&self.places, actor, C_SKILL, skill, false);
         let stock = battle_rules::rule(skill as usize).is_some_and(|r| r.target_area & 0xF == 1);
         if stock || rule & 0xC != 0 {
@@ -2871,9 +2879,8 @@ impl Fight {
         let valid = battle_ai::valid_targets(&self.places, actor, kind, area, rule);
         let all = valid.iter().fold(0, |m, &i| m | 1 << i);
         // The way to a single target is looked at once it is chosen.
-        let any = |select| {
-            self.playable(actor, &Choice { command: C_SKILL, index: skill, select, summon: 0 }, item)
-        };
+        let any =
+            |select| self.skill_ported(actor, &Choice { command: C_SKILL, index: skill, select, summon: 0 });
         if kind != 0 {
             return any(all);
         }
@@ -2883,7 +2890,7 @@ impl Fight {
     /// Whether the chosen skill does something for its chosen targets (and is ported for them).
     fn worth(&self, a: &Action, select: u16) -> bool {
         let c = Choice { command: C_SKILL, index: a.index, select, summon: 0 };
-        if let Err(why) = self.playable(a.actor, &c, a.item.is_some()) {
+        if let Err(why) = self.skill_ported(a.actor, &c) {
             log::warn!("skill {:#x} on places {select:#x} ({why}) is not ported: it is refused", a.index);
             return false;
         }
@@ -3039,6 +3046,7 @@ impl Fight {
         let me = run.s.me;
         let Some(ai) = DEVIL_AI.get(usize::from(self.places[me].unit.id)) else { return };
         let mut keep_order = self.state & KEEP_ORDER != 0;
+        let mut numbers_end = false;
         let mut around = battle_script::Around {
             encounter: self.setup.encounter,
             can_leave: self.can_leave(),
@@ -3046,8 +3054,12 @@ impl Fight {
             keep_order: &mut keep_order,
             step: &mut self.script_step,
             panels: &mut self.panels,
+            numbers_end: &mut numbers_end,
         };
         let now = run.tick(ai, &mut self.places, &mut around, stage, rng);
+        if numbers_end {
+            self.packets.retain(|p| !matches!(p.kind, K_NUMBER | K_WORD));
+        }
         self.state = self.state & !KEEP_ORDER | if keep_order { KEEP_ORDER } else { 0 };
         if let Some(view) = now.looked {
             self.pop_positions(None);
@@ -3609,9 +3621,25 @@ impl Fight {
             }
             return;
         }
+        // What fails moves toward its targets, but does nothing to them.
+        let toward = select;
+        let mut select = select;
         if select == 0 {
             log::debug!("battle: place {actor} attacks with no target");
             self.say(k, SAYS_NOTHING, About::Nothing);
+        } else if command == C_SKILL && self.actions[k].item.is_none() {
+            let says = match battle_rules::can_use(&self.places[actor].unit, skill) {
+                battle_rules::Usable::Yes => None,
+                battle_rules::Usable::Sealed => Some(SAYS_SEALED),
+                battle_rules::Usable::NotEnoughHp => Some(SAYS_NO_HP),
+                battle_rules::Usable::NotEnoughMp => Some(SAYS_NO_MP),
+            };
+            if let Some(n) = says {
+                log::debug!("battle: place {actor} cannot use skill {skill:#x}");
+                self.say(k, n, About::Nothing);
+                select = 0;
+                self.actions[k].select = 0;
+            }
         }
         let own = match &self.actions[k] {
             a if a.stock.is_some() => Some(HERO_SUMMON_MOTION),
@@ -3688,13 +3716,13 @@ impl Fight {
         self.shot(if skill == 0 { SHOT_ATTACK } else { SHOT_SKILL_START });
         ev.extend([Event::SkillEnd, Event::SkillStart(skill)]);
         match move_kind(skill, m.move_kind) {
-            1 => self.aim(id, actor, select),
-            2 if select.count_ones() > 1
+            1 => self.aim(id, actor, toward),
+            2 if toward.count_ones() > 1
                 || skill != 0 && battle_rules::rule(skill).is_some_and(|r| r.target_kind != 0) =>
             {
-                self.move_before_side(id, actor, select);
+                self.move_before_side(id, actor, toward);
             }
-            n => self.move_to(id, actor, select, n, m.reach),
+            n => self.move_to(id, actor, toward, n, m.reach),
         }
         if fast {
             for p in self.packets.iter_mut().filter(|p| p.id == id && p.kind == K_MOVE) {
@@ -4241,11 +4269,6 @@ impl Fight {
 
     /// Whether an enemy's choice of a skill is ported: skills that only do damage, with a known effect, motion and move.
     fn skill_ported(&self, actor: usize, c: &Choice) -> Result<(), &'static str> {
-        self.playable(actor, c, false)
-    }
-
-    /// Likewise, for a skill or (`item`) an item that works as one.
-    fn playable(&self, actor: usize, c: &Choice, item: bool) -> Result<(), &'static str> {
         let s = usize::try_from(c.index).unwrap_or(usize::MAX);
         let (Some(r), Some(look)) = (battle_rules::rule(s), SKILL_LOOKS.get(s)) else {
             return Err("unknown");
@@ -4290,9 +4313,6 @@ impl Fight {
         }
         if c.select == 0 {
             return Err("no target");
-        }
-        if !item && battle_rules::can_use(&self.places[actor].unit, s) != battle_rules::Usable::Yes {
-            return Err("its user cannot pay or is sealed");
         }
         let Some(m) = self.skill_motion(actor, s) else { return Err("its motion") };
         let one = c.select.count_ones() == 1;
@@ -5835,11 +5855,17 @@ mod tests {
     }
 
     #[test]
-    fn skills_with_unported_effects_are_not_ported() {
-        // Agi without magic to pay for it.
+    fn a_skill_nobody_can_pay_for_fails() {
+        // Agi without magic to pay for it: said, but nothing comes of it.
         let mut f = against(61, 1);
         f.places[4].unit.mp = 0;
-        assert!(f.skill_ported(4, &Choice { command: C_SKILL, index: 1, select: 1, summon: 0 }).is_err());
+        assert_eq!(f.skill_ported(4, &Choice { command: C_SKILL, index: 1, select: 1, summon: 0 }), Ok(()));
+        f.actions =
+            vec![Action { id: 1, actor: 4, command: C_SKILL, index: 1, select: 1, ..Action::default() }];
+        f.ready(0, &mut Rng::seeded(1), &mut Vec::new());
+        assert_eq!(f.actions[0].message.map(|m| m.0 & !1), Some(SAYS_NO_MP));
+        assert_eq!(f.actions[0].select, 0);
+        assert!(!f.packets.iter().any(|p| matches!(p.kind, K_MP | K_HP | K_NUMBER)));
     }
 
     #[test]

@@ -412,6 +412,15 @@ impl Game {
         now - self.script_tried
     }
 
+    /// Where the player stands, for a program that plays: field, area, place, the camera's way, in control
+    /// or not, in battle or not, and whether a prompt is up.
+    pub fn place_line(&self) -> String {
+        let f = &self.field;
+        let ([x, y, z], camera) = f.place();
+        let [control, battle, prompt] = [f.in_control(), f.in_battle(), f.prompts()].map(u8::from);
+        format!("{} {} {x:.1} {y:.1} {z:.1} {camera:.4} {control} {battle} {prompt}", f.field, f.area)
+    }
+
     /// Where the game stands, for the log.
     pub fn standing(&self) -> String {
         let f = &self.field;

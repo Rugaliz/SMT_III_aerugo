@@ -429,7 +429,10 @@ impl SceneScreen {
                 m.instance.root = Some(match mark {
                     Some(k) => {
                         let size = k.size.last + (k.size.now - k.size.last) * alpha;
-                        (place(p), quat_euler([k.lean, 0.0, 0.0], 0), [size; 3])
+                        {
+                            let lean = |i: usize| k.lean.last[i] + (k.lean.now[i] - k.lean.last[i]) * alpha;
+                            (place(p), quat_euler([lean(0), 0.0, lean(1)], 0), [size; 3])
+                        }
                     }
                     None => unit_root(u, p, r),
                 });
@@ -988,7 +991,14 @@ impl SceneScreen {
 /// A scene position in model units.
 /// The node of a part of the field.
 fn part_node(f: &ModelInstance, name: &str) -> Option<usize> {
-    f.model.nodes.iter().position(|n| n.name == name && n.parent == Some(0))
+    let is = |n: &str| n.eq_ignore_ascii_case(name);
+    // (Some nodes go without the "md_" of their part's name.)
+    let short = |n: &str| {
+        name.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("md_")) && n.eq_ignore_ascii_case(&name[3..])
+    };
+    let find =
+        |test: &dyn Fn(&str) -> bool| f.model.nodes.iter().position(|n| n.parent == Some(0) && test(&n.name));
+    find(&is).or_else(|| find(&short))
 }
 
 /// Put the parts of the field that moved where they stand.

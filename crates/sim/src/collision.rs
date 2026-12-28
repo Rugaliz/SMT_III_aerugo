@@ -445,6 +445,11 @@ impl Collision {
         hit.then_some(pos)
     }
 
+    /// Which way face `i` faces.
+    pub fn normal(&self, i: usize) -> Vec3 {
+        self.faces[i].plane.normal
+    }
+
     /// As [`check`](Self::check) on the overview, where walls are felt from `reach` on and the ground does not
     /// push.
     pub fn check_overview(&self, body: &mut Body, to: Vec3, reach: f32) -> Option<Vec3> {
@@ -459,7 +464,7 @@ impl Collision {
         let last = if way[0].abs() > way[2].abs() { 0 } else { 2 };
         let mut hit = false;
         for pass in [false, true] {
-            for f in &self.faces {
+            for (i, f) in self.faces.iter().enumerate() {
                 if (f.axis == last) != pass || self.left_out(f) {
                     continue;
                 }
@@ -477,6 +482,7 @@ impl Collision {
                 if f.axis == 1 {
                     let y = (f.plane.distance - n[0] * pos[0] - n[2] * pos[2]) / n[1];
                     pos[1] = y - BODY_HEIGHT;
+                    body.floor = Some(i);
                 } else if height < 0.0 {
                     continue;
                 } else {

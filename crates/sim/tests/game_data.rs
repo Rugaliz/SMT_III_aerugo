@@ -368,6 +368,7 @@ impl Run {
             keep_order: &mut false,
             step: &mut 0,
             panels: &mut true,
+            numbers_end: &mut true,
         };
         run.tick(&ai, &mut self.places, &mut around, stage, rng)
     }

@@ -508,6 +508,16 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
         v
     }
 
+    /// Parts of a field stay where their path took them: the block of `name` is at its path's end when the area is entered again (or
+    /// is not).
+    fn keep_path_end(&mut self, name: Option<String>, at_end: bool) {
+        let block = name.map_or(0, |n| blocks::block_of(&n));
+        if block > 0 {
+            let (field, area) = (self.ctx.field().field, self.ctx.field().area);
+            self.ctx.global().blocks.set(field, (field, area), blocks::Kind::AtPathEnd, block, at_end);
+        }
+    }
+
     /// The first four arguments as a color.
     fn rgba(&mut self, work: &ScriptWork) -> [u8; 4] {
         let mut v = [0; 4];
@@ -705,7 +715,11 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
             cmd::FILTERS_OFF => self.ctx.scene().effects.filter_off(0),
             cmd::TURN_UNIT => self.ctx.scene().turn_unit(i[0], i[1], i[2]),
             cmd::MOVE_LIGHT => self.ctx.scene().move_light(i[0], i[1]),
-            cmd::MOVE_PART => self.ctx.scene().move_part(i[0], i[1], i[2] != 0),
+            cmd::MOVE_PART => {
+                self.ctx.scene().move_part(i[0], i[1], i[2] != 0);
+                let path = self.ctx.scene().object_name(i[1]);
+                self.keep_path_end(path, i[2] == 0);
+            }
             cmd::WAIT_BLEND => self.ctx.scene().set_wait_blend(i[0], i[1] + i[2]),
             cmd::LIGHT_PERSON => self.ctx.scene().light_person(i[0]),
             cmd::MULTI_BLUR_SWAP => self.ctx.scene().effects.multi_blur_swap(i[0]),
@@ -1797,13 +1811,7 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                     let back = work.int_arg(self, 1) != 0;
                     (self.ctx.scene().turn_path(object, back), !back)
                 };
-                // The parts of a field stay where they came to.
-                let block = name.map_or(0, |n| crate::blocks::block_of(&n));
-                if block > 0 {
-                    let (field, area) = (self.ctx.field().field, self.ctx.field().area);
-                    let kind = crate::blocks::Kind::AtPathEnd;
-                    self.ctx.global().blocks.set(field, (field, area), kind, block, at_end);
-                }
+                self.keep_path_end(name, at_end);
                 true
             }
             cmd::HEAL_PARTY | cmd::HEAL_PARTY_SILENT => {
