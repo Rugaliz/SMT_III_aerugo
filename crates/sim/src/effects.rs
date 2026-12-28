@@ -10,11 +10,14 @@ use crate::effect_files::{
 };
 use crate::effect_screens::{Eye, Overlay, ScreenPart, is_screen};
 use crate::flash::{self, Fades, FlashShape, fade_rate};
-use crate::particles::{FrameBillboard, ParticleEffect, Picture, SpriteBatch, spread};
+use crate::particles::{DEGREE, FrameBillboard, ParticleEffect, Picture, SpriteBatch, rotation, spread};
+use crate::rings::{POLYGONS, PolygonRings};
 use crate::rng::Rng;
 use crate::whirl::{GROWING_WHIRLWIND, OPENING_RING, OpeningRing, WHIRL_SPHERE, WHIRLWIND, Whirl};
 
 /// Kinds of parts that hold a procedure, and the procedure of lightning spheres.
+/// Pictures on a plane of their own.
+const BOARD_PART: u16 = 5;
 const PROCEDURE_PARTS: [u16; 2] = [4, 6];
 const SPHERE: u32 = 57;
 /// Parts that are a frame-animated picture.
@@ -778,6 +781,8 @@ pub struct Stand {
     pub look: V3,
     /// Whether the unit stands on the player's side.
     pub player: bool,
+    /// The way from the skill's user to the middle of its targets, about the vertical.
+    pub aim: f32,
 }
 
 /// A side of the battle as effects see it: its middle, its foremost depth, its middle and greatest height (y down), and
@@ -947,6 +952,9 @@ enum Shape {
     Flash(FlashShape),
     Bolts(Bolts),
     Particles(ParticleEffect),
+    Rings(PolygonRings),
+    Board(Board),
+    Breath(Box<Breath>),
     Screen(ScreenPart),
     Ring(Band3),
     Picture(FrameBillboard),
@@ -993,6 +1001,8 @@ struct Canvas<'a> {
     eye: &'a Eye,
     screen: &'a mut Overlay,
     models: &'a mut Vec<EffectModel>,
+    /// The way to the targets (none: not a skill).
+    aim: Option<f32>,
 }
 
 impl Shape {
@@ -1023,6 +1033,16 @@ impl Shape {
                 b.color = color;
                 c.out.extend(b.draw(c.rng, c.view));
             }
+            Shape::Breath(b) => {
+                if let Some((place, color)) = b.step(at, turned, color, c.aim) {
+                    b.smoke.draw(place, color, n, c);
+                }
+            }
+            Shape::Rings(r) => {
+                r.place(at, turned);
+                r.set_color(color);
+                r.draw(c.rng, c.out);
+            }
             Shape::Particles(p) => {
                 p.place(at, turned);
                 p.set_color(color);
@@ -1031,6 +1051,15 @@ impl Shape {
             Shape::Picture(b) => {
                 b.color = color;
                 c.sprites.extend(b.draw(at));
+            }
+            Shape::Board(b) => {
+                // (Only its own animation colours it.)
+                let plane = if c.aim.is_some() {
+                    board_plane((b.height, b.direction), turned, c.view)
+                } else {
+                    plane_of(turned)
+                };
+                c.sprites.extend(b.picture.draw(at).map(|s| SpriteBatch { plane: Some(plane), ..s }));
             }
             Shape::Model(m) => c.models.extend(m.prefab.clone().map(|prefab| EffectModel {
                 key: (0, n),
@@ -1066,14 +1095,21 @@ impl Shape {
             Shape::Arcs(x) => x.set_scale(s),
             Shape::Flash(x) => x.scale = s,
             Shape::Particles(x) => x.scale_by(s),
+            Shape::Rings(x) => x.scale_by(s),
             Shape::Ring(x) => x.scale = s,
             Shape::Wedges(x) => x.scale = s,
             Shape::Picture(x) => x.scale = s,
+            Shape::Board(b) => b.picture.scale = s,
             Shape::Model(x) => x.scale = s,
             Shape::Whirl(x) => x.scale = s,
             Shape::Opening(x) => x.scale = s,
             Shape::Radiating(x) => x.scale = s,
-            Shape::Bolts(_) | Shape::Screen(_) | Shape::Fires(_) | Shape::LightSwing(_) => {}
+            // (The original does nothing for a breath.)
+            Shape::Breath(_)
+            | Shape::Bolts(_)
+            | Shape::Screen(_)
+            | Shape::Fires(_)
+            | Shape::LightSwing(_) => {}
         }
     }
 
@@ -1090,13 +1126,133 @@ impl Shape {
                     w.set_picture(file(n));
                 }
             }
-            Shape::Picture(b) => b.set_pictures((0..b.picture_count()).map(file).collect()),
+            Shape::Picture(b) | Shape::Board(Board { picture: b, .. }) => {
+                b.set_pictures((0..b.picture_count()).map(file).collect())
+            }
             Shape::Fires(f) => f.balls.iter_mut().flatten().for_each(|s| s.set_pictures(file)),
+            Shape::Breath(b) => b.smoke.set_pictures(file),
             Shape::Radiating(r) => {
                 r.rays.iter_mut().flat_map(|r| &mut r.feet).for_each(|s| s.set_pictures(file))
             }
             _ => {}
         }
+    }
+}
+
+/// A picture laid on a plane instead of facing the camera.
+#[derive(Clone, Debug, PartialEq)]
+struct Board {
+    picture: FrameBillboard,
+    /// Which way it faces, by its part's height and direction.
+    height: u8,
+    direction: u8,
+}
+
+/// Heights and directions of boards that lie down.
+const LYING: ([u8; 2], [u8; 2]) = ([3, 5], [8, 10]);
+
+fn plane_of(q: [f32; 4]) -> [V3; 3] {
+    let m = rotation(q);
+    std::array::from_fn(|i| [m[i][0], m[i][1], m[i][2]])
+}
+
+fn times(a: [V3; 3], b: [V3; 3]) -> [V3; 3] {
+    a.map(|r| std::array::from_fn(|k| (0..3).map(|j| r[j] * b[j][k]).sum()))
+}
+
+/// The rows in space of a board of an effect turned by `turned`: it stands, lies, or faces along the camera's `view`.
+fn board_plane((height, direction): (u8, u8), turned: [f32; 4], view: V3) -> [V3; 3] {
+    let facing = if direction == TO_CAMERA.1 || height == TO_CAMERA.0 {
+        let f = normalized(view);
+        let up = normalized(sub([0.0, 1.0, 0.0], scaled(f, f[1])));
+        let right = [up[1] * f[2] - up[2] * f[1], up[2] * f[0] - up[0] * f[2], up[0] * f[1] - up[1] * f[0]];
+        std::array::from_fn(|i| [right[i], up[i], f[i]])
+    } else {
+        let [z, _, x] = eighth(direction, 1.0);
+        let (s, c) =
+            if LYING.0.contains(&height) || LYING.1.contains(&direction) { (1.0, 0.0) } else { (0.0, 1.0) };
+        times([[x, 0.0, z], [0.0, 1.0, 0.0], [-z, 0.0, x]], [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+    };
+    times(plane_of(turned), facing)
+}
+
+/// A breath: smoke that turns to face the targets, waits, sweeps across an angle, and fades.
+#[derive(Clone, Debug, PartialEq)]
+struct Breath {
+    smoke: Shape,
+    start: i32,
+    life: i32,
+    fade: i32,
+    /// How far ahead of its place the smoke stands.
+    reach: f32,
+    /// The way it goes now (about the vertical), and how fast that turns.
+    way: f32,
+    speed: f32,
+    frame: i32,
+}
+
+impl Breath {
+    fn parse(
+        d: &[u8],
+        at: usize,
+        records: &[[u32; 3]],
+        rng: &mut Rng,
+        unported: &mut HashSet<u32>,
+    ) -> Option<Self> {
+        let p = at + records.first()?[1] as usize + 16;
+        let word = |k: usize| Some(u32::from_le_bytes(d.get(p + 4 * k..p + 4 * k + 4)?.try_into().ok()?));
+        let (int, float) = (|k| word(k).map(|v| v as i32), |k| word(k).map(f32::from_bits));
+        let part = EffectPart {
+            kind: PARTICLE_PART,
+            offset: at as u32 + records.get(1)?[1],
+            ..EffectPart::default()
+        };
+        let (start, life, fade) = (int(0)?, int(1)?, int(2)?);
+        let angle = float(3)? * DEGREE;
+        Some(Self {
+            smoke: shape(d, &part, 0.0, rng, unported)?,
+            start,
+            life,
+            fade,
+            reach: float(4)?,
+            way: -angle * 0.5,
+            speed: angle / (life - (fade >> 1) - start) as f32,
+            frame: 0,
+        })
+    }
+
+    /// This tick's place, turn and colour of the smoke (none: over).
+    fn step(
+        &mut self,
+        at: V3,
+        turned: [f32; 4],
+        color: u32,
+        aim: Option<f32>,
+    ) -> Option<((V3, [f32; 4]), u32)> {
+        if self.frame > self.life + self.fade {
+            return None;
+        }
+        if self.frame == 0 {
+            self.way += aim.unwrap_or(0.0);
+        }
+        // Its place is turned with the effect, the smoke itself is not.
+        let m = rotation(turned);
+        let ahead = [self.way.sin(), 0.0, self.way.cos()];
+        let ahead: V3 = std::array::from_fn(|i| (0..3).map(|k| m[i][k] * ahead[k]).sum());
+        // (The place follows the turn a tick later.)
+        if self.frame > self.start {
+            self.way += self.speed;
+        }
+        let left = self.life + self.fade - self.frame;
+        let color = if left <= self.fade && self.fade != 0 {
+            let alpha = (color >> 24) as f32 * (left as f32 / self.fade as f32);
+            color & 0xFF_FFFF | (alpha as u32) << 24
+        } else {
+            color
+        };
+        let half = self.way * 0.5;
+        self.frame += 1;
+        Some(((add(at, scaled(ahead, self.reach)), [0.0, half.sin(), 0.0, half.cos()]), color))
     }
 }
 
@@ -1489,7 +1645,8 @@ impl Effect {
     ) {
         // Parts are turned as the effect, half a turn about y.
         let color = if self.end > 0 { cut_color(self.frame as i32, self.end) } else { COLOR };
-        let mut c = Canvas { rng, order, view, out, sprites, eye, screen, models };
+        let aim = self.stand.as_ref().map(|s| s.aim);
+        let mut c = Canvas { rng, order, view, out, sprites, eye, screen, models, aim };
         for (n, part) in self.parts.iter_mut().enumerate() {
             if part.timing >= i64::from(self.frame) {
                 continue;
@@ -1522,6 +1679,10 @@ fn part_kind(kind: u16) -> u32 {
 fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut HashSet<u32>) -> Option<Shape> {
     if p.kind == PARTICLE_PART {
         let data = d.get(p.offset as usize..).unwrap_or_default();
+        if data.get(..4) == Some(&POLYGONS.to_le_bytes()[..]) {
+            let r = PolygonRings::parse(data).inspect_err(|e| log::warn!("effect part: {e:#}"));
+            return r.ok().map(Shape::Rings);
+        }
         return match ParticleEffect::parse(data) {
             Ok(e) => Some(Shape::Particles(e)),
             Err(e) => {
@@ -1533,6 +1694,12 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
     if p.kind == PICTURE_PART {
         let b = FrameBillboard::parse(d.get(p.offset as usize..).unwrap_or_default());
         return b.inspect_err(|e| log::warn!("effect part: {e:#}")).ok().map(Shape::Picture);
+    }
+    if p.kind == BOARD_PART {
+        let b = FrameBillboard::parse(d.get(p.offset as usize..).unwrap_or_default());
+        let board =
+            |picture| Shape::Board(Board { picture, height: p.place.height, direction: p.place.direction });
+        return b.inspect_err(|e| log::warn!("effect part: {e:#}")).ok().map(board);
     }
     if p.kind == MODEL_PART {
         // (Unported until the effect says which files its models are.)
@@ -1579,6 +1746,10 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
         }
         THIN_ARCS => return ArcParams::parse(d, params).ok().map(|p| Shape::Arcs(Arcs::thin(p, alpha))),
         WEDGES => return Wedges::parse(d, params).map(Shape::Wedges),
+        BREATH => {
+            let b = Breath::parse(d, at, &proc.records, rng, unported);
+            return b.map(|b| Shape::Breath(Box::new(b)));
+        }
         FIRES => {
             return Fires::parse(d, at, &proc.records, rng, unported).map(|f| Shape::Fires(Box::new(f)));
         }
@@ -1609,6 +1780,7 @@ const ARCS: u32 = 0;
 const THIN_ARCS: u32 = 77;
 const WEDGES: u32 = 65;
 const FIRES: u32 = 39;
+const BREATH: u32 = 36;
 const RADIATING: u32 = 62;
 const BLINKING_BLUR: u32 = 10;
 const LIGHT_SWING: u32 = 43;
@@ -1635,6 +1807,62 @@ fn place(centre: V3, rot: [f32; 4], p: PartPlace) -> Option<V3> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn boards_stand_lie_or_face_the_camera() {
+        let corner = |height, direction, turned, view| {
+            board_plane((height, direction), turned, view).map(|r: V3| r[0] * -74.0 + r[1] * -32.0)
+        };
+        let (still, about) = ([0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0]);
+        let ahead = [0.0, 0.0, 1.0];
+        // The first corner of the same picture as the original places it (from the middle, y down).
+        for (height, direction, turned, view, want) in [
+            (1, 0, still, ahead, [-74.0, -32.0, 0.0]),
+            (5, 0, still, ahead, [-74.0, 0.0, -32.0]),
+            (5, 3, still, ahead, [29.7, 0.0, 74.95]),
+            (1, 3, still, ahead, [52.33, -32.0, 52.33]),
+            (1, 3, about, ahead, [-52.33, -32.0, -52.33]),
+            (1, 9, still, [-300.0, 300.0, 500.0], [-70.99, -28.45, -25.52]),
+            (1, 9, about, [-300.0, 300.0, 500.0], [70.99, -28.45, 25.52]),
+            (4, 0, still, [250.0, 220.0, -600.0], [72.25, -30.31, 18.99]),
+        ] {
+            let got = corner(height, direction, turned, view);
+            assert!((0..3).all(|i| (got[i] - want[i]).abs() < 0.02), "{height} {direction}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn a_breath_faces_the_targets_then_sweeps() {
+        let angle = 100.0 * DEGREE;
+        let mut b = Breath {
+            smoke: Shape::Model(ModelPart { number: 0, prefab: None, scale: 1.0 }),
+            start: 10,
+            life: 60,
+            fade: 10,
+            reach: 900.0,
+            way: -angle * 0.5,
+            speed: angle / 45.0,
+            frame: 0,
+        };
+        let half = 15.0 * DEGREE;
+        let turned = [0.0, half.sin(), 0.0, half.cos()];
+        let aim = crate::battle_shots::atan2(300.0, 400.0);
+        let steps: Vec<_> =
+            (0..75).map_while(|_| b.step([0.0, -150.0, 600.0], turned, COLOR, Some(aim))).collect();
+        assert_eq!(steps.len(), 71);
+        // What the original does with the same numbers.
+        for (n, at, color) in [
+            (0, [271.42, -150.0, 1458.1], 0x8080_8080),
+            (10, [271.42, -150.0, 1458.1], 0x8080_8080),
+            (12, [304.49, -150.0, 1446.93], 0x8080_8080),
+            (30, [777.65, -150.0, 1053.06], 0x8080_8080),
+            (61, [702.74, -150.0, 37.73], 0x7380_8080),
+        ] {
+            let ((p, _), c) = steps[n];
+            assert!((0..3).all(|i| (p[i] - at[i]).abs() < 0.1), "{n}: {p:?}");
+            assert_eq!(c, color, "{n}");
+        }
+    }
+
     fn stand() -> Stand {
         Stand {
             middle: [100.0, -80.0, 400.0],
@@ -1659,6 +1887,7 @@ mod tests {
                     player: false,
                 },
             ],
+            aim: 0.0,
             eye: [100.0, -80.0, -600.0],
             look: [0.0, 0.0, 1.0],
             player: false,

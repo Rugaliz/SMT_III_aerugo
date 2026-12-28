@@ -940,7 +940,13 @@ impl SceneScreen {
                     let x = (offset[0] + sign[0] * half[0]) * s.size;
                     let y = (offset[1] + sign[1] * half[1]) * s.size;
                     let turned = [m00 * x + m01 * y, m10 * x + m00 * y];
-                    let v = rotate(b.camera_rot, [turned[0] / UNIT, -turned[1] / UNIT, 0.0]);
+                    let v = match batch.plane {
+                        Some(m) => {
+                            let [x, y, z] = m.map(|r| (r[0] * turned[0] + r[1] * turned[1]) / UNIT);
+                            [x, -y, z]
+                        }
+                        None => rotate(b.camera_rot, [turned[0] / UNIT, -turned[1] / UNIT, 0.0]),
+                    };
                     let pos = std::array::from_fn(|i| at[i] + v[i]);
                     b.frame.vertices.push(SceneVertex {
                         pos,

@@ -2,6 +2,8 @@
 //! read from particle files, some trailing a ribbon behind each particle. Positions are in the original's units (y
 //! down).
 
+use std::collections::VecDeque;
+
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::effect_files::{PICTURES, block_number};
@@ -56,6 +58,9 @@ const ROT: usize = 176;
 const SMOKE: u32 = 1;
 const SPARK: u32 = 2;
 const SPHERE_SPIRAL: u32 = 4;
+/// Smoke, and a sphere's spiral, that go with the effect's place as it moves.
+const SMOKE_OFFSET: u32 = 11;
+const SPHERE_SPIRAL2: u32 = 12;
 const SPIRAL: u32 = 0;
 const SPHERE_SMOKE: u32 = 5;
 const SPARK2: u32 = 7;
@@ -75,7 +80,7 @@ const SPARK_BACK: u8 = 2;
 const SPARK_EVERY_WAY: u8 = 1;
 /// A particle waiting to start (again).
 const WAITING: i32 = -0xFFF_FFFF;
-const DEGREE: f32 = 0.017_453_292;
+pub(crate) const DEGREE: f32 = 0.017_453_292;
 const TURN: f32 = 6.283_185_5;
 const SPRITE_COLOR: u32 = 0x8080_8080;
 
@@ -570,6 +575,7 @@ impl FrameBillboard {
                 frame: 0,
             }],
             frames: vec![a.frames[self.key]],
+            plane: None,
         })
     }
 }
@@ -583,6 +589,8 @@ pub struct SpriteBatch {
     pub sprites: Vec<Sprite>,
     /// Frames cut from the picture (none: the whole picture).
     pub frames: Vec<SpriteFrame>,
+    /// The rows of the plane they lie on (none: they face the camera).
+    pub plane: Option<[[f32; 3]; 3]>,
 }
 
 /// The ribbon one particle leaves: its points, as pairs either side of where it was (newest first), their colours,
@@ -654,6 +662,9 @@ fn fade(colors: &mut [u32], color: u32, pairs: usize) {
     }
 }
 
+/// A particle's last offsets from the effect's place, oldest first: its ribbon is laid out from them anew each tick.
+type Trail = VecDeque<[f32; 3]>;
+
 impl Ribbons {
     fn new(number: usize, length: u16, width: f32, color: u32, mode: u16) -> Self {
         let points = ((usize::from(length) * 2) & !1) + 2;
@@ -693,6 +704,16 @@ impl Ribbons {
         l.color = abgr & LIST_KEEP | LIST_GREY;
     }
 
+    /// Lay out particle `n`'s ribbon along its trail around `base`.
+    fn follow(&mut self, n: usize, trail: &Trail, base: [f32; 3], abgr: u32, look: [f32; 3]) {
+        self.lists[n].count = 0;
+        let at = |p: &[f32; 3]| -> [f32; 3] { std::array::from_fn(|i| p[i] + base[i]) };
+        for (old, new) in trail.iter().zip(trail.iter().skip(1)) {
+            self.set(n, (at(old), at(new)), abgr, look);
+        }
+        self.lists[n].color = abgr & LIST_KEEP | LIST_GREY;
+    }
+
     /// The ribbons as meshes.
     fn draw(&self, out: &mut Vec<EffectMesh>) {
         for l in &self.lists {
@@ -711,6 +732,12 @@ impl Ribbons {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParticleEffect {
     kind: Kind,
+    /// Its particles go with its place as that moves; where that was last.
+    follows: bool,
+    was: Option<[f32; 3]>,
+    /// The trails of ribbons that go along, and how long they get.
+    trails: Vec<Trail>,
+    trail_length: usize,
     /// Sprites of the effect's size, not growing or turning.
     plain: bool,
     ribbons: Option<Ribbons>,
@@ -770,7 +797,7 @@ impl ParticleEffect {
         let s = b + u32_at(d, b + STRUCT_SIZE)? as usize;
         let f = |k: usize| f32_at(d, s + 8 + 4 * k);
         let kind = match minor {
-            SMOKE => Kind::Smoke {
+            SMOKE | SMOKE_OFFSET => Kind::Smoke {
                 repeat: byte_at(d, s)? != 0,
                 timing: u32_at(d, s + 4)?,
                 radius: f(0)?,
@@ -871,7 +898,7 @@ impl ParticleEffect {
                 speed: f(2)?,
                 accele: f(3)?,
             },
-            SPHERE_SPIRAL => Kind::SphereSpiral {
+            SPHERE_SPIRAL | SPHERE_SPIRAL2 => Kind::SphereSpiral {
                 axis_random: byte_at(d, s)? == 1,
                 repeat: byte_at(d, s + 1)? != 0,
                 timing: u32_at(d, s + 4)?,
@@ -894,6 +921,13 @@ impl ParticleEffect {
             }
             t => bail!("particle effects of type {t} are not ported"),
         };
+        let trail_length = usize::from(byte_at(d, b + RIBBON_LENGTH)?)
+            | usize::from(byte_at(d, b + RIBBON_LENGTH + 1)?) << 8;
+        let trails = if minor == SPHERE_SPIRAL2 && ribbons.is_some() {
+            vec![Trail::new(); number]
+        } else {
+            Vec::new()
+        };
         let scale = [f32_at(d, b + 16)?, f32_at(d, b + 20)?];
         ensure!(!plain || scale[0] == scale[1], "plain particles of unequal sides are not ported");
         let mode = u16::from_le_bytes([byte_at(d, b + 44)?, byte_at(d, b + 45)?]);
@@ -915,6 +949,10 @@ impl ParticleEffect {
         }
         Ok(Self {
             kind,
+            follows: minor == SMOKE_OFFSET,
+            was: None,
+            trails,
+            trail_length,
             plain,
             ribbons,
             pos: [f32_at(d, b)?, f32_at(d, b + 4)?, f32_at(d, b + 8)?],
@@ -1186,6 +1224,9 @@ impl ParticleEffect {
         if let Some(r) = &mut self.ribbons {
             r.reset(n);
         }
+        if let Some(t) = self.trails.get_mut(n) {
+            t.clear();
+        }
     }
 
     /// One frame of the particles' own motion. A particle past its life starts again if the effect repeats, else stays
@@ -1208,9 +1249,14 @@ impl ParticleEffect {
             }
         }
         let atom_radius = self.particles.first().map_or(0.0, |p| p.val[1]);
+        // Smoke that goes along is carried by the way its place went.
+        let was =
+            self.was.replace(self.pos).filter(|_| self.follows && matches!(self.kind, Kind::Smoke { .. }));
+        let carried: [f32; 3] = was.map_or([0.0; 3], |w| std::array::from_fn(|i| self.pos[i] - w[i]));
         let mut done = 0;
         for n in 0..self.particles.len() {
-            if self.particles[n].frame == WAITING {
+            let starts = self.particles[n].frame == WAITING;
+            if starts {
                 self.start(n, rng, order);
             }
             let (rot, base, abgr, color) = (self.rot, self.pos, self.abgr, self.color);
@@ -1281,9 +1327,20 @@ impl ParticleEffect {
                         p.pos = std::array::from_fn(|i| p.dir[i] + base[i]);
                     }
                 }
-                let (new, color) = (p.pos, p.color);
-                if let Some(r) = &mut self.ribbons {
-                    r.set(n, (old, new), color, look);
+                if !starts {
+                    (0..3).for_each(|i| p.pos[i] += carried[i]);
+                }
+                let (new, color, offset) = (p.pos, p.color, p.dir);
+                match (&mut self.ribbons, self.trails.get_mut(n)) {
+                    (Some(r), Some(trail)) => {
+                        trail.push_back(offset);
+                        if trail.len() > self.trail_length {
+                            trail.pop_front();
+                        }
+                        r.follow(n, trail, base, color, look);
+                    }
+                    (Some(r), None) => r.set(n, (old, new), color, look),
+                    _ => {}
                 }
             }
             let p = &mut self.particles[n];
@@ -1338,8 +1395,13 @@ impl ParticleEffect {
             self.step(rng, order, look);
         }
         let frames = self.animation.as_ref().map_or_else(Vec::new, |a| a.frames.clone());
-        let mut batch =
-            SpriteBatch { picture: self.picture.clone(), mode: self.mode, sprites: Vec::new(), frames };
+        let mut batch = SpriteBatch {
+            picture: self.picture.clone(),
+            mode: self.mode,
+            sprites: Vec::new(),
+            frames,
+            plane: None,
+        };
         let anim = self.animation.clone();
         let frame_of = |age: i32| anim.as_ref().map_or(0, |a| a.frame(age));
         let tinted = |color: u32, frame: usize| match anim.as_ref().and_then(|a| a.colors.get(frame)) {

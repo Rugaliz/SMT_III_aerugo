@@ -406,6 +406,7 @@ impl Magatsuhi {
             }
         }
         SpriteBatch {
+            plane: None,
             picture: Picture::General(PICTURE),
             mode: ADD,
             sprites,

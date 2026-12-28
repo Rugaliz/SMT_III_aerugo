@@ -5,7 +5,7 @@
 
 use crate::effects::EffectMesh;
 use crate::event::EventHost;
-use crate::facility::{Keeper, SAID, Se, se, se_named};
+use crate::facility::{Keeper, SAID, se_named};
 use crate::field;
 use crate::guide::GuideOp;
 use crate::input::Check;
@@ -13,6 +13,7 @@ use crate::level_up;
 use crate::particles::Picture;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::puzzle::{Board, Cell, Outcome, SIDE, SOLVED_FLAG, STAGES, Way};
+use crate::rng::Rng;
 use crate::scene;
 use crate::sequence::{CallData, SequenceHooks};
 use crate::terminal::Facility;
@@ -29,7 +30,11 @@ const MUSIC: &str = "JYAKYO02_BGM00";
 const SECOND_FOLDER: u8 = 30;
 /// Its scene is no area of a field.
 const NOWHERE: (i32, i32) = (-1, 1);
+/// The hints while playing, looking round, in the menu and in the help.
 const GUIDE: &str = "PZL01";
+const GUIDE_LOOK: &str = "PZL02";
+const GUIDE_MENU: &str = "PZL03";
+const GUIDE_HELP: &str = "PZL04";
 
 /// Procedures of its script: a message (its number in the first value), and asking whether to give up.
 const MESSAGE: usize = 0;
@@ -43,6 +48,7 @@ const SE_TURN: &str = "JYAKYO02_SE02";
 const SE_FALL: &str = "JYAKYO02_SE03";
 const SE_MENU: &str = "JYAKYO02_SE04";
 const SE_BACK: &str = "JYAKYO02_SE05";
+const SE_REFUSED: &str = "JYAKYO02_SE07";
 const SE_CURSOR: &str = "JYAKYO02_SE06";
 const SE_VIEW: &str = "JYAKYO02_SE08";
 const SE_CLEAR: &str = "JYAKYO02_SE09";
@@ -53,6 +59,7 @@ const RIGHT: u32 = 5;
 const DOWN: u32 = 7;
 const LEFT: u32 = 4;
 const OPEN_MENU: u32 = 0;
+const LOOK: u32 = 2;
 const RAISE: u32 = 3;
 const TURN_BACK: u32 = 8;
 const TURN_ON: u32 = 10;
@@ -92,11 +99,33 @@ const SLANTED_TURN: (i32, f32) = (9, 10.0);
 const ABOVE_TURN: (i32, f32) = (11, 90.0 / 11.0);
 const FOVY: f32 = std::f32::consts::FRAC_PI_3;
 
-/// The picture behind: its half sides, how far below its own middle it lies, where that is from the player at first,
-/// and its slopes.
+/// A fall shakes the camera: for how long, how far at first (sideways and up, in hundredths), and the share of that from
+/// which it swings back.
+const QUAKE_TICKS: i32 = 30;
+const QUAKE: [i32; 2] = [320, 800];
+const QUAKE_BACK: f32 = 0.6;
+
+/// The help's texts, in the order of the panel: its two headings, then its lines; and their colours.
+pub const HELP: [(&str, &str, u8); 12] = [
+    ("pzlhelp_index01/Text_pzlhelpindex01", "PBHELP_L0034", 0xC),
+    ("pzlhelp_index02/Text_pzlhelpindex02", "PBHELP_L0037", 0xC),
+    ("Text_pzlhelp01", "PBHELP_L0035", 0x18),
+    ("Text_pzlhelp02", "PBHELP_L0036", 0x18),
+    ("Text_pzlhelp03", "PBHELP_L0038", 0x19),
+    ("Text_pzlhelp04", "PBHELP_L0039", 0x18),
+    ("Text_pzlhelp05", "PBHELP_L0040", 0x18),
+    ("Text_pzlhelp06", "PBHELP_L0041", 0x19),
+    ("Text_pzlhelp07", "PBHELP_L0042", 0x18),
+    ("Text_pzlhelp08", "PBHELP_L0043", 0x19),
+    ("Text_pzlhelp09", "PBHELP_L0044", 0x18),
+    ("Text_pzlhelp10", "PBHELP_L0045", 0x18),
+];
+
+/// The picture behind: its half sides, how far below its own middle it lies, how high that is (it stays under the
+/// player), and its slopes.
 const BACK: [f32; 2] = [1280.0, 720.0];
 const BACK_DOWN: f32 = -80.0;
-const BACK_AT: [f32; 2] = [-200.0, 100.0];
+const BACK_AT: f32 = -480.0;
 const BACK_SLOPES: [f32; 2] = [150.0, 180.0];
 
 /// Materials: an image over all behind it, one laid over, and plain colours added.
@@ -125,6 +154,7 @@ const EXIT_TURN: f32 = 1.0;
 
 /// The menu: take a move back, begin the stage again, help, give up.
 pub const ENTRIES: [&str; 4] = ["PBHELP_L0046", "PBHELP_L0047", "PBHELP_L0048", "PBHELP_L0049"];
+const HELP_ENTRY: usize = 2;
 
 /// What the interface shows.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -134,6 +164,10 @@ pub struct PuzzleScreen {
     /// The menu: the chosen entry, and the entries.
     pub menu: Option<(usize, [String; 4])>,
     pub clear: bool,
+    /// Looking round: the ways it can still go (up, right, down, left as the camera sees them).
+    pub look: Option<[bool; 4]>,
+    /// The help's texts, as [`HELP`] lists them.
+    pub help: Option<Vec<String>>,
 }
 
 /// What a script asks for: the level, and the field to go on in.
@@ -164,12 +198,60 @@ enum Step {
     Begin(i32),
     Play,
     Menu(usize),
+    /// The help is up (whether it has just come).
+    Help(bool),
     Clear(i32),
     Leave,
 }
 
+/// Looking round the board, away from the player.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Look {
+    cell: Cell,
+    /// How far the camera has gone, and what a shake and changes of height have left it off by.
+    at: [f32; 2],
+    off: V3,
+}
+
+/// The camera's shake: ticks left, how far it may go (in hundredths) and where it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Quake {
+    left: i32,
+    range: [i32; 2],
+    at: [f32; 2],
+}
+
+impl Quake {
+    fn tick(&mut self, rng: &mut Rng) {
+        if self.left == 0 {
+            return;
+        }
+        for (at, range) in self.at.iter_mut().zip(&mut self.range) {
+            let far = *range as f32 * 0.01;
+            let share = 1.0 + rng.next_f32();
+            *at += if at.abs() < QUAKE_BACK * far {
+                (rng.next_f32() - 0.5) * far * share
+            } else {
+                -at.signum() * 0.5 * far * share
+            };
+            *at = at.clamp(-far, far);
+            *range -= *range / (self.left + 5);
+        }
+        self.left -= 1;
+    }
+
+    /// Where it puts the camera (nowhere once it is over).
+    fn shift(&self, shaken: bool) -> [f32; 2] {
+        if shaken { self.at } else { [0.0; 2] }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct Puzzle {
+    look: Option<Look>,
+    quake: Quake,
+    /// Whether this tick is one of the shake's.
+    shaken: bool,
     keeper: Keeper,
     stage: usize,
     board: Option<Board>,
@@ -188,7 +270,6 @@ struct Puzzle {
     above: bool,
     /// Ticks of the change of height still to go.
     raising: i32,
-    back: [f32; 2],
     exit_turn: f32,
 }
 
@@ -270,6 +351,14 @@ impl Puzzle {
     fn tick<C: EventHost>(&mut self, ctx: &mut C, s: &mut Scheduler<C>) {
         self.exit_turn = (self.exit_turn + EXIT_TURN) % 360.0;
         self.move_view();
+        self.shaken = self.quake.left > 0;
+        self.quake.tick(ctx.scene().effect_random());
+        if self.shaken
+            && let Some(l) = &mut self.look
+        {
+            // (The camera is not put back while looking round.)
+            (l.off[0], l.off[1]) = (l.off[0] + self.quake.at[0], l.off[1] + self.quake.at[1]);
+        }
         match self.step {
             Step::Load => {
                 if ctx.event_bundle_loaded(BUNDLE) {
@@ -295,6 +384,7 @@ impl Puzzle {
             }
             Step::Play => self.play(ctx),
             Step::Menu(at) => self.menu(ctx, s, at),
+            Step::Help(new) => self.help(ctx, new),
             Step::Clear(n) if n > 0 => self.step = Step::Clear(n - 1),
             Step::Clear(_) => {
                 self.stage += 1;
@@ -355,10 +445,9 @@ impl Puzzle {
             self.step = Step::Leave;
             return;
         };
-        let [x, z] = middle(board.player());
-        self.back = [x, z + BACK_AT[1]];
         (self.board, self.moving, self.still) = (Some(board), None, 0);
         (self.view, self.turning, self.above, self.raising) = (0, None, false, 0);
+        (self.look, self.quake, self.shaken) = (None, Quake::default(), false);
         self.step = Step::Begin(BEGIN_TICKS);
         ctx.fade().fade_in(0, 0, 0, FADE_IN);
         ctx.guide(GuideOp::Show { name: GUIDE, context: OWN });
@@ -384,15 +473,16 @@ impl Puzzle {
     }
 
     fn move_view(&mut self) {
+        if self.raising == 1
+            && let Some(l) = &mut self.look
+        {
+            // (While looking round the last step changes the slope and the place, not the height.)
+            let step = (ABOVE - SLANTED[0]) / RAISE_TICKS as f32;
+            l.off[1] += if self.above { -step } else { step };
+        }
         self.raising = (self.raising - 1).max(0);
         let Some((way, n)) = self.turning else { return };
-        let (ticks, step) = if self.above { ABOVE_TURN } else { SLANTED_TURN };
-        if !self.above {
-            // The picture behind goes round with the camera.
-            let p = self.player();
-            let r = about([self.back[0] - p[0], self.back[1] - p[1]], -(way as f32) * step);
-            self.back = [p[0] + r[0], p[1] + r[1]];
-        }
+        let ticks = if self.above { ABOVE_TURN.0 } else { SLANTED_TURN.0 };
         self.turning = Some((way, n + 1));
         if n + 1 >= ticks {
             (self.view, self.turning) = ((self.view + way).rem_euclid(4), None);
@@ -409,6 +499,15 @@ impl Puzzle {
             self.step = Step::Clear(CLEAR_TICKS);
             return;
         }
+        if ctx.name_pad(LOOK, OWN, Check::Trigger) {
+            se_named(ctx, SE_VIEW);
+            self.look = match self.look {
+                Some(_) => None,
+                None => Some(Look { cell: board.player(), ..Look::default() }),
+            };
+            let name = if self.look.is_some() { GUIDE_LOOK } else { GUIDE };
+            ctx.guide(GuideOp::Show { name, context: OWN });
+        }
         if self.turning.is_none() && self.raising == 0 {
             for (button, way) in [(TURN_BACK, -1), (TURN_ON, 1)] {
                 if ctx.name_pad(button, OWN, Check::Trigger) {
@@ -423,13 +522,22 @@ impl Puzzle {
                 return;
             }
         }
-        if ctx.name_pad(OPEN_MENU, OWN, Check::Trigger) {
+        if self.look.is_none() && ctx.name_pad(OPEN_MENU, OWN, Check::Trigger) {
             se_named(ctx, SE_MENU);
+            ctx.guide(GuideOp::Show { name: GUIDE_MENU, context: 0 });
             self.step = Step::Menu(0);
             return;
         }
         let pressed = [UP, RIGHT, DOWN, LEFT].iter().position(|&b| ctx.name_pad(b, 0, Check::Press));
-        let Some(pressed) = pressed.filter(|_| self.turning.is_none()) else {
+        if let (Some(p), Some(l)) = (pressed, &mut self.look) {
+            // A cell a tick, as far as the board goes.
+            let step = scrolls(l.cell, p, self.view);
+            if let Some((dx, dz)) = step {
+                l.cell = (l.cell.0 + dx, l.cell.1 + dz);
+                l.at = [l.at[0] + dx as f32 * CELL, l.at[1] + dz as f32 * CELL];
+            }
+        }
+        let Some(pressed) = pressed.filter(|_| self.turning.is_none() && self.look.is_none()) else {
             self.still += 1;
             if self.still > STANDS_AFTER {
                 self.play_motion(ctx, STANDS);
@@ -478,6 +586,9 @@ impl Puzzle {
             return false;
         }
         self.moving = None;
+        if falls {
+            self.quake = Quake { left: QUAKE_TICKS, range: QUAKE, at: self.quake.at };
+        }
         true
     }
 
@@ -490,10 +601,25 @@ impl Puzzle {
         }
     }
 
+    fn play_on<C: EventHost>(&mut self, ctx: &mut C) {
+        ctx.guide(GuideOp::Show { name: GUIDE, context: OWN });
+        self.step = Step::Play;
+    }
+
+    fn help<C: EventHost>(&mut self, ctx: &mut C, new: bool) {
+        if !new && (ctx.name_pad(RAISE, 0, Check::Trigger) || ctx.name_pad(OPEN_MENU, 0, Check::Trigger)) {
+            se_named(ctx, SE_BACK);
+            ctx.guide(GuideOp::Show { name: GUIDE_MENU, context: 0 });
+            self.step = Step::Menu(HELP_ENTRY);
+        } else {
+            self.step = Step::Help(false);
+        }
+    }
+
     fn menu<C: EventHost>(&mut self, ctx: &mut C, s: &mut Scheduler<C>, at: usize) {
         if ctx.name_pad(RAISE, 0, Check::Trigger) || ctx.name_pad(OPEN_MENU, OWN, Check::Trigger) {
             se_named(ctx, SE_BACK);
-            self.step = Step::Play;
+            self.play_on(ctx);
         } else if ctx.name_pad(UP, 0, Check::Repeat) {
             se_named(ctx, SE_CURSOR);
             self.step = Step::Menu((at + ENTRIES.len() - 1) % ENTRIES.len());
@@ -505,18 +631,19 @@ impl Puzzle {
                 0 => {
                     if self.board.as_mut().is_some_and(Board::undo) {
                         se_named(ctx, SE_MENU);
-                        self.step = Step::Play;
+                        self.play_on(ctx);
                     } else {
-                        se(ctx, Se::Refused);
+                        se_named(ctx, SE_REFUSED);
                     }
                 }
                 1 => {
                     se_named(ctx, SE_MENU);
                     self.begin_stage(ctx, s);
                 }
-                2 => {
-                    se(ctx, Se::Refused);
-                    log::warn!("the puzzle's help is not ported");
+                HELP_ENTRY => {
+                    se_named(ctx, SE_MENU);
+                    ctx.guide(GuideOp::Show { name: GUIDE_HELP, context: 0 });
+                    self.step = Step::Help(true);
                 }
                 _ => {
                     se_named(ctx, SE_MENU);
@@ -671,16 +798,36 @@ fn meshes(b: &Board, moving: Option<(u16, V3, f32)>, eye: V3) -> Vec<EffectMesh>
     [solid, glass, lines].into_iter().map(|b| b.0).filter(|m| !m.positions.is_empty()).collect()
 }
 
+/// Where a direction (up, right, down, left as the camera sees them) goes from `cell`, if the board does.
+fn scrolls(cell: Cell, pressed: usize, view: i32) -> Option<Cell> {
+    let (dx, dz) = Way::ALL[(pressed + 4 - view as usize) % 4].step();
+    let on = |v: i32| (0..SIDE as i32).contains(&v);
+    (on(cell.0 + dx) && on(cell.1 + dz)).then_some((dx, dz))
+}
+
 impl Puzzle {
+    /// What the camera looks at.
+    fn focus(&self) -> [f32; 2] {
+        let ([x, z], at) = (self.player(), self.look.map_or([0.0; 2], |l| l.at));
+        [x + at[0], z + at[1]]
+    }
+
     /// Where the camera is and how it slopes.
     fn eye(&self) -> (V3, f32) {
-        let [x, z] = self.player();
+        let [x, z] = self.focus();
+        let off = self.look.map_or_else(
+            || {
+                let [x, y] = self.quake.shift(self.shaken);
+                [x, y, 0.0]
+            },
+            |l| l.off,
+        );
         let raised = self.raising as f32 / RAISE_TICKS as f32;
         let share = if self.above { 1.0 - raised } else { raised };
         let mix = |a: f32, b: f32| a + (b - a) * share;
         let [bx, bz] = about([0.0, -mix(SLANTED[1], 0.0)], self.yaw());
         let up = PLAYER_SINKS + mix(SLANTED[0], ABOVE);
-        ([x + bx, up, z + bz], mix(SLOPES[0], SLOPES[1]))
+        ([x + bx + off[0], up + off[1], z + bz + off[2]], mix(SLOPES[0], SLOPES[1]))
     }
 
     fn show<C: EventHost>(&mut self, ctx: &mut C) {
@@ -728,7 +875,14 @@ impl Puzzle {
         }
         let menu =
             if let Step::Menu(at) = self.step { Some((at, ENTRIES.map(|e| ctx.name_text(e)))) } else { None };
-        let screen = PuzzleScreen { stage: self.stage + 1, menu, clear: matches!(self.step, Step::Clear(_)) };
+        let screen = PuzzleScreen {
+            stage: self.stage + 1,
+            menu,
+            clear: matches!(self.step, Step::Clear(_)),
+            look: self.look.map(|l| std::array::from_fn(|p| scrolls(l.cell, p, self.view).is_some())),
+            help: matches!(self.step, Step::Help(_))
+                .then(|| HELP.iter().map(|(_, id, _)| ctx.name_text(id)).collect()),
+        };
         ctx.field_view().show_puzzle(Some(&screen));
     }
 
@@ -738,13 +892,14 @@ impl Puzzle {
         let share = if self.above { 1.0 - raised } else { raised };
         let slope = BACK_SLOPES[0] + (BACK_SLOPES[1] - BACK_SLOPES[0]) * share;
         let (s, c) = slope.to_radians().sin_cos();
+        let at = self.focus();
         let mut b = Boxes::new(SOLID, false);
         b.0.picture = Some(Picture::File { bundle: "common".into(), path: "dds3data/UI/tex/BG_pzl".into() });
         let corners = [[-1.0, 1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]].map(|[u, v]: [f32; 2]| {
             let (x, y, z) = (u * BACK[0], BACK_DOWN, v * BACK[1]);
             let (y, z) = (y * c - z * s, y * s + z * c);
             let [x, z] = about([x, z], yaw);
-            [self.back[0] + x, BACK_AT[0] + y, self.back[1] + z]
+            [at[0] + x, BACK_AT + y, at[1] + z]
         });
         b.quad(corners, [0.0, 0.0, 1.0, 1.0], WHITE);
         b.0
@@ -780,6 +935,37 @@ mod tests {
         p.move_view();
         p.move_view();
         assert!(near(&p.eye().0, &[0.0, 440.0, 0.0]) && p.eye().1 == 90.0);
+    }
+
+    #[test]
+    fn looking_round_takes_the_camera_along() {
+        let mut p = Puzzle {
+            look: Some(Look { cell: (10, 12), at: [40.0, 80.0], off: [0.0; 3] }),
+            ..Puzzle::default()
+        };
+        assert!(near(&p.eye().0, &[40.0, 390.0, -160.0]));
+        (p.above, p.raising) = (true, RAISE_TICKS);
+        (0..3).for_each(|_| p.move_view());
+        assert!(near(&p.eye().0, &[40.0, 423.333, 80.0]), "{:?}", p.eye());
+        (p.above, p.raising) = (false, RAISE_TICKS);
+        (0..3).for_each(|_| p.move_view());
+        assert!(near(&p.eye().0, &[40.0, 390.0, -160.0]));
+        p.view = 1;
+        assert!(near(&p.eye().0, &[280.0, 390.0, 80.0]));
+        assert_eq!((scrolls((0, 10), 0, 1), scrolls((0, 10), 0, 0)), (None, Some((0, 1))));
+    }
+
+    #[test]
+    fn a_fall_shakes_less_and_less() {
+        let mut q = Quake { left: QUAKE_TICKS, range: [400, 1000], at: [0.0; 2] };
+        let mut rng = Rng::seeded(1);
+        q.tick(&mut rng);
+        assert_eq!((q.range, q.left), ([389, 972], 29));
+        (0..29).for_each(|_| q.tick(&mut rng));
+        assert_eq!((q.range, q.left), ([60, 145], 0));
+        let still = q;
+        q.tick(&mut rng);
+        assert_eq!(q, still);
     }
 
     #[test]

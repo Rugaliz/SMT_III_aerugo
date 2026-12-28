@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::battle_flow::{self, Effect as What};
+use crate::battle_shots::atan2;
 use crate::battle_units::Form;
 use crate::effect_files::{CutLook, CutTimes, PartPlace, Turn, number_blocks};
 use crate::effects::{Effect, LooseEffect, Side, Stand, normalized, unit_scale};
@@ -174,6 +175,8 @@ fn stand<C: EventHost>(ctx: &mut C, forms: &[Form], p: &Playing) -> Option<Stand
     let points = BODY_POINTS.iter().filter_map(|&k| Some((k, crate::battle::point(ctx, f, k)?))).collect();
     let users_player = p.user < battle_flow::FIRST_ENEMY;
     let (eye, look) = ctx.scene().view_from();
+    let sides = [side(forms.iter(), users_player), side(forms.iter(), !p.on_enemies)];
+    let (from, to) = (forms.get(p.user).map_or([0.0; 3], middle), sides[1].middle);
     Some(Stand {
         middle: middle(f),
         half: v.height * 0.5,
@@ -181,10 +184,11 @@ fn stand<C: EventHost>(ctx: &mut C, forms: &[Form], p: &Playing) -> Option<Stand
         rot: f.rot,
         points,
         scale: unit_scale(f.demon, v.size, v.height, v.scale),
-        sides: [side(forms.iter(), users_player), side(forms.iter(), !p.on_enemies)],
+        sides,
         eye,
         look,
         player: !f.enemy,
+        aim: atan2(to[0] - from[0], to[2] - from[2]),
     })
 }
 
