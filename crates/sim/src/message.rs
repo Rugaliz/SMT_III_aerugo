@@ -881,6 +881,14 @@ impl MessageManager {
         }
     }
 
+    /// A place that is left puts its windows away, one still fading in too.
+    pub fn put_away(&mut self, view: &mut dyn MessageView) {
+        self.switch_speaker(view, false, false);
+        self.switch_ok(view, false, 0);
+        self.display(self.window_index, false);
+        self.window_disp_off(view, false);
+    }
+
     /// Hide all windows; `fade`: fade them out instead of hiding at once.
     fn window_disp_off(&mut self, view: &mut dyn MessageView, fade: bool) {
         for i in 0..WINDOW_COUNT {

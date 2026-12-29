@@ -1107,9 +1107,11 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 true
             }
             cmd::TERMINAL => {
-                let v = self.ctx.field().facility.ask();
-                work.set_return(v);
-                true
+                let answer = self.ctx.field().facility.ask();
+                if let Some(v) = answer {
+                    work.set_return(v);
+                }
+                answer.is_some()
             }
             cmd::REFUSE_ENTRY | cmd::REFUSE_NONE => {
                 let n = (index == cmd::REFUSE_ENTRY).then(|| work.int_arg(self, 0) as usize);

@@ -186,7 +186,7 @@ pub fn place<C: FieldHost + SceneHost + GlobalHost>(
                     let path = format!("dds3data/fld/f/{key}/{folder}/{name}");
                     e.set_picture(Picture::File { bundle: key.clone(), path });
                 }
-                let e = AreaEffect::Particles(e);
+                let e = AreaEffect::Particles(Box::new(e));
                 let i = ctx.scene().add_area_particles(e, p.place.pos, p.place.rot, p.toward_camera as f32);
                 ctx.field().effect_groups.placed.push((p.group, Placed::Particles(i)));
             }

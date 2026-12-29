@@ -37,6 +37,8 @@ const SPRITE_HEADER: usize = 16;
 const COLOR_ANIM: usize = 72;
 /// What each particle leaves behind: its type (2: a ribbon) and the ribbon's length, width and colour.
 const EFFECT: usize = 48;
+const AFTER_IMAGES: u16 = 1;
+const WIDE_RIBBON: u16 = 3;
 const RIBBON: u16 = 2;
 const RIBBON_LENGTH: usize = 52;
 const RIBBON_WIDTH: usize = 56;
@@ -376,17 +378,40 @@ pub struct SpriteFrame {
 #[derive(Clone, Debug, PartialEq)]
 struct Animation {
     frames: Vec<SpriteFrame>,
+    /// How long each frame is held (by copies of one sprite), and whether the end of the animation ends all sprites.
+    waits: Vec<i32>,
+    stops: bool,
     /// Each frame's colour over the sprite's own (none: as it is).
     colors: Vec<u32>,
 }
 
 impl Animation {
-    /// The frame a sprite shows at particle age `age`: the original sets the key to the age, then steps it once.
-    fn frame(&self, age: i32) -> usize {
-        let n = self.frames.len() as i32;
-        let next = age % n + 1;
-        (if next < n { next } else { 0 }) as usize
+    /// What a sprite shows at particle age `age`: the original sets the key to the age, then steps it once.
+    fn at_age(&self, age: i32) -> Shown {
+        self.step(Shown { key: age as usize % self.frames.len(), ..Shown::default() })
     }
+
+    /// The next thing shown.
+    fn step(&self, s: Shown) -> Shown {
+        if s.wait > 0 {
+            return Shown { wait: s.wait - 1, ..s };
+        }
+        let last = self.frames.len() - 1;
+        let (key, over) = match s.key {
+            k if k < last => (k + 1, false),
+            _ if self.stops => (last, true),
+            _ => (0, false),
+        };
+        Shown { key, wait: self.waits[key], over }
+    }
+}
+
+/// Where the frames of a set of sprites are: the frame, how long it is still held, and whether the set shows no more.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Shown {
+    key: usize,
+    wait: i32,
+    over: bool,
 }
 
 /// The animations of frame-animated sprites at `at` (their data's start), and the blend mode they draw with for the
@@ -459,9 +484,12 @@ fn parse_animations(d: &[u8], at: usize, mode: u16) -> Result<(Vec<Animation>, u
     let mut out = Vec::new();
     for i in drawn {
         let a = anims.get(i).context("frame-animated sprites missing an animation")?;
-        // (Stopping ends the whole sprite set at once, not each sprite.)
-        ensure!(a.flags & MODE_STOP == 0, "frame-animated sprites that stop are not ported");
-        out.push(Animation { frames: a.frames.clone(), colors: a.colors.clone().unwrap_or_default() });
+        out.push(Animation {
+            frames: a.frames.clone(),
+            waits: a.waits.clone(),
+            stops: a.flags & MODE_STOP != 0,
+            colors: a.colors.clone().unwrap_or_default(),
+        });
     }
     ensure!(out.len() == 1, "frame-animated sprites drawing two animations are not ported");
     // The particles' mode replaces the animation's blend: 2 add, 3 subtract, else alpha.
@@ -606,6 +634,8 @@ struct RibbonList {
 /// Ribbons behind the particles: width, blend mode, and each particle's list.
 #[derive(Clone, Debug, PartialEq)]
 struct Ribbons {
+    /// Points across: the edges, or an edge, the middle and the other edge.
+    across: usize,
     width: f32,
     mode: u16,
     lists: Vec<RibbonList>,
@@ -666,16 +696,18 @@ fn fade(colors: &mut [u32], color: u32, pairs: usize) {
 type Trail = VecDeque<[f32; 3]>;
 
 impl Ribbons {
-    fn new(number: usize, length: u16, width: f32, color: u32, mode: u16) -> Self {
-        let points = ((usize::from(length) * 2) & !1) + 2;
+    /// `colors`: of the middle and of the edges, when the ribbon has a middle.
+    fn new(number: usize, length: u16, width: f32, colors: [u32; 2], middle: bool, mode: u16) -> Self {
+        let across = if middle { 3 } else { 2 };
+        let rows = usize::from(length) + 1;
         let mut list = RibbonList {
-            points: vec![[0.0; 3]; points],
-            colors: vec![0; points],
+            points: vec![[0.0; 3]; rows * across],
+            colors: vec![0; rows * across],
             count: 0,
             color: LIST_RESET,
         };
-        fade(&mut list.colors, color, points / 2);
-        Self { width, mode, lists: vec![list; number] }
+        fade_rows(&mut list.colors, across, colors, rows);
+        Self { across, width, mode, lists: vec![list; number] }
     }
 
     fn reset(&mut self, n: usize) {
@@ -683,23 +715,24 @@ impl Ribbons {
         (l.count, l.color) = (0, LIST_RESET);
     }
 
-    /// Particle `n` moved from `old` to `new` in colour `abgr`, seen along `look`: a pair of points either side of
-    /// `old`, across its motion and the view.
+    /// Particle `n` moved from `old` to `new` in colour `abgr`, seen along `look`: points either side of `old` (and there),
+    /// across its motion and the view.
     fn set(&mut self, n: usize, (old, new): ([f32; 3], [f32; 3]), abgr: u32, look: [f32; 3]) {
         let way: [f32; 3] = std::array::from_fn(|i| new[i] - old[i]);
-        let across = normalized_xyz(cross(way, look)).map(|v| v * self.width);
-        let l = &mut self.lists[n];
+        let off = normalized_xyz(cross(way, look)).map(|v| v * self.width);
+        let (l, across) = (&mut self.lists[n], self.across);
         let points = l.points.len();
-        l.points.copy_within(0..points - 2, 2);
+        l.points.copy_within(0..points - across, across);
         if l.count < points {
-            l.count += 2;
+            l.count += across;
         }
-        l.points[0] = std::array::from_fn(|i| old[i] + across[i]);
-        l.points[1] = std::array::from_fn(|i| old[i] - across[i]);
-        let pairs = l.count >> 1;
-        if pairs >= 2 {
-            let first = l.colors[0];
-            fade(&mut l.colors, first, pairs);
+        l.points[across - 2] = old;
+        l.points[0] = std::array::from_fn(|i| old[i] + off[i]);
+        l.points[across - 1] = std::array::from_fn(|i| old[i] - off[i]);
+        let rows = l.count / across;
+        if rows >= 2 {
+            let colors = [l.colors[across - 2], l.colors[0]];
+            fade_rows(&mut l.colors, across, colors, rows);
         }
         l.color = abgr & LIST_KEEP | LIST_GREY;
     }
@@ -717,20 +750,51 @@ impl Ribbons {
     /// The ribbons as meshes.
     fn draw(&self, out: &mut Vec<EffectMesh>) {
         for l in &self.lists {
-            out.extend(strip_mesh(
-                &l.points[..l.count.min(l.points.len())],
-                &l.colors,
-                l.color,
-                self.mode,
-                0.0,
-            ));
+            let count = l.count.min(l.points.len());
+            if self.across == 2 {
+                out.extend(strip_mesh(&l.points[..count], &l.colors, l.color, self.mode, 0.0));
+                continue;
+            }
+            // Either half.
+            for side in 0..2 {
+                let half = |k: usize| k % 3 == side || k % 3 == side + 1;
+                let points: Vec<_> = (0..count).filter(|&k| half(k)).map(|k| l.points[k]).collect();
+                let colors: Vec<_> = (0..count).filter(|&k| half(k)).map(|k| l.colors[k]).collect();
+                out.extend(strip_mesh(&points, &colors, l.color, self.mode, 0.0));
+            }
         }
     }
+}
+
+/// The colours of `rows` rows of a ribbon, fading along it: `[middle, edge]` (only the edge's without a middle).
+fn fade_rows(colors: &mut [u32], across: usize, [middle, edge]: [u32; 2], rows: usize) {
+    if across == 2 {
+        return fade(colors, edge, rows);
+    }
+    let mut line = vec![0; rows * 2];
+    fade(&mut line, edge, rows);
+    let edges: Vec<u32> = line.iter().step_by(2).copied().collect();
+    fade(&mut line, middle, rows);
+    for (k, row) in colors.chunks_exact_mut(3).take(rows).enumerate() {
+        row.copy_from_slice(&[edges[k], line[2 * k], edges[k]]);
+    }
+}
+
+/// Copies a particle leaves of its sprite where it was: the places (newest first), its colour and size.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct AfterImages {
+    places: VecDeque<[f32; 3]>,
+    color: u32,
+    size: f32,
 }
 
 /// A particle effect.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParticleEffect {
+    /// The copies each particle leaves, at most so many, and the turn and frame of the last sprite drawn, which they share.
+    images: Vec<AfterImages>,
+    images_most: usize,
+    drawn: (f32, Shown),
     kind: Kind,
     /// Its particles go with its place as that moves; where that was last.
     follows: bool,
@@ -764,6 +828,14 @@ pub struct ParticleEffect {
 impl Default for Picture {
     fn default() -> Self {
         Self::General(0)
+    }
+}
+
+/// What the sprite of a particle of age `age` shows, after a set that showed `before` (one that is over stays so).
+fn anim_at(a: Option<&Animation>, age: i32, before: Shown) -> Shown {
+    match a {
+        Some(a) if !before.over => a.at_age(age),
+        _ => before,
     }
 }
 
@@ -910,20 +982,24 @@ impl ParticleEffect {
             },
             k => bail!("particles of kind {k} are not ported"),
         };
-        let ribbons = match u16::from_le_bytes([byte_at(d, b + EFFECT)?, byte_at(d, b + EFFECT + 1)?]) {
-            0 => None,
-            RIBBON => {
+        let effect = u16::from_le_bytes([byte_at(d, b + EFFECT)?, byte_at(d, b + EFFECT + 1)?]);
+        let ribbons = match effect {
+            0 | AFTER_IMAGES => None,
+            RIBBON | WIDE_RIBBON => {
                 let length =
                     u16::from_le_bytes([byte_at(d, b + RIBBON_LENGTH)?, byte_at(d, b + RIBBON_LENGTH + 1)?]);
                 let mode = u16::from_le_bytes([byte_at(d, b + 44)?, byte_at(d, b + 45)?]);
                 let (width, color) = (f32_at(d, b + RIBBON_WIDTH)?, u32_at(d, b + RIBBON_COLOR)?);
-                Some(Ribbons::new(number, length, width, color, mode))
+                let middle = effect == WIDE_RIBBON;
+                let edge = if middle { u32_at(d, b + RIBBON_COLOR + 4)? } else { color };
+                Some(Ribbons::new(number, length, width, [color, edge], middle, mode))
             }
             t => bail!("particle effects of type {t} are not ported"),
         };
         let trail_length = usize::from(byte_at(d, b + RIBBON_LENGTH)?)
             | usize::from(byte_at(d, b + RIBBON_LENGTH + 1)?) << 8;
-        let trails = if minor == SPHERE_SPIRAL2 && ribbons.is_some() {
+        let images = if effect == AFTER_IMAGES { vec![AfterImages::default(); number] } else { Vec::new() };
+        let trails = if minor == SPHERE_SPIRAL2 && (ribbons.is_some() || effect == AFTER_IMAGES) {
             vec![Trail::new(); number]
         } else {
             Vec::new()
@@ -955,6 +1031,9 @@ impl ParticleEffect {
             trail_length,
             plain,
             ribbons,
+            images,
+            images_most: trail_length,
+            drawn: (0.0, Shown::default()),
             pos: [f32_at(d, b)?, f32_at(d, b + 4)?, f32_at(d, b + 8)?],
             scale,
             frame,
@@ -1227,6 +1306,9 @@ impl ParticleEffect {
         if let Some(t) = self.trails.get_mut(n) {
             t.clear();
         }
+        if let Some(l) = self.images.get_mut(n) {
+            l.places.clear();
+        }
     }
 
     /// One frame of the particles' own motion. A particle past its life starts again if the effect repeats, else stays
@@ -1330,17 +1412,27 @@ impl ParticleEffect {
                 if !starts {
                     (0..3).for_each(|i| p.pos[i] += carried[i]);
                 }
-                let (new, color, offset) = (p.pos, p.color, p.dir);
-                match (&mut self.ribbons, self.trails.get_mut(n)) {
-                    (Some(r), Some(trail)) => {
-                        trail.push_back(offset);
-                        if trail.len() > self.trail_length {
-                            trail.pop_front();
-                        }
-                        r.follow(n, trail, base, color, look);
+                let (new, color, offset, size) = (p.pos, p.color, p.dir, p.scale);
+                if let Some(trail) = self.trails.get_mut(n) {
+                    trail.push_back(offset);
+                    if trail.len() > self.trail_length {
+                        trail.pop_front();
                     }
+                }
+                match (&mut self.ribbons, self.trails.get(n)) {
+                    (Some(r), Some(trail)) => r.follow(n, trail, base, color, look),
                     (Some(r), None) => r.set(n, (old, new), color, look),
                     _ => {}
+                }
+                if let Some(l) = self.images.get_mut(n) {
+                    (l.color, l.size) = (color, size);
+                    if let Some(trail) = self.trails.get(n) {
+                        let at = |o: &[f32; 3]| std::array::from_fn(|i| o[i] + base[i]);
+                        l.places = trail.iter().rev().map(at).collect();
+                    } else {
+                        l.places.push_front(old);
+                        l.places.truncate(self.images_most);
+                    }
                 }
             }
             let p = &mut self.particles[n];
@@ -1351,6 +1443,9 @@ impl ParticleEffect {
                 } else {
                     if let Some(r) = &mut self.ribbons {
                         r.reset(n);
+                    }
+                    if let Some(l) = self.images.get_mut(n) {
+                        l.places.clear();
                     }
                     done += 1;
                     if done >= self.particles.len() {
@@ -1403,47 +1498,54 @@ impl ParticleEffect {
             plane: None,
         };
         let anim = self.animation.clone();
-        let frame_of = |age: i32| anim.as_ref().map_or(0, |a| a.frame(age));
-        let tinted = |color: u32, frame: usize| match anim.as_ref().and_then(|a| a.colors.get(frame)) {
-            Some(&c) => crate::effects::color_multiply(color, c),
-            None => color,
+        let (mut drawn, plain) = (self.drawn, self.plain);
+        // (An animation's end ends all the sprites after it, for good.)
+        let mut sprite = |pos, size, rot, color, shown: Shown, over: bool| {
+            if over {
+                return;
+            }
+            let color = match anim.as_ref().and_then(|a| a.colors.get(shown.key)) {
+                Some(&c) => crate::effects::color_multiply(color, c),
+                None => color,
+            };
+            batch.sprites.push(Sprite { pos, size, rot, color, frame: shown.key });
         };
-        if self.plain {
-            // Plain particles: the effect's size, unturned.
-            for p in self.particles.iter().filter(|p| (0..self.frame).contains(&p.frame)) {
-                let frame = frame_of(p.frame);
-                batch.sprites.push(Sprite {
-                    pos: p.pos,
-                    size: self.scale[0],
-                    rot: 0.0,
-                    color: tinted(p.color, frame),
-                    frame,
-                });
-            }
-            if let Some(r) = &self.ribbons {
-                r.draw(meshes);
-            }
-            return Some(batch);
-        }
-        if let Some(r) = &self.ribbons {
+        if let Some(r) = self.ribbons.as_ref().filter(|_| !plain) {
             r.draw(meshes);
         }
         let mut sign = 1.0;
         for p in &mut self.particles {
             if (0..self.frame).contains(&p.frame) {
-                let frame = frame_of(p.frame);
-                batch.sprites.push(Sprite {
-                    pos: p.pos,
-                    size: p.scale,
-                    rot: p.rot,
-                    color: tinted(p.color, frame),
-                    frame,
-                });
-                p.scale = (p.scale + growth).max(0.0);
-                p.rot += sign * spin;
+                let over = drawn.1.over;
+                let shown = anim_at(self.animation.as_deref(), p.frame, drawn.1);
+                // Plain particles: the effect's size, unturned.
+                let (size, rot) = if plain { (self.scale[0], 0.0) } else { (p.scale, p.rot) };
+                sprite(p.pos, size, rot, p.color, shown, over);
+                drawn = (rot, shown);
+                if !plain {
+                    p.scale = (p.scale + growth).max(0.0);
+                    p.rot += sign * spin;
+                }
             }
             sign *= flip;
         }
+        if let Some(r) = self.ribbons.as_ref().filter(|_| plain) {
+            r.draw(meshes);
+        }
+        for l in self.images.iter().filter(|l| !l.places.is_empty()) {
+            let step = (l.color >> 24 << 24) / (l.places.len() as u32 + 1);
+            let mut alpha = l.color & 0xFF00_0000;
+            for &at in &l.places {
+                alpha -= step;
+                let over = drawn.1.over;
+                if let Some(a) = self.animation.as_ref().filter(|_| !over) {
+                    drawn.1 = a.step(drawn.1);
+                }
+                let color = alpha & 0xFF00_0000 | l.color & 0xFF_FFFF;
+                sprite(at, l.size, drawn.0, color, drawn.1, over);
+            }
+        }
+        self.drawn = drawn;
         Some(batch)
     }
 }
@@ -1536,10 +1638,22 @@ mod tests {
 
     #[test]
     fn animation_frames_follow_the_age_one_step_on() {
-        let a = Animation { frames: vec![SpriteFrame::default(); 4], colors: Vec::new() };
-        assert_eq!([0, 1, 2, 3, 4, 7].map(|age| a.frame(age)), [1, 2, 3, 0, 1, 0]);
-        let one = Animation { frames: vec![SpriteFrame::default()], colors: Vec::new() };
-        assert_eq!(one.frame(9), 0);
+        let of = |n: usize, stops| Animation {
+            frames: vec![SpriteFrame::default(); n],
+            waits: vec![1; n],
+            stops,
+            colors: Vec::new(),
+        };
+        let a = of(4, false);
+        assert_eq!([0, 1, 2, 3, 4, 7].map(|age| a.at_age(age).key), [1, 2, 3, 0, 1, 0]);
+        let one = of(1, false);
+        assert_eq!(one.at_age(9).key, 0);
+        // Copies of a sprite go on from its frame, each held for its wait.
+        let first = a.at_age(0);
+        assert_eq!((a.step(first).key, a.step(a.step(first)).key), (1, 2));
+        // One that stops shows its last frame, then nothing.
+        let end = of(4, true).at_age(3);
+        assert_eq!((end.key, end.over), (3, true));
     }
 
     #[test]
@@ -1683,7 +1797,7 @@ mod tests {
     #[test]
     fn ribbons_trail_their_particle_and_fade_along() {
         // Three pairs of points; the colour's alpha (128) fades a third each pair.
-        let mut r = Ribbons::new(1, 2, 1.0, 0x8040_2010, 2);
+        let mut r = Ribbons::new(1, 2, 1.0, [0x8040_2010; 2], false, 2);
         assert_eq!(r.lists[0].points.len(), 6);
         assert_eq!(r.lists[0].colors[..2], [0x8040_2010, 0x8040_2010]);
         assert_eq!(r.lists[0].colors[2] >> 24, 0x55);

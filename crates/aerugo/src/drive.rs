@@ -2,7 +2,7 @@
 //!
 //! `run <ticks>` plays on and answers with a line of where things stand (`@ tick field area x y z camera control battle prompt`);
 //! `tap <key>` presses a key for the next tick, `hold <key>` and `drop <key>` until told otherwise, `shot <file.ppm>`
-//! saves the next frame, `quit` ends the game.
+//! saves the next frame, `heal` gives the party its life and magic back, `quit` ends the game.
 
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
@@ -22,6 +22,8 @@ pub struct Drive {
     taps: HashSet<Scancode>,
     held: HashSet<Scancode>,
     pub shots: Vec<PathBuf>,
+    /// The party is to be healed.
+    pub heals: bool,
     drawn: Option<Instant>,
 }
 
@@ -57,6 +59,7 @@ impl Drive {
                     key().map(|k| self.held.remove(&k));
                 }
                 "shot" => self.shots.push(rest.into()),
+                "heal" => self.heals = true,
                 "quit" => return None,
                 _ => log::error!("no such command: {line:?}"),
             }

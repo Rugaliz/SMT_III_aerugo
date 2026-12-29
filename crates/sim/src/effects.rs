@@ -951,7 +951,7 @@ enum Shape {
     Sphere(Sphere),
     Flash(FlashShape),
     Bolts(Bolts),
-    Particles(ParticleEffect),
+    Particles(Box<ParticleEffect>),
     Rings(PolygonRings),
     Board(Board),
     Breath(Box<Breath>),
@@ -1684,7 +1684,7 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
             return r.ok().map(Shape::Rings);
         }
         return match ParticleEffect::parse(data) {
-            Ok(e) => Some(Shape::Particles(e)),
+            Ok(e) => Some(Shape::Particles(Box::new(e))),
             Err(e) => {
                 log::warn!("effect part: {e:#}");
                 None

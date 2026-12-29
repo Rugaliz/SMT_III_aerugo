@@ -515,6 +515,15 @@ pub fn after_event<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
     0
 }
 
+/// Leaving a facility: when an event there has named the place to go on in, go there rather than back to the door.
+pub fn goes_on<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> bool {
+    let named = ctx.field().next.0 != 0;
+    if named {
+        after_event(ctx, s);
+    }
+    named
+}
+
 /// The doors of a field.
 fn load_doors<C: EventHost>(ctx: &mut C, field: i32) -> Vec<Door> {
     let doors = (field < DOOR_FIELDS)
@@ -545,7 +554,7 @@ fn leave_event<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, field: i32, even
         open(ctx, d)
             && d.kind == DOOR_AFTER_EVENT
             && i32::from(d.event) == event
-            && d.leads_to == LEADS_TO_FIELD
+            && matches!(d.leads_to, LEADS_TO_FIELD | LEADS_TO_FACILITY)
     });
     let Some(door) = door.cloned() else {
         return log::error!("field {field} has no door for event {event}");
@@ -561,6 +570,15 @@ fn go_through<C: ScriptProcessHost>(
     door: &Door,
     field: i32,
 ) {
+    // Some doors uncover a block of the map: the room of a facility, or what the door itself names.
+    let block = match (door.kind, door.leads_to) {
+        (field_files::DOOR_FALL, _) => door.event,
+        (field_files::DOOR_WARP, _) => door.leaves,
+        (_, LEADS_TO_FACILITY) => door.back,
+        _ => 0,
+    };
+    let (here, area) = (ctx.field().field, ctx.field().area);
+    automap::door_uncovers(&mut ctx.global().automap, here, area, i32::from(block));
     match door.leads_to {
         LEADS_TO_FIELD => {}
         LEADS_TO_LIFT => return enter_lift(ctx, s, door),

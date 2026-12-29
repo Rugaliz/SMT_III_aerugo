@@ -125,6 +125,13 @@ const LINKED_AREAS: [(i32, &[(i32, i32)]); 2] = [
     (0x22, &[(1, 3), (2, 2)]),
 ];
 
+/// A door uncovers block `block` in area `area` (from 1) of `field`: the room it leads to.
+pub fn door_uncovers(map: &mut AutoMap, field: i32, area: i32, block: i32) {
+    if (1..=32).contains(&block) && field % 100 >= FIRST_FIELD {
+        map.set(field, area, block, true);
+    }
+}
+
 /// Walking onto a floor that names block `block` in area `area` (from 1) of `field` (whose bank is past the
 /// overview's) uncovers it, and in some fields the same block of a linked area.
 pub fn walked_onto(map: &mut AutoMap, field: i32, area: i32, block: i32) {
@@ -168,6 +175,17 @@ mod tests {
             e.low.extra[1][0] = 1;
             e
         });
+    }
+
+    #[test]
+    fn doors_uncover_the_room_they_lead_to() {
+        let mut m = AutoMap::default();
+        door_uncovers(&mut m, 17, 3, 10);
+        assert!(m.get(17, 3, 10));
+        // (No room named, or the overview.)
+        door_uncovers(&mut m, 17, 3, 0);
+        door_uncovers(&mut m, 2, 1, 4);
+        assert_eq!(m.uncovered(), 1);
     }
 
     #[test]

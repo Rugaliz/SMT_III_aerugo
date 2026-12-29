@@ -304,7 +304,8 @@ pub fn leave<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, place: &Place, pro
     ctx.field_view().show_place(None);
     let visit = ctx.field().facility.visit;
     ctx.field().facility = Facility::default();
-    if crate::sequence::next_sequence(s) <= 0 {
+    ctx.with_messages(|m, env| m.put_away(env.view));
+    if crate::sequence::next_sequence(s) <= 0 && !field::goes_on(ctx, s) {
         field::call_visited(ctx, s, visit);
     }
     0

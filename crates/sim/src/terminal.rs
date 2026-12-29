@@ -118,21 +118,22 @@ impl Facility {
         Self { visit, ..Self::default() }
     }
 
-    /// The event's script asks after the menu: 0 it is over, 1 it goes on, 2 someone is to talk.
-    pub fn ask(&mut self) -> i32 {
+    /// The event's script asks after the menu: 0 it is over, 2 someone is to talk; none while it goes on (the script
+    /// waits).
+    pub fn ask(&mut self) -> Option<i32> {
         if self.over || !self.open {
-            return 0;
+            return Some(0);
         }
         match self.event {
             EventStage::Starting => self.event = EventStage::Running,
             EventStage::Talk => {
                 self.event = EventStage::Talking;
-                return 2;
+                return Some(2);
             }
             EventStage::Talking => (self.event, self.again) = (EventStage::Running, true),
             _ => {}
         }
-        1
+        None
     }
 
     /// Scripts refuse entry `n`, or none (None) any longer.
@@ -310,8 +311,9 @@ fn end<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
     end_event(ctx, s, true);
     ctx.field_view().show_terminal(None);
     ctx.field().facility = Facility::default();
+    ctx.with_messages(|m, env| m.put_away(env.view));
     // (Leaving by itself, the next sequence is none in particular: 0.)
-    if crate::sequence::next_sequence(s) > 0 {
+    if crate::sequence::next_sequence(s) > 0 || field::goes_on(ctx, s) {
         return 0;
     }
     if ctx.global().flag(HELD_BACK) {
@@ -821,11 +823,11 @@ mod tests {
     #[test]
     fn the_scripts_question_lets_the_menu_begin() {
         let mut f = Facility { open: true, event: EventStage::Starting, ..Facility::default() };
-        assert_eq!((f.ask(), f.event), (1, EventStage::Running));
+        assert_eq!((f.ask(), f.event), (None, EventStage::Running));
         f.event = EventStage::Talk;
-        assert_eq!((f.ask(), f.ask(), f.again), (2, 1, true));
+        assert_eq!((f.ask(), f.ask(), f.again), (Some(2), None, true));
         f.over = true;
-        assert_eq!(f.ask(), 0);
+        assert_eq!(f.ask(), Some(0));
     }
 
     #[test]

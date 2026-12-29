@@ -2506,7 +2506,7 @@ struct AreaPicture {
 /// An effect file the area placed at a point: particles or polygon rings.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AreaEffect {
-    Particles(ParticleEffect),
+    Particles(Box<ParticleEffect>),
     Rings(PolygonRings),
     Magatsuhi(Magatsuhi),
 }

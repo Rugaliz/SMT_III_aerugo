@@ -437,6 +437,9 @@ fn main() -> Result<()> {
                 None => break 'main,
             }
             captures.extend(d.shots.drain(..).map(|p| (0, p)));
+            if std::mem::take(&mut d.heals) {
+                aerugo_sim::script_params::heal_party(&mut game.global);
+            }
         }
         for _ in 0..steps.ticks {
             let (mut pressed_keys, _pressed_buttons) = platform.input.latch();
