@@ -102,6 +102,16 @@ const CAMERA_LOCKED: u8 = 2;
 /// Ticks doors take to open: those with leaves of kinds 5 and 6, and the others.
 const SLOW_DOOR: i32 = 0x28;
 const QUICK_DOOR: i32 = 0x14;
+/// A few doors open for longer (by field, area and name).
+const HEAVY_DOOR: i32 = 0x32;
+const HEAVY_DOORS: [(i32, i32, &str); 6] = [
+    (13, 1, "01d_01"),
+    (20, 14, "01d_01"),
+    (20, 25, "01d_01"),
+    (31, 1, "01d_03"),
+    (31, 13, "01d_01"),
+    (31, 13, "01d_02"),
+];
 /// Door events numbered from here on (or negative: the original compares unsigned) lead into the Amala pipes, numbered
 /// from 0 at this value.
 const PIPES: i32 = 1000;
@@ -163,6 +173,10 @@ struct Leaf {
     at: [f32; 3],
     ticks: usize,
     max: i32,
+    /// The first leaf of its door: twice as fast in a chase.
+    first: bool,
+    /// It slides shut again.
+    closing: bool,
 }
 
 /// Which way a door's leaves move, by the direction (degrees) its area faces.
@@ -1542,21 +1556,32 @@ pub(crate) fn open_door_named<C: ScriptProcessHost>(ctx: &mut C, name: &str) {
 
 /// Start the leaves of a door.
 fn move_leaves<C: ScriptProcessHost>(ctx: &mut C, door: &Door) {
-    if ctx.global().flag(QUICK_DOORS_FLAG) {
-        log::warn!("quick doors are not ported");
-    }
     let kinds = [door.event, door.leaves];
-    let max =
-        if kinds.iter().any(|k| (SLOW_KIND..=SLOW_KIND + 3).contains(k)) { SLOW_DOOR } else { QUICK_DOOR };
+    let (field, area) = (ctx.field().field, ctx.field().area);
+    let max = if HEAVY_DOORS.contains(&(field, area, door.name.as_str())) {
+        HEAVY_DOOR
+    } else if kinds.iter().any(|k| (SLOW_KIND..=SLOW_KIND + 3).contains(k)) {
+        SLOW_DOOR
+    } else {
+        QUICK_DOOR
+    };
     let rot = ctx.scene().objects().points.iter().find(|p| p.name == door.name).map(|p| p.rot);
     let Some(yaw) = rot.map(door_yaw) else { return };
     let f = ctx.field();
-    for (kind, name) in kinds.into_iter().zip(&door.leaf_names) {
+    for (n, (kind, name)) in kinds.into_iter().zip(&door.leaf_names).enumerate() {
         if kind == 0 || name.is_empty() || f.leaves.iter().any(|l| l.name == *name) {
             continue;
         }
         let step = leaf_step(kind, yaw);
-        f.leaves.push(Leaf { name: name.clone(), step, at: [0.0; 3], ticks: 0, max });
+        f.leaves.push(Leaf {
+            name: name.clone(),
+            step,
+            at: [0.0; 3],
+            ticks: 0,
+            max,
+            first: n == 0,
+            closing: false,
+        });
     }
 }
 
@@ -1798,21 +1823,42 @@ fn tick_models<C: ScriptProcessHost>(ctx: &mut C) {
     }
 }
 
-/// One tick of the leaves that open.
+/// One tick of the leaves that open (and, in a chase, slide shut again).
 fn tick_leaves<C: ScriptProcessHost>(ctx: &mut C) {
+    let chased = ctx.global().flag(QUICK_DOORS_FLAG);
     let mut leaves = std::mem::take(&mut ctx.field().leaves);
-    for l in &mut leaves {
-        if l.ticks as i32 >= l.max {
-            continue;
+    leaves.retain_mut(|l| {
+        if !l.tick(chased) {
+            return false;
         }
-        let share = if l.max == SLOW_DOOR { SLOW_LEAF[l.ticks % SLOW_LEAF.len()] } else { 1.0 };
-        for (at, step) in l.at.iter_mut().zip(l.step) {
-            *at += step * share;
-        }
-        l.ticks += 1;
         ctx.scene().place_part(&l.name, l.at);
-    }
+        true
+    });
     ctx.field().leaves = leaves;
+}
+
+impl Leaf {
+    /// One tick, in a chase or not; whether it is still open or moving.
+    fn tick(&mut self, chased: bool) -> bool {
+        if self.ticks as i32 >= if self.closing { QUICK_DOOR } else { self.max } {
+            if self.closing {
+                return false;
+            }
+            if chased {
+                (self.closing, self.ticks) = (true, 0);
+            }
+            return true;
+        }
+        let slow = self.max == SLOW_DOOR && !self.closing;
+        let share = if slow { SLOW_LEAF[self.ticks % SLOW_LEAF.len()] } else { 1.0 };
+        let twice = if chased && self.first && !slow { 2.0 } else { 1.0 };
+        let way = if self.closing { -1.0 } else { 1.0 };
+        for (at, step) in self.at.iter_mut().zip(self.step) {
+            *at += step * share * twice * way;
+        }
+        self.ticks += 1;
+        true
+    }
 }
 
 /// How many ticks the door last touched takes to open.
@@ -3550,6 +3596,30 @@ mod tests {
         // Another area's record is not found.
         f.area = 2;
         assert_eq!(find_look(&mut f, "01d_08", LookFor::Either), None);
+    }
+
+    #[test]
+    fn doors_shut_again_in_a_chase() {
+        let leaf = |first| Leaf {
+            name: String::new(),
+            step: [7.5, 0.0, 0.0],
+            at: [0.0; 3],
+            ticks: 0,
+            max: QUICK_DOOR,
+            first,
+            closing: false,
+        };
+        let mut l = leaf(true);
+        assert!((0..60).all(|_| l.tick(false)));
+        assert_eq!(l.at[0], 150.0);
+        for (first, far) in [(true, 300.0), (false, 150.0)] {
+            let mut l = leaf(first);
+            (0..20).for_each(|_| assert!(l.tick(true)));
+            assert_eq!(l.at[0], far);
+            (0..21).for_each(|_| assert!(l.tick(true)));
+            assert_eq!(l.at[0], 0.0);
+            assert!(!l.tick(true));
+        }
     }
 
     #[test]

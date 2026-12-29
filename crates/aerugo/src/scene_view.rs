@@ -1012,9 +1012,10 @@ fn part_node(f: &ModelInstance, name: &str) -> Option<usize> {
     let short = |n: &str| {
         name.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("md_")) && n.eq_ignore_ascii_case(&name[3..])
     };
-    let find =
-        |test: &dyn Fn(&str) -> bool| f.model.nodes.iter().position(|n| n.parent == Some(0) && test(&n.name));
-    find(&is).or_else(|| find(&short))
+    let nodes = &f.model.nodes;
+    let top = |test: &dyn Fn(&str) -> bool| nodes.iter().position(|n| n.parent == Some(0) && test(&n.name));
+    // A few areas keep their parts in groups.
+    top(&is).or_else(|| top(&short)).or_else(|| nodes.iter().position(|n| n.parent.is_some() && is(&n.name)))
 }
 
 /// Put the parts of the field that moved where they stand.

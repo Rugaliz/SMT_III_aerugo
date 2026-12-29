@@ -665,7 +665,11 @@ impl<C: ScriptProcessHost> Runner<'_, C> {
             }
             cmd::LIGHT_DIRECTION => {
                 let v = self.floats(work, 1);
-                self.ctx.scene().set_light_dir(i[0], v);
+                if v.iter().all(|k| k.abs() <= 0.01) {
+                    log::warn!("scene light direction of no length");
+                } else {
+                    self.ctx.scene().set_light_dir(i[0], v);
+                }
             }
             cmd::AMBIENT => {
                 let v = self.floats(work, 1);

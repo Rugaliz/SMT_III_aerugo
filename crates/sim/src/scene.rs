@@ -405,6 +405,51 @@ impl<const N: usize> Value<N> {
     }
 }
 
+impl Value<3> {
+    /// As [`step`](Self::step) for a direction: it turns from the one to the other. Nothing turns from or to a
+    /// direction of no length.
+    fn step_turning(&mut self) {
+        if let Some(m) = &mut self.moving {
+            let (_, done) = m.step();
+            self.now = turned_towards(m.base, m.target, m.now as f32 / m.max as f32);
+            if done {
+                self.moving = None;
+            }
+        }
+    }
+}
+
+/// Directions shorter than this have none.
+const NO_LENGTH: f32 = 1e-5;
+
+/// The direction `share` of the way (0 to 1) from `a` to `b`, both of length 1.
+fn turned_towards(a: [f32; 3], b: [f32; 3], share: f32) -> [f32; 3] {
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let unit = |v: [f32; 3]| v.map(|k| k / dot(v, v).sqrt());
+    let cos = dot(a, b);
+    if cos >= SAME_WAY || dot(a, a) == 0.0 || dot(b, b) == 0.0 {
+        return a;
+    }
+    // Turned about what is across both: the quaternion from `a` to half the way.
+    let half = if cos > -SAME_WAY {
+        unit(std::array::from_fn(|k| a[k] + b[k]))
+    } else if a[1].abs() < SAME_WAY {
+        unit([-a[2], 0.0, a[0]])
+    } else {
+        [0.0, 0.0, -1.0]
+    };
+    let q = [
+        a[1] * half[2] - a[2] * half[1],
+        a[2] * half[0] - a[0] * half[2],
+        a[0] * half[1] - a[1] * half[0],
+        dot(a, half),
+    ];
+    let [x, y, z, w] =
+        quat_normalized([q[0] * share, q[1] * share, q[2] * share, 1.0 - share + q[3] * share]);
+    let c = quat_mul(quat_mul([x, y, z, w], [a[0], a[1], a[2], 0.0]), [-x, -y, -z, w]);
+    [c[0], c[1], c[2]]
+}
+
 /// A gradual change of the sky filter's alpha offset, and of the share of its colors.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SkyMove {
@@ -478,7 +523,7 @@ enum Doing {
         turn: f32,
     },
     /// Stepping along a path, a frame of it each tick.
-    Trace(PathMotion),
+    Trace(PathMotion, bool),
 }
 
 /// A unit's own light.
@@ -545,7 +590,7 @@ pub(crate) fn between(a: [f32; 3], b: [f32; 3], share: f32) -> [f32; 3] {
     turned([-x, -y, -z, w], a)
 }
 
-/// Cosine from which two directions are the same.
+/// Cosine from which two directions are the same (or, negative, opposite).
 const SAME_WAY: f32 = 0.9999;
 
 /// Units this close (across the ground) have reached their point.
@@ -1714,12 +1759,12 @@ impl SceneState {
 
     /// Move a unit along a path, a frame each tick (`back`: from its end to its start). `along`: the path moves it
     /// (the other way, walking from one point of the path to the next, is not used by the game's scripts); `turn`:
-    /// how it turns (only 0, not at all, is used).
+    /// how it turns (0 and 1: not at all; 2: as the path does).
     pub fn trace(&mut self, unit: i32, path: i32, along: i32, turn: i32, back: i32) {
         let Some(&Object::Path(p)) = self.object(path) else {
             return log::warn!("unit path move: {path} is not a path");
         };
-        if along != 1 || turn != 0 || !(0..=1).contains(&back) {
+        if along != 1 || !(0..=2).contains(&turn) || !(0..=1).contains(&back) {
             return log::warn!("unit path move ({along}, {turn}, {back}) is not ported");
         }
         let mut m = PathMotion::new(p);
@@ -1728,7 +1773,7 @@ impl SceneState {
             m.frame = self.objects.paths[p].last_frame();
         }
         if let Some(u) = self.unit_mut(unit) {
-            u.doing = Doing::Trace(m);
+            u.doing = Doing::Trace(m, turn == 2);
         }
     }
 
@@ -1752,14 +1797,10 @@ impl SceneState {
         self.light_color.set(ticks, rgb);
     }
 
-    /// The light's direction (normalized).
+    /// The light's direction (normalized; one of no length lights nothing).
     pub fn set_light_dir(&mut self, ticks: i32, dir: [f32; 3]) {
         let n = dir.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if n <= 0.01 {
-            log::warn!("scene light direction of no length");
-            return;
-        }
-        self.light_dir.set(ticks, dir.map(|v| v / n));
+        self.light_dir.set(ticks, if n > NO_LENGTH { dir.map(|v| v / n) } else { [0.0; 3] });
     }
 
     pub fn set_ambient(&mut self, ticks: i32, rgb: [f32; 3]) {
@@ -2056,7 +2097,7 @@ impl SceneState {
             }
         }
         self.light_color.step();
-        self.light_dir.step();
+        self.light_dir.step_turning();
         self.ambient.step();
         self.fog_color.step();
         self.fog.step();
@@ -2665,8 +2706,8 @@ impl Unit {
                     self.doing = Doing::Rest;
                 }
             }
-            Doing::Trace(m) => {
-                let mut m = *m;
+            Doing::Trace(m, turns) => {
+                let (mut m, turns) = (*m, *turns);
                 let Some(path) = paths.get(m.path) else {
                     self.doing = Doing::Rest;
                     return;
@@ -2678,7 +2719,12 @@ impl Unit {
                     if let Some(at) = path.pos.at(m.frame) {
                         self.place.pos = at;
                     }
-                    self.doing = Doing::Trace(m);
+                    if turns {
+                        // As at a point: half around from the path's own turn.
+                        let way = path.rot.rotation_at(m.frame).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                        self.place.rot = quat_mul(quat_y(std::f32::consts::PI), way);
+                    }
+                    self.doing = Doing::Trace(m, turns);
                     return;
                 }
                 self.doing = Doing::Rest;
@@ -3686,6 +3732,27 @@ mod tests {
         s.tick(&mut v);
         s.tick(&mut v);
         assert_eq!(s.units[0].transparency, Some(0.0));
+    }
+
+    #[test]
+    fn the_light_turns_and_may_come_from_nowhere() {
+        let mut s = SceneState::default();
+        s.set_light_dir(0, [2.0, 0.0, 0.0]);
+        s.set_light_dir(2, [0.0, 0.0, 5.0]);
+        s.light_dir.step_turning();
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(s.light_dir.now.iter().zip([half, 0.0, half]).all(|(a, b)| (a - b).abs() < 1e-5));
+        s.light_dir.step_turning();
+        assert!((s.light_dir.now[2] - 1.0).abs() < 1e-5);
+        // Straight around: still of length 1 on the way.
+        s.set_light_dir(2, [0.0, 0.0, -1.0]);
+        s.light_dir.step_turning();
+        assert!((s.light_dir.now.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-5);
+        s.set_light_dir(0, [0.0; 3]);
+        assert_eq!(s.light_dir.now, [0.0; 3]);
+        s.set_light_dir(3, [1.0, 0.0, 0.0]);
+        s.light_dir.step_turning();
+        assert_eq!(s.light_dir.now, [0.0; 3]);
     }
 
     #[test]
