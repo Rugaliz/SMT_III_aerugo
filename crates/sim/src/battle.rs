@@ -68,6 +68,23 @@ impl Call {
         usize::from(if kind == 0 { 1 } else { kind })
     }
 
+    /// The encounter that may follow this one: a certain one, or by the entry of the pack's rate table (five times as often
+    /// while Riberama is in effect).
+    fn chain(self, riberama: bool) -> Option<battle_flow::Chain> {
+        let (encounter, table, entry) = self.parts();
+        if ENCOUNTERS.get(encounter as usize).is_some_and(|e| e.flags & LEADS_ON != 0) {
+            let (encounter, entry) = LED_TO;
+            return Some(battle_flow::Chain { encounter, entry, chance: None });
+        }
+        let pack = usize::try_from(self.pack).ok().filter(|&p| p > 0).and_then(|p| PACKS.get(p))?;
+        let rates = &pack.rates.get(table as usize)?.entries;
+        let own = rates.get(entry as usize)?;
+        let next = rates.get(usize::from(own.chain))?;
+        let chance = u32::from(own.chain_rate) * if riberama { RIBERAMA_CHANCE } else { 1 };
+        let (encounter, entry) = (i32::from(next.encounter), i32::from(own.chain));
+        Some(battle_flow::Chain { encounter, entry, chance: Some(chance) })
+    }
+
     /// The encounter shows its enemies at once instead of letting the encounter blur go first.
     fn shows_at_once(self) -> bool {
         ENCOUNTERS.get(self.parts().0 as usize).is_some_and(|e| e.flags & AT_ONCE != 0)
@@ -78,6 +95,12 @@ impl Call {
 const DEFAULT_STAGE: (i32, i32) = (201, 1);
 /// Encounter flag: enemies shown at once.
 const AT_ONCE: u16 = 8;
+/// An encounter with this flag always leads on to this one (its number, and the entry it counts as).
+const LEADS_ON: u16 = 0x10;
+const LED_TO: (i32, i32) = (0x149, 1);
+/// Encounters follow each other this many times as often while Riberama, this spell, is in effect.
+const RIBERAMA_CHANCE: u32 = 5;
+const RIBERAMA: u32 = 2;
 
 /// Battle music by kind (from 1): the piece's two-digit number and how many variants it has.
 const MUSIC: [(u8, u32); 15] = [
@@ -226,6 +249,8 @@ struct Battle {
     /// Who strikes first (battle state bits), and the turns once both sides stand.
     start_state: u32,
     fight: Option<Fight>,
+    /// More enemies are coming in: they do not stand in the fight yet, and its turns wait.
+    wave: Option<Wave>,
 }
 
 /// The intro's steps: enemies asked for, waiting for them, letting them in one by one, the party asked for and
@@ -238,6 +263,13 @@ enum Intro {
     Party,
     WaitParty,
     End,
+}
+
+/// The enemies of a further encounter: to take their places, and there (their entrance still going on).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wave {
+    Comes,
+    Stands,
 }
 
 /// The preparation running beside the main phases: the stage asked for, event packs checked, music loaded and
@@ -991,7 +1023,24 @@ fn fight<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId, b: &mut
         b.fight = Some(fight);
     }
     let Some(f) = &mut b.fight else { return false };
+    if b.wave == Some(Wave::Comes) && (b.phase, b.step) >= (2, 2) {
+        for (i, form) in b.forms.iter().enumerate().filter(|(_, f)| f.used && f.enemy) {
+            let unit = battle_flow::enemy_unit(ctx.global(), form.demon);
+            f.follows(i, unit, battle_flow::Form::new(form.visual, form.pos, form.rot, false, None));
+        }
+        prepare_enemies(ctx, f);
+        b.wave = Some(Wave::Stands);
+    }
+    if b.wave.is_some() {
+        f.banner.tick();
+        if b.phase < 3 {
+            return false;
+        }
+        b.wave = None;
+        f.wave_stands();
+    }
     f.enemy_gap = b.enemy_gap;
+    f.chain = b.call.chain(ctx.global().spells & RIBERAMA != 0);
     f.macca = ctx.global().macca;
     f.items = ctx.global().items.to_vec();
     let g = ctx.global();
@@ -1187,6 +1236,16 @@ fn fight<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId, b: &mut
                 }
             }
             Event::Shake { ticks, range } => ctx.scene().quake.set(ticks, range),
+            Event::Chains(next) => {
+                log::info!("battle: encounter {} follows", next.encounter);
+                let table = b.call.encounter & 0xFF << 24;
+                b.call.encounter = table | next.entry << 16 | next.encounter;
+                for form in b.forms.iter_mut().filter(|f| f.enemy) {
+                    *form = Form::default();
+                }
+                (b.wave, b.start_state) = (Some(Wave::Comes), 0);
+                (b.phase, b.step) = (2, 0);
+            }
             Event::Follows(encounter) => {
                 for form in b.forms.iter_mut().filter(|f| f.enemy) {
                     *form = Form::default();
@@ -1632,6 +1691,10 @@ fn main<C: EventHost>(ctx: &mut C, b: &mut Battle) {
         // The start camera, and the encounter blur is let go of.
         (2, 2) => {
             b.start_camera = true;
+            // The party of an encounter before this one steps out of the picture.
+            for id in b.forms.iter().filter(|f| f.used && !f.enemy).filter_map(|f| f.unit) {
+                ctx.scene().show_unit(id, false);
+            }
             let e = &mut ctx.scene().effects.encounter;
             if !b.call.shows_at_once() && e.on {
                 e.fade();
@@ -2033,6 +2096,18 @@ mod tests {
         let packed = Call { pack: 89, encounter: 317 | 1 << 16 };
         assert_eq!(packed.stage(), (i32::from(p.stage), i32::from(p.stage_area)));
         assert_eq!(packed.parts(), (317, 0, 1));
+    }
+
+    #[test]
+    fn encounters_lead_on() {
+        // By the entry of the pack's rate table, more often with Riberama.
+        let call = Call { pack: 1, encounter: 10 };
+        let next = |encounter, entry, chance| Some(battle_flow::Chain { encounter, entry, chance });
+        assert_eq!(call.chain(false), next(4, 2, Some(15)));
+        assert_eq!(call.chain(true), next(4, 2, Some(75)));
+        // One always does; one of no pack does not.
+        assert_eq!(Call { pack: 0, encounter: 307 }.chain(false), next(329, 1, None));
+        assert_eq!(Call { pack: 0, encounter: 10 }.chain(true), None);
     }
 
     #[test]

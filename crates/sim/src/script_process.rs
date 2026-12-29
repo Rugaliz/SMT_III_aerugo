@@ -112,6 +112,9 @@ mod cmd {
     pub const SPELL_ENDED: u16 = 497;
     pub const PROMPT_ANYWHERE: u16 = 541;
     pub const LADDER: u16 = 520;
+    /// These set a mark on a unit that nothing looks at.
+    pub const MARK_FRAMES: u16 = 406;
+    pub const UNMARK_FRAMES: u16 = 407;
     pub const UNIT_SCALE: u16 = 27;
     pub const MOTION_SOUND: u16 = 535;
     pub const MOTION_SOUND_2: u16 = 499;
@@ -1372,6 +1375,7 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 work.set_return(i32::from(confirmed));
                 true
             }
+            cmd::MARK_FRAMES | cmd::UNMARK_FRAMES => true,
             cmd::LADDER => {
                 let what = work.int_arg(self, 0);
                 let v = field::ladder(self.ctx, what);

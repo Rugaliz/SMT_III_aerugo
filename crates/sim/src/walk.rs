@@ -159,6 +159,8 @@ pub struct Walk {
     snap: bool,
     /// Where the camera stands, when it does not follow.
     fixed: Option<Vec3>,
+    /// The camera follows always looking the same way.
+    locked: bool,
     /// The number of the camera's settings.
     pub lens: usize,
 }
@@ -166,6 +168,9 @@ pub struct Walk {
 /// How much of the way a fixed camera moves and turns each tick: where it looks (across, up), where it is.
 const FIXED_TARGET: (f32, f32) = (0.5, 0.125);
 const FIXED_EYE: f32 = 0.125;
+/// The way a locked camera looks from (degrees), and how much of the way it moves each tick.
+const LOCKED_WAY: f32 = 180.0;
+const LOCKED_SHARE: f32 = 0.5;
 /// Degrees per radian, as the direction of a fixed camera is worked out.
 const FIXED_DEGREES: f32 = 57.32484;
 
@@ -282,6 +287,7 @@ impl Walk {
             eye: old.eye,
             target: old.target,
             fixed: old.fixed,
+            locked: old.locked,
             lens: old.lens,
             ..Self::default()
         }
@@ -409,6 +415,11 @@ impl Walk {
         self.camera = direction_of(self.eye, self.target);
     }
 
+    /// From here on the camera follows without turning.
+    pub fn lock_camera(&mut self) {
+        self.locked = true;
+    }
+
     /// Where the camera stands, when it does not follow.
     pub fn fixed(&self) -> Option<Vec3> {
         self.fixed
@@ -416,7 +427,7 @@ impl Walk {
 
     /// Put the camera behind the player.
     pub fn reset_camera(&mut self) {
-        self.fixed = None;
+        (self.fixed, self.locked) = (None, false);
         self.heading_goal = self.heading;
         self.tilt = 0.0;
         self.camera = -self.heading;
@@ -491,7 +502,7 @@ impl Walk {
         let down = moves && (down || keys && input.down);
         let left = moves && (left || keys && input.left);
         let right = moves && (right || keys && input.right);
-        let careful = moves && input.careful && self.fixed.is_none();
+        let careful = moves && input.careful && self.fixed.is_none() && !self.locked;
         let any = up || down || left || right;
         if any {
             self.pos[1] += if self.rise > 0.0 { FALL_UPHILL } else { FALL };
@@ -568,7 +579,7 @@ impl Walk {
             *s = if (*s - p).abs() < 1.0 { p } else { *s + (p - *s) / 3.0 };
         }
         self.turn(wrapped(goal), careful);
-        if self.fixed.is_some() {
+        if self.fixed.is_some() || self.locked {
             return if free { self.change_motion(motion) } else { None };
         }
         if careful {
@@ -691,6 +702,18 @@ impl Walk {
             self.camera = direction_of(self.eye, self.target);
             return;
         }
+        if self.locked {
+            self.camera = LOCKED_WAY;
+            let (s, c) = LOCKED_WAY.to_radians().sin_cos();
+            let rise = (self.camera_rise - self.old_camera_rise) * 0.0625 + self.old_camera_rise;
+            self.old_camera_rise = self.camera_rise;
+            let to = [x + s * self.lens()[0], y + self.lens()[2] + rise, z + c * self.lens()[0]];
+            for i in 0..3 {
+                self.target[i] += (display[i] - self.target[i]) * LOCKED_SHARE;
+                self.eye[i] += (to[i] - self.eye[i]) * LOCKED_SHARE;
+            }
+            return;
+        }
         let far = |v: u8| v.abs_diff(CENTRE) > input.margin;
         if control && input.look_keys.iter().any(|&v| far(v)) {
             let [x, y] = input.look_keys;
@@ -778,6 +801,21 @@ mod tests {
             turn_speed: 4.5,
             ..WalkInput::default()
         }
+    }
+
+    #[test]
+    fn a_locked_camera_looks_one_way() {
+        let mut w = Walk::new(floor(), [0.0, 0.0, 0.0], 90.0, 0);
+        w.stand();
+        w.lock_camera();
+        for _ in 0..60 {
+            w.tick_camera(&input(), true);
+        }
+        // The same side of the player, however they face.
+        let (eye, target) = w.eye_and_target();
+        assert!((eye[0] - target[0]).abs() < 0.1 && (target[2] - eye[2] - w.lens()[0]).abs() < 0.1);
+        w.reset_camera();
+        assert!(!w.locked);
     }
 
     #[test]

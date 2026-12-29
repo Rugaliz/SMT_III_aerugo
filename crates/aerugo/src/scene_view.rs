@@ -12,7 +12,7 @@ use aerugo_gfx::{
 use aerugo_scene::generated::{
     DISTORTION_SIZE, RIPPLE_WAVE_WIDTH, TOON_SIZE, distortion_texture, ripple_wave_texture, toon_texture,
 };
-use aerugo_scene::math::{Mat4, quat_conj, quat_euler, quat_mul, quat_y};
+use aerugo_scene::math::{Mat4, quat_conj, quat_euler, quat_mul, quat_nlerp, quat_y};
 use aerugo_scene::model::TextureRef;
 use aerugo_scene::{Material, Model, ModelInstance};
 use aerugo_sim::GAME_TICK_HZ;
@@ -1008,6 +1008,11 @@ fn move_parts(f: &mut ModelInstance, scene: &SceneState, alpha: f32) {
             let at: [f32; 3] = std::array::from_fn(|k| at.last[k] + (at.now[k] - at.last[k]) * alpha);
             // The field stands turned half around.
             f.locals[i].0 = at.map(|v| -v / UNIT);
+        }
+    }
+    for (name, turn) in &scene.part_turns {
+        if let Some(i) = part_node(f, name) {
+            f.locals[i].1 = quat_conj(quat_nlerp(turn.last, turn.now, alpha));
         }
     }
 }

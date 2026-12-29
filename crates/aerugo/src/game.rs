@@ -347,11 +347,11 @@ impl Game {
         self.global.begin(names);
         sequence::init(s);
         field::start_moon(self, s);
-        // Development: start with a battle (`AERUGO_BATTLE=<encounter>`). With a place or a slot to start from, the
+        // Development: start with a battle (`AERUGO_BATTLE=<encounter>[,<pack>]`). With a place or a slot to start from, the
         // field leaves for it as soon as it runs and is rebuilt after it.
         let mut battle = None;
-        if let &[encounter] = numbers("AERUGO_BATTLE").as_slice() {
-            let call = aerugo_sim::battle::Call { pack: 0, encounter };
+        if let &[encounter, ref pack @ ..] = numbers("AERUGO_BATTLE").as_slice() {
+            let call = aerugo_sim::battle::Call { pack: pack.first().copied().unwrap_or(0), encounter };
             if start_place().is_none() && std::env::var("AERUGO_SLOT").is_err() {
                 sequence::call(s, aerugo_sim::battle::SEQUENCE, Some(std::rc::Rc::new(call)), 0, false);
                 return;

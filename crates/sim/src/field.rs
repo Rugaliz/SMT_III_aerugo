@@ -95,6 +95,8 @@ const CONFIRM: u32 = 1;
 const CANCEL: u32 = 3;
 /// The camera mode of doors looked at before leaving.
 const CAMERA_AT_DOOR: u8 = 3;
+/// Doors: the camera follows the player, always looking the same way.
+const CAMERA_LOCKED: u8 = 2;
 /// Ticks doors take to open: those with leaves of kinds 5 and 6, and the others.
 const SLOW_DOOR: i32 = 0x28;
 const QUICK_DOOR: i32 = 0x14;
@@ -1568,6 +1570,8 @@ const MODEL_OPAQUE: u8 = 0x80;
 /// field 28 areas 6, 9 and 10.
 const OFF_AT_ENTRY: [(i32, &[i32]); 3] = [(8, &[]), (18, &[1, 2, 7]), (28, &[6, 9, 10])];
 /// The blocks whose models may be hidden or moved at entry (`md_hoji_NN`, along `path_hoji_NN`).
+/// The field and areas where paths turn parts too (elsewhere they only move them).
+const TURNING: (i32, std::ops::RangeInclusive<i32>) = (20, 18..=20);
 const ENTRY_BLOCKS: std::ops::Range<i32> = 1..blocks::BLOCKS;
 
 /// A model of the area: its name, block, mode, colour alpha, and whether it was switched on or off.
@@ -1703,13 +1707,12 @@ pub fn set_block_mode<C: ScriptProcessHost>(ctx: &mut C, block: i32, mode: u32) 
 
 /// At entry: blocks left at their path's end are moved there, and hidden blocks' models are hidden.
 fn set_up_models<C: ScriptProcessHost>(ctx: &mut C, field: i32, area: i32) {
+    ctx.scene().paths_turn_parts = field == TURNING.0 && TURNING.1.contains(&area);
     for block in ENTRY_BLOCKS {
         let place = (field, area);
         if ctx.global().blocks.get(field, place, blocks::Kind::AtPathEnd, block) {
             let path = format!("path_hoji_{block:02}");
-            if let Some(at) = ctx.scene().path_end(&path) {
-                ctx.scene().place_part(&format!("md_hoji_{block:02}"), at);
-            } else {
+            if !ctx.scene().part_at_path_end(&format!("md_hoji_{block:02}"), &path) {
                 log::warn!("field {field} area {area}: no path {path}");
             }
         }
@@ -2838,8 +2841,8 @@ fn enter<C: EventHost>(ctx: &mut C) {
                 Some(eye) => w.fix_camera(eye),
                 None => log::error!("area {field}/{area} has no camera {camera}"),
             }
-        } else if camera_mode != 0 {
-            log::warn!("camera mode {camera_mode} is not ported");
+        } else if camera_mode == CAMERA_LOCKED {
+            w.lock_camera();
         }
         scene.follow = Some(w.camera_view());
         scene.select_follow_camera();

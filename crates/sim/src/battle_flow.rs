@@ -387,6 +387,10 @@ const SAYS_WANDERED: u8 = 0x34;
 const SAYS_TURNED: u8 = 0x36;
 const SAYS_STRANGE: u8 = 0x38;
 const SAYS_STONE: u8 = 0x3A;
+/// More enemies come (one more: after the enemies' turn).
+const SAYS_MORE: u8 = 0x48;
+/// The side of a remembered target among the enemies.
+const AIMED_AT_ENEMIES: usize = 1;
 const SAYS_NOTHING: u8 = 0x3E;
 /// Why a skill cannot be used.
 const SAYS_SEALED: u8 = 0x3C;
@@ -748,6 +752,8 @@ pub enum Event {
     PathGone,
     /// This encounter's enemies come in the place of those before.
     Follows(i32),
+    /// An encounter follows the one won: its enemies come in as at the start.
+    Chains(Chain),
     /// The screen shakes.
     Shake {
         ticks: i32,
@@ -1049,6 +1055,15 @@ pub struct Setup {
     pub edition: bool,
 }
 
+/// The encounter that may follow a won one: its number, its entry in the rate table, and the chance of it in a hundred
+/// (none: it always does).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chain {
+    pub encounter: i32,
+    pub entry: i32,
+    pub chance: Option<u32>,
+}
+
 /// A unit's skills for talking, each with the reason it is refused; and that reason for the plain talk.
 fn listed_talks(u: &Unit) -> Vec<(u16, u8)> {
     let own = u.skills.iter().filter(|&&s| s > battle_talk::TALK && battle_talk::listed(s));
@@ -1087,6 +1102,8 @@ pub struct Fight {
     /// The party's macca is shown (for so many ticks more).
     pub macca_shown: Option<Option<u32>>,
     pressed: bool,
+    /// The encounter that may follow this one.
+    pub chain: Option<Chain>,
     pub places: Vec<Place>,
     pub forms: Vec<Form>,
     pub setup: Setup,
@@ -1202,6 +1219,14 @@ fn forward(q: [f32; 4]) -> [f32; 3] {
     let [x, y, z, w] = q;
     // The rotated (0, 0, -1).
     [-(2.0 * (x * z + w * y)), -(2.0 * (y * z - w * x)), -(1.0 - 2.0 * (x * x + y * y))]
+}
+
+/// How many the enemies may call in an encounter (-1: any number).
+fn most_calls(n: i32) -> i32 {
+    encounter(n).map_or(0, |e| match e.max_calls {
+        0 => -1,
+        n => i32::from(n),
+    })
 }
 
 /// Start state bits: who strikes first (from `first_strike`).
@@ -1479,10 +1504,7 @@ impl Fight {
             camera: PressCamera { through: true, ..PressCamera::default() },
             players,
             enemies,
-            calls: encounter(setup.encounter).map_or(0, |e| match e.max_calls {
-                0 => -1,
-                n => i32::from(n),
-            }),
+            calls: most_calls(setup.encounter),
             ..Self::default()
         };
         let mut f = fight;
@@ -1749,6 +1771,45 @@ impl Fight {
         }
     }
 
+    /// Whether more enemies come after the last ones fell. (On the easiest difficulty only the certain ones do.)
+    fn chains(&self, rng: &mut Rng) -> bool {
+        self.chain.is_some_and(|c| match c.chance {
+            None => true,
+            Some(chance) => self.setup.difficulty != 0 && rng.below(100) < chance,
+        })
+    }
+
+    /// The next enemies are to come: the battle's turns begin anew, with the party as it stands and what was won so far.
+    fn next_wave(&mut self, ev: &mut Vec<Event>) {
+        let Some(chain) = self.chain.take() else { return };
+        let side = u8::from(self.state & ENEMY_TURN != 0);
+        self.banner.show(Label::Message(SAYS_MORE + side, About::Nothing));
+        self.state &= !(ENEMY_TURN | BACK_ATTACK | FIRST_STRIKE);
+        for p in &mut self.places[PLAYER] {
+            // What they did last is kept, but not at whom of the enemies.
+            if p.unit.last.target.is_some_and(|t| t.0 == AIMED_AT_ENEMIES) {
+                p.unit.last.target = None;
+            }
+        }
+        for i in ENEMY {
+            (self.forms[i], self.places[i]) = (Form::default(), Place::default());
+        }
+        self.enemies = 0;
+        self.setup.encounter = chain.encounter;
+        self.calls = most_calls(chain.encounter);
+        (self.order, self.order_index) = ([-1; ORDER], -1);
+        (self.turn, self.escapes, self.end) = (0, 0, 0);
+        (self.press.full, self.press.total) = (0, 0);
+        self.phase = 2;
+        ev.push(Event::Chains(chain));
+    }
+
+    /// The next enemies stand: the turns begin.
+    pub fn wave_stands(&mut self) {
+        self.camera = PressCamera { through: true, ..PressCamera::default() };
+        self.enter(3);
+    }
+
     /// The banner: the unit aimed at while one target is chosen.
     fn banner_tick(&mut self) {
         let aimed = self.targets.as_ref().filter(|t| t.one()).map_or(0, Targets::chosen);
@@ -1880,10 +1941,7 @@ impl Fight {
             8 => next = Some(9),
             9 if self.phasetime >= END_WAIT => {
                 next = if !self.stack_valid() && self.end != 0 {
-                    if self.end == CHAIN {
-                        log::warn!("chain battles are not ported");
-                    }
-                    Some(11)
+                    Some(if self.end == CHAIN { 15 } else { 11 })
                 } else {
                     Some(10)
                 };
@@ -1907,6 +1965,7 @@ impl Fight {
             }
             12 => next = (!self.counting).then_some(13),
             13 => self.done = true,
+            15 if self.actions.is_empty() => self.next_wave(ev),
             _ => {}
         }
         self.phasetime = self.phasetime.saturating_add(1);
@@ -2007,7 +2066,12 @@ impl Fight {
                     self.actions.remove(0);
                 }
             }
-            9 => self.end_checks(),
+            9 => {
+                self.end_checks();
+                if self.end == WON && !self.stack_valid() && self.chains(rng) {
+                    self.end = CHAIN;
+                }
+            }
             10 => return Some(self.turn_checks(rng)),
             11 => {
                 log::debug!("battle: over ({})", self.end);
@@ -6163,6 +6227,31 @@ mod tests {
             }
         }
         panic!("the talk never ends (phase {}, held {})", f.phase, f.held);
+    }
+
+    #[test]
+    fn more_enemies_may_follow() {
+        let mut f = fight(100, 100);
+        let next = Chain { encounter: 329, entry: 1, chance: Some(100) };
+        assert!(!f.chains(&mut Rng::default()));
+        f.chain = Some(next);
+        f.setup.difficulty = 0;
+        assert!(!f.chains(&mut Rng::default()));
+        f.setup.difficulty = 1;
+        assert!(f.chains(&mut Rng::default()));
+        f.setup.difficulty = 0;
+        f.chain = Some(Chain { chance: None, ..next });
+        assert!(f.chains(&mut Rng::default()));
+
+        (f.end, f.turn, f.state) = (CHAIN, 7, ENEMY_TURN | BACK_ATTACK);
+        f.places[0].unit.last.target = Some((1, 4));
+        let (hero, mut ev) = (f.places[0].unit.id, Vec::new());
+        f.next_wave(&mut ev);
+        assert_eq!(f.banner.shown, Some(Label::Message(SAYS_MORE + 1, About::Nothing)));
+        assert_eq!((f.end, f.turn, f.state, f.enemies, f.setup.encounter), (0, 0, 0, 0, 329));
+        assert!(f.places[0].alive() && f.places[0].unit.id == hero && !f.places[4].alive());
+        assert_eq!(f.places[0].unit.last.target, None);
+        assert!(matches!(ev[..], [Event::Chains(c)] if c.encounter == 329));
     }
 
     #[test]

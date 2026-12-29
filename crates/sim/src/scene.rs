@@ -585,6 +585,9 @@ pub(crate) fn quat_normalized(q: [f32; 4]) -> [f32; 4] {
 }
 
 /// The way a unit with rotation `q` faces.
+/// The motion mode that starts a motion without blending.
+const AT_ONCE: i32 = 12;
+
 /// The way something turned by `q` faces (degrees).
 pub(crate) fn heading_of(q: [f32; 4]) -> f32 {
     let f = facing(q);
@@ -909,6 +912,9 @@ pub struct SceneState {
     part_moves: Vec<Option<PathMotion>>,
     /// Where parts of the field stand (by name), when they moved.
     pub parts: BTreeMap<String, Moving<[f32; 3]>>,
+    /// The parts that were turned, where paths turn them.
+    pub part_turns: BTreeMap<String, Moving<[f32; 4]>>,
+    pub paths_turn_parts: bool,
     /// The camera drawn last tick, and whether this tick's image is not drawn.
     last_camera: (Option<usize>, bool),
     pub hold: bool,
@@ -1219,10 +1225,26 @@ impl SceneState {
         m.arrived(self.objects.paths[m.path].last_frame())
     }
 
-    /// Where the path named `name` ends.
-    pub fn path_end(&self, name: &str) -> Option<[f32; 3]> {
-        let p = self.objects.paths.iter().find(|p| p.name == name)?;
-        p.pos.at(p.last_frame())
+    /// Move a part of the field to the end of the path named `name`; whether there is that path.
+    pub fn part_at_path_end(&mut self, part: &str, name: &str) -> bool {
+        let Some(p) = self.objects.paths.iter().find(|p| p.name == name) else { return false };
+        let end = p.last_frame();
+        let (at, turn) = (p.pos.at(end), p.rot.rotation_at(end));
+        if let Some(at) = at {
+            self.place_part(part, at);
+        }
+        if let Some(turn) = turn {
+            self.turn_part(part, turn);
+        }
+        true
+    }
+
+    /// A part of the field is turned, where paths do that.
+    fn turn_part(&mut self, name: &str, turn: [f32; 4]) {
+        if self.paths_turn_parts {
+            let none = || Moving::at([0.0, 0.0, 0.0, 1.0]);
+            self.part_turns.entry(name.into()).or_insert_with(none).to(turn);
+        }
     }
 
     /// The parts of the field that were moved, and how far.
@@ -1631,18 +1653,17 @@ impl SceneState {
         self.units.iter().find(|u| u.id == unit).map_or(0, |u| u.motion)
     }
 
-    /// Start a motion: `mode` 0 plays it once and then the waiting motion, 1 loops it, 2 to 4 hold its end.
+    /// Start a motion: `mode` 0 plays it once and then the waiting motion, 1 loops it, the others hold its end; `AT_ONCE`
+    /// does without blending into it.
     pub fn start_motion(&mut self, unit: i32, motion: i32, before: i32, smooth: i32, mode: i32) {
-        if !(0..=4).contains(&mode) {
-            log::warn!("motion mode {mode} is not ported");
-        }
         if let Some(u) = self.unit_mut(unit) {
             u.mode = match mode {
+                0 => MotionMode::Single,
                 1 => MotionMode::Loop,
-                2..=4 => MotionMode::Hold,
-                _ => MotionMode::Single,
+                _ => MotionMode::Hold,
             };
-            u.start = Some(MotionStart { motion, blend: before + smooth });
+            let blend = if mode == AT_ONCE { 0 } else { before + smooth };
+            u.start = Some(MotionStart { motion, blend });
             u.scripted = true;
             u.stopped = false;
             u.doing = Doing::Motion(0);
@@ -1992,15 +2013,18 @@ impl SceneState {
         for i in 0..self.part_moves.len() {
             let Some(m) = self.part_moves[i] else { continue };
             let path = &self.objects.paths[m.path];
-            let (at, last) = (path.pos.at(m.frame), path.last_frame());
+            let (at, turn, last) = (path.pos.at(m.frame), path.rot.rotation_at(m.frame), path.last_frame());
             if let Some(m) = &mut self.part_moves[i] {
                 m.advance(last);
             }
+            // The model moves, and its walls with it; walls of no model move by themselves.
+            let model = self.objects.collision_models.get(i).filter(|m| !m.is_empty());
+            let name = model.unwrap_or(&self.objects.collision_names[i]).clone();
             if let Some(at) = at {
-                // The model moves, and its walls with it; walls of no model move by themselves.
-                let model = self.objects.collision_models.get(i).filter(|m| !m.is_empty());
-                let name = model.unwrap_or(&self.objects.collision_names[i]).clone();
                 self.place_part(&name, at);
+            }
+            if let Some(turn) = turn {
+                self.turn_part(&name, turn);
             }
         }
         if let Some((id, mouth)) = self.lips.tick(1.0 / crate::GAME_TICK_HZ as f32)
@@ -2985,6 +3009,7 @@ pub fn place_area<C: SceneHost + ?Sized>(ctx: &mut C, objects: FieldObjects, fie
     scene.cameras = objects.cameras.clone();
     scene.part_moves = vec![None; objects.collision_names.len()];
     scene.parts.clear();
+    scene.part_turns.clear();
     scene.moves = vec![None; objects.cameras.len()];
     scene.objects = objects;
     let (scene, view) = ctx.scene_view();
