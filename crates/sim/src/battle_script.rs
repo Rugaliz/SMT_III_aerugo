@@ -398,7 +398,8 @@ impl Running {
         self.gives_up |= host.gives_up;
         self.scene = host.scene;
         if ended && self.acts && !self.gives_up && self.scene == 0 && self.choice.is_none() {
-            self.s.miss("a script that sets no action");
+            // It only spoke: its turn goes by, and costs no icon.
+            self.choice = Some(Choice { command: battle_ai::NOTHING, ..Choice::default() });
         }
         let stopped = self.s.stopped();
         if !ended && !stopped {

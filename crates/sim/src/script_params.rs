@@ -3,6 +3,7 @@
 use crate::global::GlobalWork;
 use crate::level_rules::{self, SUMMONED};
 use crate::party;
+use crate::rng::Rng;
 
 const IN_USE: u32 = 1;
 /// The first of the unique demons.
@@ -98,6 +99,20 @@ pub fn leaning(g: &GlobalWork) -> i32 {
     }
 }
 
+/// The three beliefs (1 to 3), the one the hero leans to most first; of two alike either may come first.
+pub fn beliefs_in_order(g: &GlobalWork, rng: &mut Rng) -> [i32; 3] {
+    let mut order = [1, 2, 3];
+    for i in 0..2 {
+        for j in i + 1..3 {
+            let [a, b] = [order[i], order[j]].map(|n: i32| g.talks.beliefs[n as usize]);
+            if a < b || a == b && rng.below(100) >= 50 {
+                order.swap(i, j);
+            }
+        }
+    }
+    order
+}
+
 /// A belief gains points (0 is none).
 pub fn add_belief(g: &mut GlobalWork, belief: usize, points: i32) {
     if belief != 0
@@ -110,6 +125,20 @@ pub fn add_belief(g: &mut GlobalWork, belief: usize, points: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_strongest_belief_comes_first() {
+        let mut g = GlobalWork::default();
+        g.talks.beliefs = [9, 3, 1, 7];
+        assert_eq!(beliefs_in_order(&g, &mut Rng::default()), [3, 1, 2]);
+        g.talks.beliefs = [0, 4, 4, 1];
+        let firsts: Vec<i32> = {
+            let mut rng = Rng::seeded(1);
+            (0..40).map(|_| beliefs_in_order(&g, &mut rng)[0]).collect()
+        };
+        assert!(firsts.contains(&1) && firsts.contains(&2) && !firsts.contains(&3));
+    }
+
     use crate::level_rules::HERO;
 
     fn game() -> GlobalWork {

@@ -38,12 +38,23 @@ const LEAST_DIRECTION: f32 = 0.01;
 /// Script command numbers the port carries out.
 /// The setting of how loud voices are.
 const CONFIG_VOICE_VOLUME: u32 = 2;
+/// The language voices speak.
+const CONFIG_VOICES: u32 = 4;
 
 mod cmd {
     pub const MESSAGE: u16 = 0;
     pub const OPEN_WINDOW: u16 = 1;
     pub const CLOSE_WINDOW: u16 = 2;
     pub const SELECT: u16 = 3;
+    /// Options of the next choice are left out (bits).
+    pub const LEAVE_OUT: u16 = 6;
+    pub const SELECT_CAMERA_GLIDING: u16 = 194;
+    /// The belief the hero leans to most, second and least.
+    pub const FIRST_BELIEF: u16 = 319;
+    pub const SECOND_BELIEF: u16 = 320;
+    pub const THIRD_BELIEF: u16 = 321;
+    /// Wait: so long, or so long where voices are heard in another language than the text's.
+    pub const WAIT_SPOKEN: u16 = 412;
     pub const FLAG_CHECK: u16 = 7;
     pub const FLAG_SET: u16 = 8;
     pub const NEXT_FRAME: u16 = 13;
@@ -812,6 +823,13 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                     None => false,
                 }
             }
+            cmd::LEAVE_OUT => {
+                let mask = work.int_arg(self, 0);
+                if handle >= 0 {
+                    self.messages(|m, _| m.leave_out(handle, mask as u32));
+                }
+                true
+            }
             cmd::PARTICLES => {
                 let (event, id) = (work.int_arg(self, 0), work.int_arg(self, 1));
                 let n = self.ctx.scene().add_particles(event, id);
@@ -975,6 +993,35 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 true
             }
             cmd::NEXT_FRAME => work.command_timer != 0,
+            cmd::WAIT_SPOKEN => {
+                let own = match self.ctx.language_id() {
+                    1..=5 => 1,
+                    _ => usize::from(
+                        self.ctx.config_value(CONFIG_VOICES) == 1
+                            && self.ctx.config_value(CONFIG_VOICE_VOLUME) != 0,
+                    ),
+                };
+                let (first, n) = (work.int_arg(self, 0), work.int_arg(self, own));
+                first < 1 || work.command_timer >= n
+            }
+            cmd::FIRST_BELIEF | cmd::SECOND_BELIEF | cmd::THIRD_BELIEF => {
+                let mut rng = *self.ctx.generator();
+                let order = params::beliefs_in_order(self.ctx.global(), &mut rng);
+                *self.ctx.generator() = rng;
+                work.set_return(order[usize::from(index - cmd::FIRST_BELIEF)]);
+                true
+            }
+            cmd::SELECT_CAMERA_GLIDING => {
+                let id = work.int_arg(self, 0);
+                if id < 0 {
+                    // (No script asks for that.)
+                    log::warn!("gliding back to the camera that follows is not ported: it is there at once");
+                    self.ctx.scene().select_follow_camera();
+                } else {
+                    self.ctx.scene().select_camera(id);
+                }
+                true
+            }
             cmd::WAIT => {
                 let n = work.int_arg(self, 0);
                 n < 1 || work.command_timer >= n

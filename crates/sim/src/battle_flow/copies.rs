@@ -408,6 +408,7 @@ mod tests {
             state: f.state & STAGED,
             encounter: ENCOUNTER,
             enemies: f.enemies,
+            own_attribute: 0,
         };
         let (su, du) = (f.places[0].unit.clone(), f.places[copy].unit.clone());
         let s = fighter(0, &su, 500, &f.places[0], None, 1);
@@ -419,7 +420,7 @@ mod tests {
         let all = (1..288)
             .find(|&n| {
                 battle_rules::rule(n).is_some_and(|r| r.target_kind == 1 && r.program == 0)
-                    && battle_rules::attribute(n) == 5
+                    && battle_rules::attribute(&rules, n) == 5
             })
             .unwrap();
         let hit = battle_rules::strike_target(&rules, all, &s, &d, 1, 1.0, &mut Rng::seeded(1)).hit;

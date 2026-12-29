@@ -1677,6 +1677,7 @@ impl Fight {
             },
             commander,
             turn: self.order_index,
+            rounds: self.turn,
             players_turn: self.state & ENEMY_TURN == 0,
             formation: encounter(self.setup.encounter).map_or(0, |e| e.formation.into()),
             skill: action.filter(|a| a.command == C_SKILL).map_or(0, |a| a.index.max(0) as usize),
@@ -3097,7 +3098,7 @@ impl Fight {
             if let Err(why) = self.skill_ported(self.actions[k].actor, &c) {
                 return self.hold(&format!("enemy skill {:#x} ({why})", c.index));
             }
-        } else if !matches!(c.command, C_ATTACK | C_PASS | C_LEAVE) {
+        } else if !matches!(c.command, C_ATTACK | C_PASS | C_LEAVE | battle_ai::NOTHING) {
             return self.hold(&format!("enemy command {}", c.command));
         }
         let a = &mut self.actions[k];
@@ -3480,6 +3481,7 @@ impl Fight {
                     state: 0,
                     encounter: self.setup.encounter,
                     enemies: self.enemies,
+                    own_attribute: 0,
                 };
                 let f = fighter(demon, u, u.hp.into(), &self.places[demon], None, self.setup.difficulty);
                 let v = battle_rules::affinity(&b, 0, &f, battle_rules::DARK);
@@ -3641,6 +3643,11 @@ impl Fight {
         };
         self.actions[k].times = self.fresh_times();
         self.actions[k].timer = 0;
+        if command == battle_ai::NOTHING {
+            let a = &mut self.actions[k];
+            (a.seq, a.seqtime, a.seqcnt, a.next) = (CHECK1, 0, 0, 0);
+            return self.set(k, rng, ev);
+        }
         self.name_action(k);
         let skill = if command == C_SKILL { self.actions[k].index as usize } else { 0 };
         if !matches!(command, C_ATTACK | C_SKILL) {
@@ -3839,6 +3846,11 @@ impl Fight {
             let a = &self.actions[k];
             (a.actor, a.id, a.select, a.kind)
         };
+        // Some demons strike with an element: whatever strikes with their own attack has it.
+        let own_attribute = match ENEMY_FORMATS.get(usize::from(self.places[actor].unit.id)) {
+            Some(f) if !self.hero(actor) => i32::from(f.attack_attr),
+            _ => 0,
+        };
         let rules = battle_rules::Battle {
             difficulty: self.setup.difficulty,
             moon_age: self.setup.moon_age,
@@ -3846,6 +3858,7 @@ impl Fight {
             state: self.state & copies::STAGED,
             encounter: self.setup.encounter,
             enemies: self.enemies,
+            own_attribute,
         };
         let skill = if self.actions[k].command == C_SKILL { self.actions[k].index as usize } else { 0 };
         let look = SKILL_LOOKS[skill];
@@ -3875,9 +3888,6 @@ impl Fight {
         } else {
             fmt.map_or(1, |f| u32::from(f.attack_hits))
         };
-        if let Some(attr) = fmt.map(|f| f.attack_attr).filter(|&a| own_attack && !hero && a != 0) {
-            return self.hold(&format!("an attack of attribute {attr}"));
-        }
         let gap = if !own_attack {
             SKILL_GAP
         } else if hero {
@@ -4163,7 +4173,7 @@ impl Fight {
             if self.state & copies::STAGED != 0
                 && r.hit == Hit::Hit
                 && ENEMY.contains(&d)
-                && battle_rules::attribute(skill) != battle_rules::SUPPORT
+                && battle_rules::attribute(&rules, skill) != battle_rules::SUPPORT
             {
                 self.copies_fade(k, d, frame);
             }

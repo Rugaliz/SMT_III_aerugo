@@ -232,6 +232,8 @@ pub struct Battle {
     pub encounter: i32,
     /// How many enemies there are.
     pub enemies: i32,
+    /// The attribute of the acting unit's own attack (0 for nearly all; a few demons strike with an element).
+    pub own_attribute: i32,
 }
 
 /// One fighter in an action: its place, unit, counters, its affinity row as it entered (see `entry_affinities`), its
@@ -279,7 +281,13 @@ pub fn rule(skill: usize) -> Option<&'static SkillRule> {
     SKILL_RULES.get(skill)
 }
 
-fn attr_of(skill: i32) -> i32 {
+/// The skills that strike with the user's own attack.
+const BY_OWN_ATTACK: std::ops::RangeInclusive<i32> = 0xA4..=0xA7;
+
+fn attr_of(b: &Battle, skill: i32) -> i32 {
+    if skill == 0 || BY_OWN_ATTACK.contains(&skill) {
+        return b.own_attribute;
+    }
     usize::try_from(skill).ok().and_then(|s| SKILL_ATTRS.get(s)).map_or(-1, |&a| i32::from(a))
 }
 
@@ -467,7 +475,7 @@ fn pierces(s: &Fighter, r: &SkillRule) -> bool {
 /// target or Pierce lift resistance to 100 against physical skills), times 1.5 for Son's Oath or the attribute's
 /// boost.
 pub fn affinity_rate(b: &Battle, skill: usize, s: &Fighter, d: &Fighter) -> f32 {
-    let attr = attr_of(skill as i32);
+    let attr = attr_of(b, skill as i32);
     let physical = rule(skill).is_some_and(|r| r.kind == PHYSICAL);
     let mut rate = 1.0;
     if !(attr == -1 || (TALK..=SUPPORT).contains(&attr)) {
@@ -491,13 +499,13 @@ pub fn affinity_rate(b: &Battle, skill: usize, s: &Fighter, d: &Fighter) -> f32 
 }
 
 /// The attribute of a skill.
-pub fn attribute(skill: usize) -> i32 {
-    attr_of(skill as i32)
+pub fn attribute(b: &Battle, skill: usize) -> i32 {
+    attr_of(b, skill as i32)
 }
 
 /// Whether the user's skill goes through what would lessen a physical skill on the target.
 pub fn pierced(b: &Battle, skill: usize, s: &Fighter, d: &Fighter) -> bool {
-    let attr = attr_of(skill as i32);
+    let attr = attr_of(b, skill as i32);
     let through = rule(skill).is_some_and(|r| pierces(s, r));
     if !through || attr == -1 || (TALK..=SUPPORT).contains(&attr) {
         return false;
@@ -646,7 +654,7 @@ pub fn hit_roll(b: &Battle, skill: usize, s: &Fighter, d: &Fighter, rng: &mut Rn
     if melody && enemy(d.unit) {
         return Hit::Missed;
     }
-    let attr = attr_of(skill as i32);
+    let attr = attr_of(b, skill as i32);
     if !(attr == -1 || (TALK..=SUPPORT).contains(&attr)) {
         let mut v = affinity(b, skill as i32, d, attr);
         if status(d.unit) == FREEZE && r.kind == PHYSICAL {
@@ -712,7 +720,7 @@ pub struct StrikeRoll {
 /// physical skills that get that far.
 pub fn critical_roll(b: &Battle, skill: usize, s: &Fighter, d: &Fighter, rng: &mut Rng) -> StrikeRoll {
     let none = StrikeRoll::default();
-    let attr = attr_of(skill as i32);
+    let attr = attr_of(b, skill as i32);
     let Some(r) = rule(skill) else { return none };
     if attr == -1 || attr >= TALK {
         return none;
@@ -1086,7 +1094,7 @@ pub fn strike_target(
     rng: &mut Rng,
 ) -> TargetResult {
     let hit = hit_roll(b, skill, s, d, rng);
-    let attr = attr_of(skill as i32);
+    let attr = attr_of(b, skill as i32);
     let r = rule(skill);
     let mut out = TargetResult {
         hit,
@@ -1501,8 +1509,15 @@ mod tests {
 
     #[test]
     fn healing_follows_level_and_magic() {
-        let b =
-            Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1, enemies: 1 };
+        let b = Battle {
+            difficulty: 2,
+            moon_age: 0,
+            hardest_event: false,
+            state: 0,
+            encounter: 1,
+            enemies: 1,
+            own_attribute: 0,
+        };
         let mut u = Unit { flag: 1, id: 61, hp: 10, max_hp: 400, level: 20, ..Unit::default() };
         u.stats = [5, 0, 10, 5, 5, 5];
         let s = Fighter::new(4, &u, None, 2);
@@ -1842,8 +1857,15 @@ mod tests {
         // Skill 0x37 mutes: its level is the share of tries that take on a plain target.
         let skill = 55;
         let level = f64::from(rule(skill).unwrap().ailment_level);
-        let b =
-            Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1, enemies: 1 };
+        let b = Battle {
+            difficulty: 2,
+            moon_age: 0,
+            hardest_event: false,
+            state: 0,
+            encounter: 1,
+            enemies: 1,
+            own_attribute: 0,
+        };
         let u = Unit { flag: 1, id: 61, hp: 40, max_hp: 40, level: 10, ..Unit::default() };
         let mut d = Fighter::new(0, &u, None, 2);
         d.affinities = [100; 16];
@@ -1856,8 +1878,15 @@ mod tests {
 
     #[test]
     fn root_of_evil_takes_a_share_of_the_life_or_gives_a_status() {
-        let b =
-            Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1, enemies: 1 };
+        let b = Battle {
+            difficulty: 2,
+            moon_age: 0,
+            hardest_event: false,
+            state: 0,
+            encounter: 1,
+            enemies: 1,
+            own_attribute: 0,
+        };
         let su = Unit { flag: 0x21, id: 61, hp: 50, max_hp: 50, level: 20, stats: [5; 6], ..Unit::default() };
         let du = Unit { flag: 7, hp: 300, max_hp: 300, level: 20, ..Unit::default() };
         let (s, mut d) = (Fighter::new(4, &su, None, 2), Fighter::new(0, &du, None, 2));
@@ -1879,8 +1908,15 @@ mod tests {
 
     #[test]
     fn drains_take_life_and_magic_for_the_user() {
-        let b =
-            Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1, enemies: 1 };
+        let b = Battle {
+            difficulty: 2,
+            moon_age: 0,
+            hardest_event: false,
+            state: 0,
+            encounter: 1,
+            enemies: 1,
+            own_attribute: 0,
+        };
         let su = Unit { flag: 0x21, id: 61, hp: 50, max_hp: 50, level: 20, stats: [5; 6], ..Unit::default() };
         let du = Unit { flag: 7, hp: 300, max_hp: 300, mp: 3, max_mp: 60, level: 20, ..Unit::default() };
         let (s, d) = (Fighter::new(4, &su, None, 2), Fighter::new(0, &du, None, 2));
@@ -1913,8 +1949,15 @@ mod tests {
 
     #[test]
     fn cures_and_useless_skills() {
-        let b =
-            Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1, enemies: 1 };
+        let b = Battle {
+            difficulty: 2,
+            moon_age: 0,
+            hardest_event: false,
+            state: 0,
+            encounter: 1,
+            enemies: 1,
+            own_attribute: 0,
+        };
         let mut u = Unit { flag: 1, id: 61, hp: 10, max_hp: 10, level: 20, stats: [5; 6], ..Unit::default() };
         let none = [0; COUNTERS];
         let healthy = |u: &Unit| pointless(0x2E, &[(u, &none)]);
@@ -1933,9 +1976,27 @@ mod tests {
     }
 
     #[test]
+    fn an_attack_can_have_an_element() {
+        let plain = normal();
+        let fire = Battle { own_attribute: 1, ..normal() };
+        for skill in [0, 0xA4, 0xA7] {
+            assert_eq!((attribute(&plain, skill), attribute(&fire, skill)), (0, 1));
+        }
+        assert_eq!(attribute(&plain, 1), attribute(&fire, 1));
+        assert_eq!(attribute(&plain, 0xA3), attribute(&fire, 0xA3));
+    }
+
+    #[test]
     fn endure_holds_out_once() {
-        let b =
-            Battle { difficulty: 2, moon_age: 0, hardest_event: false, state: 0, encounter: 1, enemies: 1 };
+        let b = Battle {
+            difficulty: 2,
+            moon_age: 0,
+            hardest_event: false,
+            state: 0,
+            encounter: 1,
+            enemies: 1,
+            own_attribute: 0,
+        };
         let su =
             Unit { flag: 0x21, id: 61, hp: 90, max_hp: 90, level: 90, stats: [40; 6], ..Unit::default() };
         let mut du = Unit { flag: 7, hp: 9, max_hp: 300, level: 2, ..Unit::default() };

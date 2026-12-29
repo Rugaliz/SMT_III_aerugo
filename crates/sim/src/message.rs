@@ -1409,6 +1409,13 @@ impl MessageManager {
         self.choices[w / 3].mode != TalkMode::Out && view.window_alpha(w) >= CHOICE_SHOWN_ALPHA
     }
 
+    /// Leave options out of the next choice (bits).
+    pub fn leave_out(&mut self, handle: i32, mask: u32) {
+        if let Some(i) = self.inst(handle) {
+            i.select.mask = mask;
+        }
+    }
+
     fn release_select(&mut self, handle: i32, view: &mut dyn MessageView) {
         let owner = self.choice_owner;
         let w = self.window_index + 2;

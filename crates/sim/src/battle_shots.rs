@@ -145,6 +145,8 @@ pub struct Info {
     /// The unit whose turn it is, and the turn's place in the order.
     pub commander: Option<usize>,
     pub turn: i32,
+    /// How many turns the sides have had.
+    pub rounds: i32,
     pub players_turn: bool,
     pub formation: i32,
     pub skill: usize,
@@ -156,6 +158,12 @@ pub struct Info {
     /// How far apart the enemies stand.
     pub interval: f32,
 }
+
+/// The boss that splits: once it has, the party stands further back, and this is looked at from so far.
+const SPLIT_BACK: f32 = 700.0;
+const SPLIT_TARGET: V = [34.067_42, -180.0, 235.191_56];
+const SPLIT_DISTANCE: f32 = 1700.0;
+const FIRST_ENEMY: usize = 4;
 
 /// The generator the camera's own choices draw from (apart from the battle's).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -807,6 +815,53 @@ impl Shots {
         self.floor();
     }
 
+    /// The view of a boss (`id`) of its own while a command is chosen for the unit at `a`; whether it has one now.
+    fn boss_command(&mut self, b: &mut [Body], i: &Info, a: usize, id: u16) -> bool {
+        let (c, h) = (b[a].middle(), b[a].height());
+        let head = [c[0], -h, c[2]];
+        // From beyond the unit, as seen from the boss: so far past it, and no lower than this.
+        let past = |target: V, by: f32, lowest: f32| {
+            let way = unit(sub(head, target));
+            [way[0] * by + c[0], (way[1] * by - h).min(lowest), way[2] * by + c[2]]
+        };
+        match id {
+            0x10D => {
+                if side(b, true).count() <= 1 && i.rounds == 0 {
+                    return false;
+                }
+                for f in b.iter_mut().filter(|f| f.there && !f.enemy) {
+                    f.pos[2] -= SPLIT_BACK;
+                }
+                let c = b[a].middle();
+                self.target = SPLIT_TARGET;
+                self.direction = unit(sub(self.target, [c[0], -b[a].height(), c[2]]));
+                self.distance = SPLIT_DISTANCE;
+            }
+            0x114 => {
+                let at = sphere(b, true).1;
+                self.target = [at[0], 10.0, at[2]];
+                let way = sub(self.target, head);
+                (self.direction, self.distance) = (unit(way), len(way) + 500.0);
+            }
+            _ => {
+                let Some(boss) = b.get(FIRST_ENEMY) else { return false };
+                let (m, tall) = (boss.middle(), boss.scale * boss.h);
+                let (lift, by, lowest) = match (id, b[a].id) {
+                    (0x11F, _) => (0.35, 550.0, -10.0),
+                    // (Two large demons.)
+                    (_, 0x32 | 0x4A) => (0.18, 560.0, -1.5),
+                    _ => (0.0, 550.0, -1.5),
+                };
+                self.target = [m[0], m[1] + tall * lift, m[2]];
+                let way = sub(self.target, past(self.target, by, lowest));
+                (self.direction, self.distance) = (unit(way), len(way));
+            }
+        }
+        let at = self.target;
+        b[a].face(at);
+        true
+    }
+
     /// Behind the unit whose command is chosen, looking at the enemies.
     fn behind(&mut self, b: &mut [Body], i: &Info) {
         let Some(a) = i.commander.filter(|&a| b[a].there && !b[a].enemy) else { return };
@@ -819,8 +874,14 @@ impl Shots {
             b[a].face(at);
             return;
         }
-        let own = side(b, true).any(|f| matches!(f.id, 0x109 | 0x10D | 0x114 | 0x11F | 0x129));
-        let own = own || i.formation == 9 && boss.is_some_and(|n| b[n].id == 0x123);
+        let own = side(b, true).map(|f| f.id).find(|id| matches!(id, 0x109 | 0x10D | 0x114 | 0x11F | 0x129));
+        if !matches!(i.formation, 9 | 10 | 13)
+            && let Some(id) = own
+            && self.boss_command(b, i, a, id)
+        {
+            return;
+        }
+        let own = i.formation == 9 && boss.is_some_and(|n| b[n].id == 0x123);
         if own || i.formation == 13 {
             return self.stand_in(b, "this boss's command view");
         }

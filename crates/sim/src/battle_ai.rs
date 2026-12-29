@@ -94,11 +94,14 @@ impl Situation {
 /// What an enemy chose: its command, the command's value (a skill), its targets (bit per place) and the demon it calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Choice {
+    /// (`NOTHING`: the unit's script set none.)
     pub command: i32,
     pub index: i32,
     pub select: u16,
     pub summon: u16,
 }
+
+pub const NOTHING: i32 = -1;
 
 const fn pass() -> Choice {
     Choice { command: PASS, index: 0, select: 0, summon: 0 }

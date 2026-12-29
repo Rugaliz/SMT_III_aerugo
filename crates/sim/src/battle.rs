@@ -1934,7 +1934,8 @@ fn intro<C: EventHost>(ctx: &mut C, b: &mut Battle) {
 
 /// The point close-ups of a demon look at, if known: its bone and where it is from there.
 fn mark(demon: u16) -> Option<(&'static str, [f32; 3])> {
-    crate::mark_points::MARKS.iter().find(|m| m.0 == demon).map(|m| (m.1, m.2))
+    let close = |m: &&(u16, u8, &str, [f32; 3])| (m.0, m.1) == (demon, POINT_CLOSE_UP);
+    crate::mark_points::POINTS.iter().find(close).map(|&(.., bone, at)| (bone, at))
 }
 
 /// A unit's middle: its centre turned with it (the other way round, as the original turns it).
