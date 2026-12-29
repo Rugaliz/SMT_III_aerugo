@@ -304,6 +304,21 @@ fn end<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
     crate::field::after_event(ctx, s)
 }
 
+/// Development: the party's places are healed in a running battle; `weaken`: the enemies have one point left.
+pub fn aid<C>(s: &mut Scheduler<C>, weaken: bool) {
+    let Some(id) = s.find_by_name(PROCESS) else { return };
+    let battle = s.data_mut(id).and_then(|d| d.downcast_mut::<Battle>());
+    let Some(fight) = battle.and_then(|b| b.fight.as_mut()) else { return };
+    for (i, p) in fight.places.iter_mut().enumerate() {
+        let u = &mut p.unit;
+        if i < battle_flow::FIRST_ENEMY && u.hp > 0 {
+            (u.hp, u.mp, u.bad_status) = (u.max_hp, u.max_mp, 0);
+        } else if i >= battle_flow::FIRST_ENEMY && weaken && u.hp > 0 {
+            u.hp = 1;
+        }
+    }
+}
+
 /// One tick of the battle: the preparation, the stage, then the main phases, in the original's order.
 fn run<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<ProcessFn<C>> {
     let mut b = s.data_mut(id)?.downcast_mut::<Battle>()?.clone();

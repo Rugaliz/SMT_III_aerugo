@@ -439,6 +439,7 @@ fn main() -> Result<()> {
             captures.extend(d.shots.drain(..).map(|p| (0, p)));
             if std::mem::take(&mut d.heals) {
                 aerugo_sim::script_params::heal_party(&mut game.global);
+                aerugo_sim::battle::aid(&mut kernel.scheduler, std::mem::take(&mut d.weakens));
             }
         }
         for _ in 0..steps.ticks {

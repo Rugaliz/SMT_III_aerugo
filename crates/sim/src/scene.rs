@@ -585,6 +585,12 @@ pub(crate) fn quat_normalized(q: [f32; 4]) -> [f32; 4] {
 }
 
 /// The way a unit with rotation `q` faces.
+/// The way something turned by `q` faces (degrees).
+pub(crate) fn heading_of(q: [f32; 4]) -> f32 {
+    let f = facing(q);
+    f[0].atan2(-f[2]).to_degrees()
+}
+
 fn facing(q: [f32; 4]) -> [f32; 3] {
     let [x, y, z, w] = q;
     [2.0 * (y * w - x * z), -2.0 * (y * z + x * w), -(1.0 - 2.0 * (x * x + y * y))]
@@ -2546,8 +2552,7 @@ struct ScriptEffect {
 impl Unit {
     /// The way it faces (degrees).
     pub fn heading(&self) -> f32 {
-        let f = facing(self.place.rot);
-        f[0].atan2(-f[2]).to_degrees()
+        heading_of(self.place.rot)
     }
 
     /// The way it faces, across the ground.

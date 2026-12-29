@@ -37,6 +37,8 @@ pub struct Area {
     pub person: Option<i32>,
     /// The way a wall was last walked through.
     crossed: i32,
+    /// The way its point is turned (degrees): on stairs, the way they lead.
+    pub turn: f32,
     shape: Shape,
 }
 
@@ -50,6 +52,7 @@ impl Area {
             treasure: Some(treasure),
             person: None,
             crossed: 0,
+            turn: 0.0,
             shape: Shape::Ball(centre, radius),
         }
     }
@@ -76,6 +79,7 @@ impl Area {
             treasure: None,
             person: Some(block),
             crossed: 0,
+            turn: 0.0,
             shape: Shape::Ball(centre, radius),
         }
     }
@@ -127,6 +131,7 @@ pub fn areas(objects: &FieldObjects) -> Vec<Area> {
             treasure: None,
             person: None,
             crossed: 0,
+            turn: crate::scene::heading_of(point.rot),
             shape: make(point, a.shape),
         })
     };

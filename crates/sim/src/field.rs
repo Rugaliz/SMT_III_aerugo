@@ -103,6 +103,16 @@ const QUICK_DOOR: i32 = 0x14;
 const PIPES: i32 = 1000;
 /// The sound of a warp, and where the overview's mark is.
 const WARP_SOUND: i32 = 0x38;
+/// The sound of a pit opening, and the pit.
+const PIT_SOUND: i32 = 0x26;
+const PIT: (&str, &str) = ("charactor/e/hole", "hole");
+/// Stairs: the ticks the picture takes to fade, and its colour on those with a warp's looks.
+const STAIR_FADE: u16 = 15;
+const STAIR_WARP: u8 = 0xC0;
+/// How far a tick on a ladder takes the player.
+const LADDER_STEP: f32 = 1.95;
+/// In this field the player stands still on stairs.
+const STILL_ON_STAIRS: i32 = 0x17;
 const MARK_DIR: &str = "field/wpc";
 /// The prompt's process.
 const PROMPT_PROCESS: &str = "Prompt";
@@ -253,6 +263,8 @@ pub struct FieldState {
     pub chase_kept: Option<([u8; crate::chase::KEPT_BYTES], bool)>,
     left_at: Option<([f32; 3], [f32; 4], f32)>,
     restore_heading: Option<f32>,
+    /// The player goes on by themselves until the next area.
+    passage: Option<Passage>,
     /// The camp menu: the ticks before it opens, or that it is open; and the ticks before it can be asked for.
     camp: CampState,
     camp_wait: i32,
@@ -356,6 +368,7 @@ impl Default for FieldState {
             chase_kept: None,
             left_at: None,
             restore_heading: None,
+            passage: None,
             camp: CampState::Closed,
             camp_wait: 0,
             missing_scripts: HashSet::new(),
@@ -1477,7 +1490,29 @@ pub fn open_door<C: ScriptProcessHost>(ctx: &mut C, id: ProcessId) {
             sound(ctx, i32::from(door.sound), true);
             move_leaves(ctx, &door);
         }
-        k => log::warn!("ways of kind {k} are not ported"),
+        field_files::DOOR_RUN => {
+            let turn = ctx.field().areas.iter().find(|a| a.name == door.name).map(|a| a.turn);
+            ctx.field().passage = turn.map(Passage::Stairs);
+            let mut tint = 0;
+            if door.event == 1 {
+                sound(ctx, WARP_SOUND, true);
+                tint = STAIR_WARP;
+            }
+            ctx.fade().fade_out(tint, tint, tint, STAIR_FADE);
+        }
+        field_files::DOOR_FALL => {
+            ctx.fade().set_color(0, 0, 0);
+            place_player(ctx);
+            let at = ctx.field().walk.pos;
+            scene::add_box(ctx, "fldplayer", PIT.0, PIT.1, at, [0.0, 0.0, 0.0, 1.0]);
+            sound(ctx, PIT_SOUND, true);
+        }
+        field_files::DOOR_LADDER => {
+            let step = if door.event == 0 { -LADDER_STEP } else { LADDER_STEP };
+            ctx.field().passage = Some(Passage::Ladder(step));
+        }
+        // The other ways do nothing here.
+        _ => {}
     }
 }
 
@@ -2005,7 +2040,7 @@ fn start<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, back: bool, data: Opti
             return 1;
         };
         log::info!("field {} area {} at {}", entry.field, entry.area, entry.point);
-        (f.entry, f.restoring, f.restore_heading) = (entry, false, None);
+        (f.entry, f.restoring, f.restore_heading, f.passage) = (entry, false, None, None);
     }
     let f = ctx.field();
     f.phase = 0;
@@ -2459,10 +2494,47 @@ pub(crate) fn change_motion<C: ScriptProcessHost>(ctx: &mut C, change: MotionCha
     }
 }
 
+/// How the player goes on by themselves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Passage {
+    /// Along stairs: the way they lead (degrees).
+    Stairs(f32),
+    /// On a ladder: up or down by this much a tick.
+    Ladder(f32),
+}
+
+/// Show the player where they have walked.
+fn show_walked<C: ScriptProcessHost>(ctx: &mut C) {
+    let w = &ctx.field().walk;
+    let (pos, shown, heading) = (w.pos, w.shown(), w.heading);
+    if let Some(u) = ctx.scene().player_unit() {
+        u.shown = true;
+        u.stand(pos, heading);
+        if let Some(c) = &mut u.controlled {
+            c.pos.to(shown);
+            c.heading.to(heading);
+        }
+    }
+}
+
 /// One tick of the player.
 fn walk<C: ScriptProcessHost>(ctx: &mut C) {
     if ctx.field().overview.is_some() {
         return move_mark(ctx);
+    }
+    match ctx.field().passage {
+        Some(Passage::Stairs(way)) => {
+            let still = ctx.field().field == STILL_ON_STAIRS;
+            let change = ctx.field().walk.walk_on(way, still);
+            show_walked(ctx);
+            return change_motion(ctx, change);
+        }
+        Some(Passage::Ladder(step)) => {
+            if let Some(u) = ctx.scene().player_unit() {
+                u.place.pos[1] += step;
+            }
+        }
+        None => {}
     }
     place_player(ctx);
     let parts = ctx.scene().parts_moved();
@@ -2479,7 +2551,6 @@ fn walk<C: ScriptProcessHost>(ctx: &mut C) {
     let free = ctx.scene().following;
     let w = &mut ctx.field().walk;
     let change = w.tick_player(&input, free);
-    let (pos, shown, heading) = (w.pos, w.shown(), w.heading);
     // Floors that name an automap block uncover it.
     let blocks = w.blocks().to_vec();
     let (field, area) = (ctx.field().field, ctx.field().area);
@@ -2489,14 +2560,7 @@ fn walk<C: ScriptProcessHost>(ctx: &mut C) {
         }
         automap::walked_onto(&mut ctx.global().automap, field, area, i32::from(b));
     }
-    if let Some(u) = ctx.scene().player_unit() {
-        u.shown = true;
-        u.stand(pos, heading);
-        if let Some(c) = &mut u.controlled {
-            c.pos.to(shown);
-            c.heading.to(heading);
-        }
-    }
+    show_walked(ctx);
     change_motion(ctx, change);
 }
 

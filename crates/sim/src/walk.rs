@@ -18,6 +18,8 @@ const TILT_BACK_WAITING: f32 = 60.0 * 0.125;
 /// Running and careful speeds, units per tick.
 const SPEED: f32 = 29.0;
 const SLOW_SPEED: f32 = 20.0;
+/// How fast the player walks on up or down stairs by themselves.
+const STAIR_SPEED: f32 = 14.0;
 /// Falling per tick of movement, uphill and otherwise.
 const FALL_UPHILL: f32 = 5.0;
 const FALL: f32 = 10.0;
@@ -79,6 +81,7 @@ const STOP_TICKS: i32 = 2;
 /// The player's motions.
 mod motion {
     pub const RUN: i32 = 1;
+    pub const WALK: i32 = 4;
     pub const RIGHT: i32 = 5;
     pub const LEFT: i32 = 6;
     pub const BACK: i32 = 7;
@@ -320,6 +323,28 @@ impl Walk {
             self.pos = to;
         }
         self.shown = self.pos;
+    }
+
+    /// One tick of walking on towards `way` (degrees) by themselves, as on stairs; `still`: without the motion.
+    pub fn walk_on(&mut self, way: f32, still: bool) -> MotionChange {
+        self.old = self.pos;
+        let way = wrapped(way);
+        self.heading = wrapped(self.heading);
+        self.pos[1] += if self.rise > 0.0 { FALL_UPHILL } else { FALL };
+        let turn = turn_between(self.heading, way);
+        let speed = (180.0 - turn.abs()) * (STAIR_SPEED / 180.0);
+        let (s, c) = (-way).to_radians().sin_cos();
+        self.pos[0] -= s * speed;
+        self.pos[2] -= c * speed;
+        if let Some(mut to) = self.collision.check(&mut self.body, self.pos) {
+            to[1] += FEET;
+            self.pos = to;
+        }
+        for (s, p) in self.shown.iter_mut().zip(self.pos) {
+            *s = if (*s - p).abs() < 1.0 { p } else { *s + (p - *s) / 3.0 };
+        }
+        self.heading = towards(self.heading, turn, (turn / 6.0).abs().max(MIN_TURN), way);
+        self.change_motion(if still { motion::IDLE } else { motion::WALK })
     }
 
     /// Give the player control.
@@ -753,6 +778,20 @@ mod tests {
             turn_speed: 4.5,
             ..WalkInput::default()
         }
+    }
+
+    #[test]
+    fn stairs_are_walked_the_way_they_lead() {
+        let mut w = Walk::new(floor(), [0.0, 0.0, 0.0], 0.0, 0);
+        w.stand();
+        let y = w.pos[1];
+        assert_eq!(w.walk_on(0.0, false).map(|m| m.0), Some(motion::WALK));
+        assert_eq!((w.pos[0], w.pos[1]), (0.0, y));
+        assert!((w.pos[2] + STAIR_SPEED).abs() < 1e-3);
+        // Facing the other way, they turn on the spot first.
+        let mut w = Walk::new(floor(), [0.0, 0.0, 0.0], 180.0, 0);
+        w.walk_on(0.0, false);
+        assert!(w.pos[2].abs() < 1e-3 && (w.heading - 180.0).abs() > 29.0);
     }
 
     #[test]

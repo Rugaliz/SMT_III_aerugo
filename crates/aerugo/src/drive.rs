@@ -24,6 +24,8 @@ pub struct Drive {
     pub shots: Vec<PathBuf>,
     /// The party is to be healed.
     pub heals: bool,
+    /// The enemies are to be weakened too.
+    pub weakens: bool,
     drawn: Option<Instant>,
 }
 
@@ -60,6 +62,7 @@ impl Drive {
                 }
                 "shot" => self.shots.push(rest.into()),
                 "heal" => self.heals = true,
+                "weaken" => (self.heals, self.weakens) = (true, true),
                 "quit" => return None,
                 _ => log::error!("no such command: {line:?}"),
             }

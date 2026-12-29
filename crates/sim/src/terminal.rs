@@ -312,12 +312,13 @@ fn end<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>) -> i32 {
     ctx.field_view().show_terminal(None);
     ctx.field().facility = Facility::default();
     ctx.with_messages(|m, env| m.put_away(env.view));
+    // An event left from here has called what follows.
+    if ctx.global().flag(HELD_BACK) {
+        return 0;
+    }
     // (Leaving by itself, the next sequence is none in particular: 0.)
     if crate::sequence::next_sequence(s) > 0 || field::goes_on(ctx, s) {
         return 0;
-    }
-    if ctx.global().flag(HELD_BACK) {
-        log::warn!("flag {HELD_BACK:#x}: what follows this terminal is not ported; back to the field");
     }
     let (small, number) = ctx.global().terminal;
     field::call_terminal(ctx, s, small, number);
@@ -402,7 +403,8 @@ fn run<C: LoadHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Option<
         return None;
     }
     let hint = match w.step {
-        Step::Root => Some("TML01"),
+        // (Not before the menu answers: a scene may come first.)
+        Step::Root if w.waited >= ANSWERS_AFTER => Some("TML01"),
         Step::List => Some("TML02"),
         Step::Confirm => Some("TML03"),
         _ => None,
