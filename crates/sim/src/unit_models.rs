@@ -4,6 +4,10 @@
 const DEMON_KINDS: [i32; 2] = [1, 6];
 /// Kind of the other units.
 const EXTRA_KIND: i32 = 3;
+/// Kind of the units that belong to fields: number, bundle, folder below the characters', and prefab.
+const FIELD_KIND: i32 = 2;
+const FIELD_UNITS: [(i32, &str, &str, &str); 2] =
+    [(1, "f034", "f/hands", "hands"), (20, "fldplayer", "e/hole", "hole")];
 /// Number of demons, by kind of model.
 const DEMONS: [i32; 2] = [368, 352];
 
@@ -77,8 +81,9 @@ const EXTRAS: [(i32, &str, &str, &str); 57] = [
 
 /// A unit's model: bundle, folder and prefab.
 pub fn unit_model(kind: i32, number: i32) -> Option<(String, String, String)> {
-    if kind == EXTRA_KIND {
-        let e = EXTRAS.iter().find(|e| e.0 == number)?;
+    if kind == EXTRA_KIND || kind == FIELD_KIND {
+        let list: &[_] = if kind == FIELD_KIND { &FIELD_UNITS } else { &EXTRAS };
+        let e = list.iter().find(|e| e.0 == number)?;
         return Some((e.1.into(), format!("charactor/{}", e.2), e.3.into()));
     }
     let kind = DEMON_KINDS.iter().position(|&k| k == kind)?;

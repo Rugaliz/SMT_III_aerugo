@@ -29,6 +29,18 @@ pub(crate) const FRAMES_IN_FLIGHT: usize = 2;
 #[derive(Clone, Copy, Debug)]
 pub struct TextureId(pub usize);
 
+/// How a quad meets what is on the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Blend {
+    /// Laid over it, by its opacity.
+    #[default]
+    Over,
+    /// Added to it, by its opacity.
+    Add,
+    /// The screen is multiplied by it.
+    Multiply,
+}
+
 /// One textured quad. Corners are in Vulkan NDC (x right, y down, -1..1), in triangle-strip order:
 /// `pos[0]`, `pos[1]`, `pos[2]` form the first triangle and `pos[1]`, `pos[2]`, `pos[3]` the second.
 #[derive(Clone, Copy, Debug)]
@@ -38,8 +50,7 @@ pub struct Sprite {
     pub uv: [[f32; 2]; 4],
     /// Multiplies the texture sample.
     pub color: [f32; 4],
-    /// Add to what is on the screen instead of blending over it.
-    pub additive: bool,
+    pub blend: Blend,
     /// Brightness, and contrast (0: as it is).
     pub levels: [f32; 2],
 }
@@ -54,7 +65,7 @@ impl Sprite {
             pos: [[x0, y0], [x1, y0], [x0, y1], [x1, y1]],
             uv: [[u0, v0], [u1, v0], [u0, v1], [u1, v1]],
             color,
-            additive: false,
+            blend: Blend::Over,
             levels: [1.0, 0.0],
         }
     }
@@ -115,7 +126,7 @@ pub struct Gfx {
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     /// Sprites: blended, added.
-    pipelines: [vk::Pipeline; 2],
+    pipelines: [vk::Pipeline; 3],
     sampler: vk::Sampler,
     desc_pool: vk::DescriptorPool,
     textures: Vec<GpuTexture>,
@@ -359,7 +370,7 @@ impl Gfx {
             allocator: ManuallyDrop::new(allocator),
             set_layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 2],
+            pipelines: [vk::Pipeline::null(); 3],
             sampler: vk::Sampler::null(),
             desc_pool: vk::DescriptorPool::null(),
             textures: vec![],
@@ -544,12 +555,17 @@ impl Gfx {
                 .line_width(1.0);
             let ms = vk::PipelineMultisampleStateCreateInfo::default()
                 .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            for (i, dst) in
-                [vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendFactor::ONE].into_iter().enumerate()
-            {
+            for blend in [Blend::Over, Blend::Add, Blend::Multiply] {
+                use vk::BlendFactor as F;
+                let (src, dst) = match blend {
+                    Blend::Over => (F::SRC_ALPHA, F::ONE_MINUS_SRC_ALPHA),
+                    Blend::Add => (F::SRC_ALPHA, F::ONE),
+                    Blend::Multiply => (F::ZERO, F::SRC_COLOR),
+                };
+                let i = blend as usize;
                 let blend = [vk::PipelineColorBlendAttachmentState::default()
                     .blend_enable(true)
-                    .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                    .src_color_blend_factor(src)
                     .dst_color_blend_factor(dst)
                     .color_blend_op(vk::BlendOp::ADD)
                     .src_alpha_blend_factor(vk::BlendFactor::SRC_ALPHA)
@@ -990,7 +1006,7 @@ impl Gfx {
                         continue;
                     }
                 };
-                let pipeline = self.pipelines[usize::from(s.additive)];
+                let pipeline = self.pipelines[s.blend as usize];
                 if bound != Some(pipeline) {
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
                     bound = Some(pipeline);

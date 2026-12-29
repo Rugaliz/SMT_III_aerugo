@@ -97,6 +97,8 @@ const MASKED_SHADER: &str = "Atlus/AtlusMat_UI_MASK";
 const OWN_COLOR_SHADER: &str = "Atlus/AtlusMat_UI2";
 const OWN_COLOR_BASE: f32 = 0.5;
 /// Blend factors of materials.
+const BLEND_ZERO: i32 = 0;
+const BLEND_SRC_COLOR: i32 = 3;
 const BLEND_ONE: i32 = 1;
 const BLEND_SRC_ALPHA: i32 = 5;
 const BLEND_ONE_MINUS_SRC_ALPHA: i32 = 10;
@@ -665,6 +667,7 @@ impl<'a> Loader<'a> {
             match (float("_SrcBlend")? as i32, float("_DstBlend")? as i32) {
                 (BLEND_SRC_ALPHA, BLEND_ONE) => out.additive = true,
                 (BLEND_SRC_ALPHA, BLEND_ONE_MINUS_SRC_ALPHA) => {}
+                (BLEND_ZERO, BLEND_SRC_COLOR) => out.multiplied = true,
                 (s, d) => log::warn!("image material {name}: blend {s}, {d} is not drawn yet"),
             }
             Ok(())

@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use aerugo_gfx::{DrawItem, Gfx, Sprite, TextureId};
+use aerugo_gfx::{Blend, DrawItem, Gfx, Sprite, TextureId};
 use aerugo_ui::material::{BRIGHTNESS_LEVELS, CONTRAST_LEVELS, DEFAULT_LEVEL};
 use aerugo_ui::{Canvas, Color, Color32, ImageMaterial, Levels, TextureRef, UiDraw, UiQuad, UiTree};
 use anyhow::Result;
@@ -143,7 +143,11 @@ impl UiRenderer {
                     let m = &q.material;
                     [r * m.color_scale, g * m.color_scale, b * m.color_scale, a * m.alpha_scale]
                 },
-                additive: q.material.additive,
+                blend: match &q.material {
+                    m if m.multiplied => Blend::Multiply,
+                    m if m.additive => Blend::Add,
+                    _ => Blend::Over,
+                },
                 levels: levels(&q.material),
             }));
         };

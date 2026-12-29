@@ -348,7 +348,12 @@ enum Object {
     Part(usize),
     /// A ball magatsuhi trails are strung between.
     Ball(usize),
+    /// Where the player stands.
+    PlayerPlace,
 }
+
+/// The name of the point that is wherever the player stands.
+const PLAYER_PLACE: &str = "ppos01";
 
 /// A value moving to a target over some ticks.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1654,11 +1659,14 @@ impl SceneState {
 
     /// Put a unit at a point.
     pub fn place_unit(&mut self, unit: i32, point: i32) {
-        let Some(&Object::Point(p)) = self.object(point) else {
-            log::warn!("unit placement: {point} is not a point");
-            return;
+        let place = match self.object(point) {
+            Some(&Object::Point(p)) => self.objects.points[p].clone(),
+            Some(Object::PlayerPlace) => match self.player_unit() {
+                Some(u) => u.place.clone(),
+                None => return log::warn!("unit placement: there is no player to stand at"),
+            },
+            _ => return log::warn!("unit placement: {point} is not a point"),
         };
-        let place = self.objects.points[p].clone();
         if let Some(u) = self.unit_mut(unit) {
             // Units stand turned half around from their points.
             let rot = quat_mul(quat_y(std::f32::consts::PI), place.rot);
@@ -3063,6 +3071,7 @@ pub fn place_area<C: SceneHost + ?Sized>(ctx: &mut C, objects: FieldObjects, fie
     for (i, n) in objects.collision_names.iter().enumerate() {
         scene.add_object(n, Object::Part(i));
     }
+    scene.add_object(PLAYER_PLACE, Object::PlayerPlace);
     scene.cameras = objects.cameras.clone();
     scene.part_moves = vec![None; objects.collision_names.len()];
     scene.parts.clear();

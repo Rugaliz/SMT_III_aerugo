@@ -171,6 +171,8 @@ pub struct ImageMaterial {
     pub alpha_scale: f32,
     /// Add to the screen instead of blending over it.
     pub additive: bool,
+    /// Multiply the screen by the image instead (its opacity does not count).
+    pub multiplied: bool,
     /// The image's own color (and what fades it) does not count.
     pub plain: bool,
     /// Which brightness and contrast it is drawn with.
@@ -192,7 +194,14 @@ pub enum Levels {
 impl Default for ImageMaterial {
     /// Images without a material of their own.
     fn default() -> Self {
-        Self { color_scale: 1.0, alpha_scale: 1.0, additive: false, plain: false, levels: Levels::Screen }
+        Self {
+            color_scale: 1.0,
+            alpha_scale: 1.0,
+            additive: false,
+            multiplied: false,
+            plain: false,
+            levels: Levels::Screen,
+        }
     }
 }
 
