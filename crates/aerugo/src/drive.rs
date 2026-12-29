@@ -26,6 +26,8 @@ pub struct Drive {
     pub heals: bool,
     /// The enemies are to be weakened too.
     pub weakens: bool,
+    /// The spells to be in effect in the field (bits).
+    pub spells: Option<u32>,
     drawn: Option<Instant>,
 }
 
@@ -63,6 +65,7 @@ impl Drive {
                 "shot" => self.shots.push(rest.into()),
                 "heal" => self.heals = true,
                 "weaken" => (self.heals, self.weakens) = (true, true),
+                "spells" => self.spells = rest.parse().ok(),
                 "quit" => return None,
                 _ => log::error!("no such command: {line:?}"),
             }

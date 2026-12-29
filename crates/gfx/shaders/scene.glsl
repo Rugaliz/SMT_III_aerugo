@@ -28,4 +28,5 @@ layout(set = 0, binding = 0, std140) uniform Surface {
     vec4 ripple;        // how far it ripples sideways, and where the wave is
     mat4 second_view_proj;
     vec4 second;        // the second shadow's strength
+    vec4 clear;         // where fog clears around, and its radius (0: nowhere)
 } s;

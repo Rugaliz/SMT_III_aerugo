@@ -214,6 +214,8 @@ pub struct Place {
     pub camera_mode: u8,
     /// Name of the place in the field.
     pub name: i32,
+    /// It is a dark place.
+    pub dark: bool,
 }
 
 impl Place {
@@ -228,6 +230,7 @@ impl Place {
             camera: d[52],
             camera_mode: d[61],
             name: i32_at(d, 53),
+            dark: d[66] != 0,
         }
     }
 
@@ -241,7 +244,7 @@ impl Place {
         for (i, v) in self.pos.into_iter().chain([1.0]).chain(self.rot).enumerate() {
             put(d, 20 + 4 * i, &v.to_le_bytes());
         }
-        (d[52], d[61]) = (self.camera, self.camera_mode);
+        (d[52], d[61], d[66]) = (self.camera, self.camera_mode, self.dark.into());
     }
 }
 
@@ -1002,9 +1005,10 @@ mod tests {
         d[a + 24..a + 28].copy_from_slice(&2.5f32.to_le_bytes());
         d[a + 53] = 7;
         d[a + 61] = 3;
+        d[a + 66] = 1;
         let f = SaveFile::parse(&d).unwrap();
         assert_eq!(f.suspended().unwrap().header.play_time, 9);
         let p = &f.suspended_at;
-        assert_eq!((p.field, p.area, p.pos[1], p.name, p.camera_mode), (11, 1, 2.5, 7, 3));
+        assert_eq!((p.field, p.area, p.pos[1], p.name, p.camera_mode, p.dark), (11, 1, 2.5, 7, 3, true));
     }
 }

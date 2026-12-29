@@ -122,6 +122,8 @@ pub struct MapShown {
     pub marks: Vec<(usize, usize, u32)>,
     /// The player on this floor: where, and the ways they and the camera face.
     pub player: Option<([f32; 2], f32, f32)>,
+    /// All but what is around the player is covered.
+    pub dark: bool,
     /// It can be moved north, south, west and east.
     pub ways: [bool; 4],
     /// There are floors above and below.
@@ -142,6 +144,7 @@ pub struct MapScreen {
     help: [String; 2],
     /// Where the player is, on which floor, and which ways they and the camera face.
     player: ([f32; 2], f32, f32),
+    dark: bool,
     home: ([i32; 2], i32),
     middle: [i32; 2],
     floor: i32,
@@ -162,6 +165,8 @@ pub struct Whereabouts {
     pub pos: [f32; 2],
     pub heading: f32,
     pub camera: f32,
+    /// The place is dark.
+    pub dark: bool,
 }
 
 fn whole_steps(v: f32) -> i32 {
@@ -183,6 +188,7 @@ impl MapScreen {
             title,
             help,
             player: (pos, at.heading, at.camera),
+            dark: at.dark,
             home: (home, floor),
             middle: home,
             floor,
@@ -254,6 +260,7 @@ impl MapScreen {
             self.field == field && a == area && hidden[usize::from(changed)].contains(&b)
         };
         let mut s = MapShown {
+            dark: self.dark,
             field: self.field,
             part: self.part,
             middle: self.middle,
@@ -396,7 +403,15 @@ mod tests {
         };
         let areas =
             vec![MapArea { pos: [100.0, 200.0], blocks: floors.iter().enumerate().map(block).collect() }];
-        let at = Whereabouts { field: 15, area: 1, block: 1, pos: [10.0, -20.0], heading: 90.0, camera: 0.0 };
+        let at = Whereabouts {
+            field: 15,
+            area: 1,
+            block: 1,
+            pos: [10.0, -20.0],
+            heading: 90.0,
+            camera: 0.0,
+            dark: false,
+        };
         let mut map = AutoMap::default();
         for b in 0..floors.len() {
             map.set(15, 1, b as i32 + 1, true);

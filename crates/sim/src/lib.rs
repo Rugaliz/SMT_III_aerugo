@@ -51,6 +51,7 @@ pub mod fade;
 pub mod field;
 pub mod field_effects;
 pub mod field_files;
+pub mod field_fog;
 pub mod field_music;
 pub mod flash;
 pub mod fountain;

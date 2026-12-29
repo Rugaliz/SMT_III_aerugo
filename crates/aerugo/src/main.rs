@@ -437,6 +437,9 @@ fn main() -> Result<()> {
                 None => break 'main,
             }
             captures.extend(d.shots.drain(..).map(|p| (0, p)));
+            if let Some(s) = d.spells.take() {
+                game.global.spells = s;
+            }
             if std::mem::take(&mut d.heals) {
                 aerugo_sim::script_params::heal_party(&mut game.global);
                 aerugo_sim::battle::aid(&mut kernel.scheduler, std::mem::take(&mut d.weakens));

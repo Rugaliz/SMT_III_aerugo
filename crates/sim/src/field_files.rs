@@ -49,7 +49,7 @@ pub struct Door {
     /// The names of its leaves, parts of the field.
     pub leaf_names: [String; 2],
     pub leads_to: u8,
-    /// Damage zone.
+    /// A dark place (not 0).
     pub zone: u8,
     /// Field (0: the same one) and area.
     pub field: i16,

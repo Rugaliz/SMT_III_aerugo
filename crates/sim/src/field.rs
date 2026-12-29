@@ -7,6 +7,7 @@ use crate::automap;
 use crate::battle;
 use crate::blocks;
 use crate::camp;
+use crate::camp_rules::{self, SPELL_LIGHTOMA};
 use crate::cathedral;
 use crate::collision::Collision;
 use crate::demon_search::{self, Search};
@@ -18,6 +19,7 @@ use crate::field_files::{
     self, DOOR_AFTER_EVENT, Door, LEADS_TO_EVENT, LEADS_TO_FACILITY, LEADS_TO_FIELD, LEADS_TO_LIFT, Lift,
     Look, LookExtra, LookPack, LookView, MESSAGE_LINES, Sky,
 };
+use crate::field_fog;
 use crate::field_music::{self, Special};
 use crate::fountain;
 use crate::global::{MOON_MOVES, MOON_SHOWN};
@@ -207,6 +209,9 @@ pub struct FieldState {
     skies: Vec<Sky>,
     /// The sky index in use.
     sky: i32,
+    /// The last door led to a dark place, and the sky Lightoma has put up (0: none).
+    pub dark: bool,
+    lit_sky: i32,
     /// Sky changes may be gradual.
     gradual_sky: bool,
     script: Option<Rc<Script>>,
@@ -332,6 +337,8 @@ impl Default for FieldState {
             start_script: String::new(),
             skies: Vec::new(),
             sky: 0,
+            dark: false,
+            lit_sky: 0,
             gradual_sky: false,
             script: None,
             scripts: Vec::new(),
@@ -596,7 +603,10 @@ fn go_through<C: ScriptProcessHost>(
     automap::door_uncovers(&mut ctx.global().automap, here, area, i32::from(block));
     match door.leads_to {
         LEADS_TO_FIELD => {}
-        LEADS_TO_LIFT => return enter_lift(ctx, s, door),
+        LEADS_TO_LIFT => {
+            ctx.field().dark = false;
+            return enter_lift(ctx, s, door);
+        }
         LEADS_TO_EVENT => return start_event(ctx, s, door, field),
         LEADS_TO_FACILITY => return enter_facility(ctx, s, door),
         k => return log::warn!("doors leading to {k} are not ported"),
@@ -611,6 +621,7 @@ fn go_through<C: ScriptProcessHost>(
         ctx.field().music = i32::from(door.music);
     }
     let f = ctx.field();
+    f.dark = door.zone != 0;
     f.walk.lens = door.camera_lens.into();
     if door.after_flag != 0 {
         f.after = After {
@@ -976,6 +987,7 @@ pub fn call_place<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, at: &Place) {
     let f = ctx.field();
     let (loaded, search, look_record, talk) = (f.loaded, f.search, f.look_record, f.talk.entering());
     *f = FieldState { loaded, search, look_record, talk, ..FieldState::default() };
+    ctx.field().dark = at.dark;
     if at.music != 0 {
         ctx.field().music = at.music;
     }
@@ -2102,6 +2114,7 @@ fn map_button<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>) -> bool {
                 pos: [f.walk.pos[0], f.walk.pos[2]],
                 heading: f.walk.heading,
                 camera: f.walk.camera(),
+                dark: f.dark && f.lit_sky == 0,
             };
             match map_screen::open(ctx, at) {
                 Some(m) => ctx.field().map = MapState::Open(Box::new(m)),
@@ -2224,9 +2237,12 @@ fn camp_holds<C: ScriptProcessHost>(ctx: &mut C) -> bool {
 
 /// A spell cast from the menu: its wearing off is no longer to be told.
 pub fn spell_cast<C: ScriptProcessHost>(ctx: &mut C, skill: u16) {
-    if let Some(bit) = crate::camp_rules::spell(skill) {
+    if let Some(bit) = camp_rules::spell(skill) {
         // The field's flags go the other way round.
         ctx.field().spells_ended &= !(8 / bit);
+        if bit == SPELL_LIGHTOMA {
+            sound(ctx, LIGHT_SOUND, true);
+        }
     }
 }
 
@@ -2251,6 +2267,7 @@ pub fn suspend<C: EventHost>(ctx: &mut C) -> bool {
         camera,
         camera_mode: f.entry.camera_mode,
         name: place.map_or(0, i32::from),
+        dark: f.dark,
     };
     hunter::keep(ctx);
     ctx.suspend_game(place)
@@ -2757,6 +2774,17 @@ fn enter<C: EventHost>(ctx: &mut C) {
     ctx.scene().overview = overview;
     ctx.scene().glow_power = treasure::GLOW_FIELDS.contains(&field).then_some(treasure::GLOW_POWER);
     set_sky(ctx, sky, 0);
+    ctx.field().lit_sky = 0;
+    if ctx.field().dark {
+        // The player casts no shadow in the dark.
+        if let Some(u) = ctx.scene().player_unit() {
+            u.casts = scene::Casts::Nothing;
+        }
+        if ctx.global().spells & SPELL_LIGHTOMA != 0 {
+            put_up_light(ctx, 0);
+        }
+    }
+    show_dark(ctx);
     let doors = load_doors(ctx, field);
     let looks = file(ctx, field, &format!("{k}.inf")).map(|d| {
         let (views, extras) = field_files::parse_views(&d)?;
@@ -2856,6 +2884,46 @@ impl FieldState {
     pub fn gradual_sky(&self) -> bool {
         self.gradual_sky
     }
+}
+
+/// The sound of Lightoma beginning, and ending.
+const LIGHT_SOUND: i32 = 0x29;
+const LIGHT_ENDS_SOUND: i32 = 0x2A;
+/// The ticks the sky takes to change with it.
+const LIGHT_TICKS: i32 = 0x14;
+
+/// Lightoma's sky for this area.
+fn put_up_light<C: ScriptProcessHost>(ctx: &mut C, ticks: i32) {
+    let f = ctx.field();
+    let (own, lit) = (f.sky, field_fog::lit_sky(f.field, f.area));
+    f.lit_sky = lit;
+    set_sky(ctx, lit, ticks);
+    ctx.field().sky = own;
+}
+
+/// One tick of a dark place: its sky as Lightoma comes and goes.
+fn light_dark<C: ScriptProcessHost>(ctx: &mut C) {
+    let lightoma = ctx.global().spells & SPELL_LIGHTOMA != 0;
+    let (dark, lit) = (ctx.field().dark, ctx.field().lit_sky != 0);
+    if lit && !(dark && lightoma) {
+        ctx.field().lit_sky = 0;
+        let own = ctx.field().sky;
+        set_sky(ctx, own, if dark { LIGHT_TICKS } else { 0 });
+        if dark {
+            sound(ctx, LIGHT_ENDS_SOUND, true);
+        }
+    } else if !lit && dark && lightoma {
+        put_up_light(ctx, LIGHT_TICKS);
+    }
+    show_dark(ctx);
+}
+
+/// What the scene draws of it.
+fn show_dark<C: ScriptProcessHost>(ctx: &mut C) {
+    let lightoma = ctx.global().spells & SPELL_LIGHTOMA != 0;
+    let dark = ctx.field().dark && ctx.field().lit_sky == 0;
+    let scene = ctx.scene();
+    (scene.dark, scene.lightoma) = (dark, lightoma);
 }
 
 /// Use sky `index` of the field, changing over `ticks` (0 and 1 mean at once and the usual time).
@@ -3416,6 +3484,7 @@ fn draw_sky<C: ScriptProcessHost>(ctx: &mut C, _: &mut Scheduler<C>, _: ProcessI
     if f.camp == CampState::Open || matches!(f.map, MapState::Open(_)) {
         return None;
     }
+    light_dark(ctx);
     // (Encounters, which stop it, are not ported.)
     let picture = picture_darkens(ctx);
     ctx.scene().draw_sky(picture);

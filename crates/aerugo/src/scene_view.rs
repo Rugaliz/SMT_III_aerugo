@@ -16,6 +16,7 @@ use aerugo_scene::math::{Mat4, quat_conj, quat_euler, quat_mul, quat_nlerp, quat
 use aerugo_scene::model::TextureRef;
 use aerugo_scene::{Material, Model, ModelInstance};
 use aerugo_sim::GAME_TICK_HZ;
+use aerugo_sim::field_fog::On;
 use aerugo_sim::particles::{Picture, SpriteFrame};
 use aerugo_sim::scene::{self, Casts, FieldModel, SceneState, SceneView, Shadow, Unit};
 use aerugo_sim::sky::{self, FilterColors};
@@ -118,6 +119,8 @@ struct Builder<'a> {
     /// For surfaces drawn flat over the others (the overview's).
     over: Option<Mat4>,
     camera: [f32; 3],
+    /// Where the player stands.
+    player: [f32; 3],
     /// The camera's rotation as drawn, and its field of view (radians).
     camera_rot: [f32; 4],
     fovy: f32,
@@ -137,8 +140,8 @@ struct Lighting {
     ambient: [f32; 3],
     ramp: f32,
     start: f32,
-    /// Black fog counts as nearly black.
-    field: bool,
+    /// What it lies on, for the fog: on scenery, black fog counts as nearly black.
+    on: On,
     /// Lights an effect's model: other rules, no fog, no shadow.
     effect: bool,
 }
@@ -396,6 +399,9 @@ impl SceneScreen {
                 log::warn!("the scene's surroundings: {e:#}");
             }
         }
+        let player = scene.units.iter().find(|u| Some(u.id) == scene.player);
+        let player =
+            player.map_or([0.0; 3], |u| place(u.controlled.map_or(u.place.pos, |c| c.place(alpha).0)));
         let mut b = Builder {
             frame,
             order: Vec::new(),
@@ -403,6 +409,7 @@ impl SceneScreen {
             view_proj,
             over,
             camera: pos,
+            player,
             camera_rot,
             fovy,
             shadow,
@@ -416,7 +423,7 @@ impl SceneScreen {
             && let Some(mut f) = self.field.take()
         {
             let color = light.map(|v| v * scene::field_light(scene.event).0);
-            let l = Lighting { color, dir, ambient, ramp: 0.0, start: 0.0, field: true, effect: false };
+            let l = Lighting { color, dir, ambient, ramp: 0.0, start: 0.0, on: On::Scenery, effect: false };
             move_parts(&mut f, scene, alpha);
             self.add_model(gfx, &mut b, &mut f, l, UnitLook::default(), None);
             self.field = Some(f);
@@ -450,7 +457,7 @@ impl SceneScreen {
                     ambient: o.ambient.map(|v| v * t.ambient),
                     ramp: t.ramp + o.ramp,
                     start: t.start + o.start,
-                    field: false,
+                    on: if scene.chests.contains(&u.id) { On::Chest } else { On::Character },
                     effect: false,
                 };
                 if let Some(o) = u.light {
@@ -471,8 +478,15 @@ impl SceneScreen {
         let sun = scene.effect_models.iter().find_map(|e| self.effect_models.get(&e.key)?.as_ref()?.sun());
         for e in &scene.effect_models {
             let Some(Some(mut m)) = self.effect_models.remove(&e.key) else { continue };
-            let l =
-                Lighting { color: light, dir, ambient, ramp: 0.0, start: 0.0, field: false, effect: true };
+            let l = Lighting {
+                color: light,
+                dir,
+                ambient,
+                ramp: 0.0,
+                start: 0.0,
+                on: On::Character,
+                effect: true,
+            };
             let [r, g, blue, a] = e.color.to_le_bytes().map(|c| f32::from(c) / BYTE_ONE);
             let a = Some(a).filter(|&a| a < 1.0);
             let tint = Some([r, g, blue]).filter(|&t| t != [1.0; 3]);
@@ -610,7 +624,7 @@ impl SceneScreen {
                 dst: float("_DstBlend", 0.0) as i32,
                 op: float("_BlendOp", 0.0) as i32,
                 depth_write: float("_ZWrite", 1.0) != 0.0,
-                shadowed: light.field && b.shadow.is_some(),
+                shadowed: light.on == On::Scenery && b.shadow.is_some(),
             };
             let mut queue = material.queue;
             if light.effect && queue / 1000 == BLENDED_QUEUE / 1000 {
@@ -675,11 +689,13 @@ impl SceneScreen {
                 params,
                 state,
                 textures: [main, self.toon, ramp],
-                caster: (!light.field && !light.effect && look.casts != Casts::Nothing).then_some(Caster {
-                    see_through: material.see_through,
-                    front_only: material.cut_out,
-                    second: look.casts == Casts::Second,
-                }),
+                caster: (light.on != On::Scenery && !light.effect && look.casts != Casts::Nothing).then_some(
+                    Caster {
+                        see_through: material.see_through,
+                        front_only: material.cut_out,
+                        second: look.casts == Casts::Second,
+                    },
+                ),
             });
         }
         self.add_particles(gfx, b, m, &world);
@@ -1114,15 +1130,28 @@ fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
     let scene = b.scene;
     let dir = light.dir;
     let mut fog_color = scene.fog_color.now.map(|v| v * 255.0 / BYTE_ONE);
-    if light.field && fog_color == [0.0; 3] {
+    if light.on == On::Scenery && fog_color == [0.0; 3] {
         fog_color = [0.01; 3];
     }
-    if light.field {
+    if light.on == On::Scenery {
         fog_color = fog_color.map(|v| v * scene::field_light(scene.event).1);
     }
     let [_, fog_min, fog_near, _] = scene.fog.now;
     let no_fog = if light.effect { 1.0 } else { f("_Use_FogOff", 0.0) };
-    let fog = [0.0, fog_near.max(FOG_NEAR_LIMIT) / 10.0, (256.0 - fog_min) / BYTE_ONE, no_fog];
+    let thick = (256.0 - fog_min) / BYTE_ONE;
+    let mut lit = light.color;
+    let (mut near, mut strength, mut clear) = (fog_near.max(FOG_NEAR_LIMIT), thick, [0.0; 4]);
+    // A field's areas have rules of their own.
+    if let Some(place) = scene.fog_place().filter(|_| !light.effect) {
+        let own = place.fog(light.on, fog_near, thick, fog_color);
+        (near, strength, fog_color) = (own.near, own.thick, own.color);
+        if let Some(v) = own.light {
+            lit = [v; 3];
+        }
+        let [x, y, z] = b.player;
+        clear = [x, if light.on == On::Scenery { y } else { y + 1.0 }, z, own.clear];
+    }
+    let fog = [0.0, near / 10.0, strength, no_fog];
     let main = color("_MainColor", [0.5, 0.5, 0.5, 0.0]);
     let st = m.textures.get("_MainTex").map_or([1.0, 1.0, 0.0, 0.0], |t| t.1);
     SurfaceParams {
@@ -1134,8 +1163,9 @@ fn params(m: &Material, light: Lighting, b: &Builder) -> SurfaceParams {
         } else {
             [dir[0], -dir[1], dir[2], 0.0]
         },
-        light_color: vec4(light.color, 1.0),
+        light_color: vec4(lit, 1.0),
         ambient: vec4(light.ambient, 1.0),
+        clear,
         ambient_light: color("_AmbientLight", [0.5, 0.5, 0.5, 1.0]),
         ex_light: color("_ExLightColor", [1.0; 4]),
         main_color: [main[0], main[1], main[2], f("_mDirect", 0.0)],

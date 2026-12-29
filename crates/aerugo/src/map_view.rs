@@ -190,11 +190,16 @@ impl TitleScreens {
 
         let me = self.below(root, "autmmark_selfveiw");
         let [this, sight] = ["self", "view"].map(|n| self.below(me, n));
+        let cover = self.below(me, "darkzone");
         for n in [this, sight] {
             self.turn_on(n, s.player.is_some());
         }
+        self.turn_on(cover, s.dark && s.player.is_some());
         if let Some((p, heading, camera)) = s.player {
             let [x, y] = view.at(p.map(|v| -v / FIELD_UNITS));
+            if let Some(n) = cover {
+                self.ui.set_local_position(n, [x, y, 0.0]);
+            }
             for (n, turn) in [(this, (heading + 180.0) % 360.0), (sight, -((camera + 180.0) % 360.0))] {
                 if let Some(n) = n {
                     self.ui.set_local_position(n, [x, y, 0.0]);

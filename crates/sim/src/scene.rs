@@ -881,6 +881,9 @@ pub struct SceneState {
     pub event: i32,
     /// The field and area whose scene it is.
     pub place: Option<(i32, i32)>,
+    /// The field is dark (and not lit), and Lightoma is in effect.
+    pub dark: bool,
+    pub lightoma: bool,
     /// The shadows of a battle: the party's and the enemies'.
     pub battle_shadows: Option<[Shadow; 2]>,
     pub(crate) packs: HashMap<i32, (EventPack, Vec<ListEntry>)>,
@@ -899,6 +902,8 @@ pub struct SceneState {
     pub overview: bool,
     /// The alpha power the treasure boxes' glows are drawn with (the materials' own when none).
     pub glow_power: Option<f32>,
+    /// The units that are treasure boxes.
+    pub chests: Vec<i32>,
     /// The area's script started last.
     pub script: String,
     /// Depth of field and bloom in an area.
@@ -1942,6 +1947,12 @@ impl SceneState {
     }
 
     /// Begin the scene of an area of a field.
+    /// Where the scene is as its fog goes: a field's area.
+    pub fn fog_place(&self) -> Option<crate::field_fog::Place> {
+        let (field, area) = self.place.filter(|_| self.event == 0)?;
+        Some(crate::field_fog::Place { field, area, dark: self.dark, lightoma: self.lightoma })
+    }
+
     pub fn begin_area(&mut self, place: (i32, i32)) {
         self.begin(0);
         (self.place, self.bloom, self.map) = (Some(place), area_bloom(place), (place.0, place.1 - 1));

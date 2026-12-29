@@ -1008,8 +1008,7 @@ impl Camp {
             let name = unit_name(ctx, &u);
             self.set(ctx, V_NAME, name);
         }
-        if skill == rules::LIGHTOMA && ctx.global().spells & 8 == 0 {
-            log::warn!("dark places are not ported: Lightoma can't be used");
+        if skill == rules::LIGHTOMA && ctx.global().spells & rules::SPELL_LIGHTOMA == 0 && !ctx.field().dark {
             self.say(ctx, M_NOT_HERE);
             return true;
         }

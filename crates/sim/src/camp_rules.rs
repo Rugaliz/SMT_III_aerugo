@@ -258,6 +258,9 @@ pub fn spell(skill: u16) -> Option<u32> {
     (ESTOMA..=LIGHTOMA).contains(&skill).then(|| 1 << (skill - ESTOMA))
 }
 
+/// The bit of Lightoma.
+pub const SPELL_LIGHTOMA: u32 = 8;
+
 /// Whether a skill would do nothing for `targets`.
 pub fn useless(g: &GlobalWork, skill: u16, targets: &[usize]) -> bool {
     if let Some(bit) = spell(skill) {

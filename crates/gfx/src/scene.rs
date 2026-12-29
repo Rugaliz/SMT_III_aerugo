@@ -58,6 +58,8 @@ pub struct SurfaceParams {
     pub second_view_proj: [[f32; 4]; 4],
     /// The second shadow's strength.
     pub second: [f32; 4],
+    /// A place around which fog clears, and its radius (0: none).
+    pub clear: [f32; 4],
 }
 
 /// How a surface is rasterized and blended. Blend factors and the operation use the assets' numbers.

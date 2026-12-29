@@ -122,6 +122,7 @@ pub fn place_boxes<C: FieldHost + SceneHost + GlobalHost>(
         }
         let model = MODELS.get(usize::try_from(b.kind).unwrap_or(0)).copied().unwrap_or(MODELS[0]);
         let unit = scene::add_box(ctx, MODEL_BUNDLE, MODEL_DIR, model, pos, point.rot);
+        ctx.scene().chests.push(unit);
         let taken = ctx.global().treasure_taken(*number);
         let phase = if taken {
             ctx.scene_view().1.set_motion_parameter(unit, OPENING);

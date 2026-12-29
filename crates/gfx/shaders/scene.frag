@@ -32,7 +32,9 @@ vec3 contrast(vec3 c, float k) {
 // Fog: towards the fog color, or towards the color itself for a black one; the product of both in mode 4.
 vec3 fogged(vec3 c) {
     vec3 target = s.fog_color.r + s.fog_color.g + s.fog_color.b == 0.0 ? c : s.fog_color.rgb;
-    vec3 f = mix(c, target, v_fog);
+    float away = distance(s.clear.xyz, v_pos);
+    float fog = s.clear.w != 0.0 && away <= s.clear.w ? v_fog * away / s.clear.w : v_fog;
+    vec3 f = mix(c, target, fog);
     if (s.mode.w == 4.0) f = clamp(f * c, 0.0, 1.0);
     return s.fog.w == 0.0 ? f : c;
 }
