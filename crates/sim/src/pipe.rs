@@ -142,6 +142,12 @@ pub struct Tube {
 }
 
 impl Tube {
+    /// A bare axis (for tests).
+    #[cfg(test)]
+    pub(crate) fn along(axis: Vec<([f32; 3], [f32; 3])>) -> Self {
+        Self { axis, ..Self::default() }
+    }
+
     pub fn parse(d: &[u8]) -> Result<Self> {
         let int = |at: usize| -> Result<i32> {
             let b = d.get(at..at + 4);
@@ -387,8 +393,12 @@ pub enum Show {
     Strike(i32, V2),
     /// The hero's motion.
     Motion(i32),
-    /// So much magatsuhi was won there (`true`: by a red one).
-    Won(i32, V2, bool),
+    /// So much magatsuhi was won, by a red one or not, after so many red ones.
+    Won {
+        value: i32,
+        red: bool,
+        reds: i32,
+    },
 }
 
 /// A piece of the tube that stands: which, and where it begins.
@@ -413,7 +423,7 @@ pub struct Flight {
     pub standing: Vec<Standing>,
     next_piece: usize,
     next_offset: i32,
-    /// How the hero leans (degrees): up or down, and aside.
+    /// How the hero leans (degrees): up or down, and aside. (Reckoned, but his motion hides it.)
     pub lean: V2,
     strikes: i32,
     pub magatsuhi: i32,
@@ -902,14 +912,14 @@ impl Flight {
                 MAGATSUHI | MUCH if o.marks & WON == 0 => {
                     let n = if o.id == MUCH { 100 } else { 5 };
                     self.magatsuhi += n;
-                    self.show.push(Show::Won(n, o.drift, false));
+                    self.show.push(Show::Won { value: n, red: false, reds: self.reds });
                     won = WON;
                 }
                 RED if o.marks & WON_RED == 0 && o.action == RED_COMES && o.count == 0 => {
                     let n = if self.reds < 7 { 100 << self.reds } else { 9999 };
+                    self.show.push(Show::Won { value: n, red: true, reds: self.reds });
                     self.reds += i32::from(self.reds < 7);
                     self.magatsuhi += n;
-                    self.show.push(Show::Won(n, o.drift, true));
                     won = WON_RED;
                 }
                 BOX if o.marks & WON_BOX == 0 => {

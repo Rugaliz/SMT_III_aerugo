@@ -37,6 +37,7 @@ mod saves_file;
 mod scene_view;
 mod settings_file;
 mod sound;
+mod sums_view;
 mod talk_view;
 mod terminal_view;
 mod text_render;

@@ -89,6 +89,7 @@ mod party_tables;
 pub mod people;
 pub mod picture;
 pub mod pipe;
+pub mod pipe_game;
 pub mod process;
 pub mod puzzle;
 pub mod puzzle_game;

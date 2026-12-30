@@ -134,6 +134,8 @@ pub struct TitleScreens {
     /// The map, while it is open.
     pub(crate) map: Option<crate::map_view::MapNodes>,
     pub(crate) puzzle: Option<crate::puzzle_view::PuzzleNodes>,
+    pub(crate) sums: crate::sums_view::SumNodes,
+    pub(crate) picture_frame: Option<NodeId>,
     pub(crate) prompt: Option<NodeId>,
     pub(crate) location: Option<NodeId>,
     pub(crate) location_shown: bool,
@@ -178,6 +180,8 @@ impl TitleScreens {
             place: None,
             map: None,
             puzzle: None,
+            sums: Default::default(),
+            picture_frame: None,
             terminal: None,
             prompt: None,
             location: None,

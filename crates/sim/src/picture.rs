@@ -14,8 +14,11 @@ const FULL_ZOOM: i32 = 100;
 /// The screen pictures are placed on, and the interface's.
 const PLACE_SCREEN: [f32; 2] = [512.0, 384.0];
 const SCREEN: [f32; 2] = [1920.0, 1080.0];
-/// Events whose pictures stand in a frame (not ported).
+/// Events whose pictures stand in a frame; there they are not placed by the small screen but from here (top left
+/// corner on the interface), and shown so much larger.
 const FRAMED_EVENTS: std::ops::Range<i32> = 0x2C6..0x2D2;
+const FRAME_CORNER: [f32; 2] = [427.6, 43.7];
+const FRAME_SCALE: f32 = 1.1;
 /// Pictures of these names hide the field's map while they exist.
 const MAP_HIDING: [&str; 3] = ["f020_bg01", "f031_bg01", "f035_bg01"];
 /// A picture that does not darken the sky filter (when it is the only image of its file).
@@ -49,6 +52,7 @@ pub struct Picture {
     fading: Change<i32>,
     zooming: Change<i32>,
     hides_map: bool,
+    framed: bool,
 }
 
 impl Picture {
@@ -91,9 +95,10 @@ impl Picture {
             let grown = size[i] * z / 100.0 - size[i];
             (self.pos[i] as f32 - grown * 0.5) * (SCREEN[i] / PLACE_SCREEN[i])
         };
+        let framed = |i: usize| FRAME_CORNER[i] + self.pos[i] as f32 - (size[i] * z / 100.0 - size[i]) * 0.5;
         PicturePlace {
-            top_left: [at(0), at(1)],
-            scale: z / 100.0,
+            top_left: if self.framed { [framed(0), framed(1)] } else { [at(0), at(1)] },
+            scale: z / 100.0 * if self.framed { FRAME_SCALE } else { 1.0 },
             alpha: self.alpha as f32 / FULL_ALPHA as f32,
             depth: LOWEST_PRIORITY - self.priority,
         }
@@ -113,9 +118,6 @@ pub struct PicturePlace {
 /// Load the picture at `path` for script process `script`. Its number for the script (0: none).
 pub fn load<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, script: ProcessId, path: &str) -> i32 {
     let event = ctx.scene().event;
-    if FRAMED_EVENTS.contains(&event) {
-        log::warn!("event {event}: pictures in a frame are not ported");
-    }
     let mut path = path.to_string();
     if path.to_lowercase().contains(LANGUAGE_FOLDER) {
         let ending = LANGUAGE_ENDINGS.get(ctx.text_language()).copied().unwrap_or("");
@@ -128,7 +130,10 @@ pub fn load<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, script: Pro
     let number = field::load_picture(ctx, &path);
     let (count, _) = ctx.field_view().picture_size(number).unwrap_or((0, [0.0; 2]));
     ctx.field().set_plain_picture(count == 1 && name == PLAIN_PICTURE);
-    let picture = Picture::new(number, MAP_HIDING.contains(&name.as_str()));
+    let picture = Picture {
+        framed: FRAMED_EVENTS.contains(&event),
+        ..Picture::new(number, MAP_HIDING.contains(&name.as_str()))
+    };
     let Some(id) = s.start(
         PROCESS,
         PRIORITY,
@@ -140,6 +145,7 @@ pub fn load<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, script: Pro
     ) else {
         return 0;
     };
+    ctx.field().pictures += 1;
     s.link(Some(script), id);
     s.unique_id(id)
 }
@@ -217,6 +223,9 @@ fn run<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -
     let p = p.clone();
     ctx.field().picture_shown();
     let view: &mut dyn FieldView = ctx.field_view();
+    if p.framed {
+        view.show_picture_frame(true);
+    }
     if let Some((_, size)) = view.picture_size(p.number) {
         view.place_picture(p.number, p.place(size));
     }
@@ -228,7 +237,9 @@ fn end<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -
         let number = p.number;
         ctx.field_view().remove_picture(number);
     }
-    ctx.field().picture_removed();
+    if ctx.field().picture_removed() {
+        ctx.field_view().show_picture_frame(false);
+    }
     None
 }
 
@@ -248,6 +259,10 @@ mod tests {
         let at = p.place([200.0, 100.0]);
         assert_eq!((at.top_left, at.scale, at.depth), ([50.0 * 3.75, 25.0 * 1080.0 / 384.0], 1.0, 4));
         p.zoom = 150.0;
+        // In a frame: larger, the middle of the picture on the frame's.
+        let framed = Picture { framed: true, pos: [0; 2], zoom: 100.0, ..p.clone() }.place([968.0, 726.0]);
+        assert!((framed.top_left[0] + 968.0 * framed.scale * 0.5 - 960.0).abs() < 0.01);
+        assert!((framed.scale - 1.1).abs() < 1e-6 && framed.top_left[1] == 43.7);
         // Zooming in keeps the picture's middle where it was.
         let at = p.place([200.0, 100.0]);
         assert_eq!(at.top_left[0], (50.0 - 50.0) * 3.75);

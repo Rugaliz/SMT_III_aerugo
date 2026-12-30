@@ -312,7 +312,6 @@ impl Loader<'_> {
                 "MeshRenderer" | "SkinnedMeshRenderer" => self.renderer(at, class, v, mesh_id.as_ref())?,
                 "Light" => self.light(at, v)?,
                 "Animator" => self.animator(at, v)?,
-                "Animation" => self.material_animation(at, v)?,
                 "MonoBehaviour" => {
                     self.model.nodes[at].flip_images =
                         list(&v["Images"]).iter().filter_map(|t| self.own.texture(t)).collect();
@@ -334,6 +333,10 @@ impl Loader<'_> {
             if let Some(g) = local(&ct["m_GameObject"]) {
                 self.game_object(g, Some(at))?;
             }
+        }
+        // (It may move the materials of what is below.)
+        for (_, (_, v)) in components.iter().filter(|(_, (c, _))| c == "Animation") {
+            self.material_animation(at, v)?;
         }
         Ok(at)
     }
@@ -479,11 +482,17 @@ impl Loader<'_> {
                 log::warn!("animated property {} is not supported", c["attribute"]);
                 continue;
             };
-            if c["path"].as_str().is_some_and(|p| !p.is_empty()) {
-                log::warn!("material curves of child objects are not supported");
-                continue;
+            let mut target = Some(at);
+            for name in c["path"].as_str().unwrap_or("").split('/').filter(|n| !n.is_empty()) {
+                let nodes = &self.model.nodes;
+                target =
+                    target.and_then(|t| nodes.iter().position(|n| n.parent == Some(t) && n.name == name));
             }
-            self.model.nodes[at].material_curves.push((attr.to_string(), FloatCurve::load(&c["curve"])?));
+            let Some(target) = target else {
+                log::debug!("animated object {} is not there", c["path"]);
+                continue;
+            };
+            self.model.nodes[target].material_curves.push((attr.to_string(), FloatCurve::load(&c["curve"])?));
         }
         Ok(())
     }

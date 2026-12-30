@@ -7,8 +7,8 @@ use aerugo_sim::picture::PicturePlace;
 use aerugo_sim::terminal::TerminalScreen;
 use aerugo_ui::Color;
 use aerugo_ui::NodeId;
-use aerugo_ui::load_sprites;
 use aerugo_ui::localize::LANGUAGE_TAGS;
+use aerugo_ui::{load_sprites, load_texture};
 
 use crate::title_view::TitleScreens;
 
@@ -46,6 +46,10 @@ fn picture_node(pictures: &[NodeId], picture: i32) -> Option<NodeId> {
     usize::try_from(picture).ok()?.checked_sub(1).and_then(|i| pictures.get(i)).copied()
 }
 
+/// The frame some events' pictures stand in.
+const FRAME: (&str, &str) =
+    ("common", "Assets/AssetBundle/AssetData/dds3data/UI/event_frame/event_frame.png");
+
 impl FieldView for TitleScreens {
     fn show_camp(&mut self, shown: Option<Shown>) {
         self.draw_camp(shown);
@@ -57,6 +61,32 @@ impl FieldView for TitleScreens {
 
     fn show_terminal(&mut self, screen: Option<&TerminalScreen>) {
         self.draw_terminal(screen);
+    }
+
+    fn show_picture_frame(&mut self, shown: bool) {
+        if !shown {
+            if let Some(n) = self.picture_frame.take() {
+                self.ui.destroy(n);
+            }
+        } else if self.picture_frame.is_none() {
+            let sprite = {
+                let mut a = self.assets.borrow_mut();
+                a.bundle(FRAME.0).and_then(|ar| load_texture(ar, FRAME.0, FRAME.1))
+            };
+            match sprite {
+                Ok(sprite) => {
+                    let root = self.ui.root();
+                    let n = self.ui.add_image("frame", root, sprite);
+                    self.ui.move_first(n);
+                    self.picture_frame = Some(n);
+                }
+                Err(e) => log::error!("the pictures' frame: {e:#}"),
+            }
+        }
+    }
+
+    fn show_sums(&mut self, sums: Option<&[aerugo_sim::pipe_game::Sum]>) {
+        self.draw_sums(sums);
     }
 
     fn show_puzzle(&mut self, screen: Option<&aerugo_sim::puzzle_game::PuzzleScreen>) {

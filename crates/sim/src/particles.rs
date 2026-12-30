@@ -1081,6 +1081,11 @@ impl ParticleEffect {
         p.color = to_bytes(std::array::from_fn(|i| c[i] * e[i]));
     }
 
+    /// Whether it still goes on.
+    pub fn lasts(&self) -> bool {
+        self.running
+    }
+
     /// Its particles don't start over any more.
     pub fn end_loop(&mut self) {
         match &mut self.kind {

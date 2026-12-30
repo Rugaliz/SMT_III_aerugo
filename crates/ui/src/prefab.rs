@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use aerugo_unity::{Archive, ObjRef, ReadOpts, SerializedFile, ValueReader};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
 use crate::anim::AnimatorDef;
@@ -89,6 +89,7 @@ pub struct Prefab {
 
 /// The shader most image materials use, and its fixed factors: color and opacity.
 const GLOW_SHADER: &str = "Atlus/AtlusMat_UI";
+const COMMON_GLOW_SHADER: i64 = 6_338_710_447_124_496_695;
 const GLOW_COLOR_SCALE: f32 = 1.1;
 const GLOW_ALPHA_SCALE: f32 = 1.25;
 /// The shader of cursors behind masks (always added), and the one of glows with a color of the material's own, which
@@ -269,6 +270,29 @@ pub fn load_sprites(ar: &Archive, bundle: &str, asset_path: &str) -> Result<Vec<
         }
     }
     Ok(loader.prefab.sprites)
+}
+
+/// A whole texture as a sprite (for textures that have none of their own).
+pub fn load_texture(ar: &Archive, bundle: &str, asset_path: &str) -> Result<Sprite> {
+    let want = asset_path.to_lowercase();
+    let found = ar.container.iter().find(|(p, _)| *p == want).map(|(_, r)| *r);
+    let r = found.with_context(|| format!("{bundle}: no asset {asset_path}"))?;
+    let loader = Loader::new(ar, bundle, r.node)?;
+    let (class, t) = loader.file.read(r.path_id)?;
+    ensure!(class == "Texture2D", "{asset_path} is a {class}");
+    let size = [f32_of(&t["m_Width"])?, f32_of(&t["m_Height"])?];
+    let whole = [0.0, 0.0, size[0], size[1]];
+    Ok(Sprite {
+        name: t["m_Name"].as_str().unwrap_or("").to_string(),
+        texture: TextureRef { bundle: bundle.into(), obj: r },
+        texture_size: size,
+        rect: whole,
+        texture_rect: whole,
+        texture_rect_offset: [0.0; 2],
+        border: [0.0; 4],
+        pixels_per_unit: 100.0,
+        downscale: 1.0,
+    })
 }
 
 impl Prefab {
@@ -650,12 +674,17 @@ impl<'a> Loader<'a> {
         let file = self.file_of(r)?;
         let (_, v) = file.read(r.path_id)?;
         let name = v["m_Name"].as_str().unwrap_or_default();
-        let shader = match file.resolve(self.ar, &v["m_Shader"])? {
-            Some(s) => {
+        let shader = match file.resolve(self.ar, &v["m_Shader"]) {
+            Ok(Some(s)) => {
                 let (_, v) = self.file_of(s)?.read(s.path_id)?;
                 v["m_ParsedForm"]["m_Name"].as_str().unwrap_or_default().to_string()
             }
-            None => String::new(),
+            Ok(None) => String::new(),
+            // (Other bundles' images use the common one's shader.)
+            Err(_) if v["m_Shader"]["m_PathID"].as_i64() == Some(COMMON_GLOW_SHADER) => {
+                GLOW_SHADER.to_string()
+            }
+            Err(e) => return Err(e),
         };
         let mut out = ImageMaterial::default();
         let float = |k: &str| -> Result<f32> {

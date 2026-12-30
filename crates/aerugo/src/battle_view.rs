@@ -136,6 +136,13 @@ impl TitleScreens {
         }
     }
 
+    /// The sprites of a texture.
+    pub(crate) fn sprites_of(&self, bundle: &str, path: &str) -> Vec<Sprite> {
+        let mut a = self.assets.borrow_mut();
+        let sprites = a.bundle(bundle).and_then(|ar| load_sprites(ar, bundle, path));
+        sprites.inspect_err(|e| log::error!("{path}: {e:#}")).unwrap_or_default()
+    }
+
     pub(crate) fn load_digits(&self, texture: &str) -> Vec<Sprite> {
         let Some((bundle, path)) = language_texture(texture, self.language()) else { return Vec::new() };
         let mut a = self.assets.borrow_mut();

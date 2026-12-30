@@ -582,7 +582,7 @@ fn every_tube_can_be_flown_to_its_end() {
             for s in f.show.drain(..) {
                 match s {
                     Show::Burst(..) => bursts += 1,
-                    Show::Won(_, _, true) => reds += 1,
+                    Show::Won { red: true, .. } => reds += 1,
                     _ => {}
                 }
             }

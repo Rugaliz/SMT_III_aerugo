@@ -564,7 +564,7 @@ fn place_numbers<C: EventHost>(ctx: &mut C, b: &mut Battle) {
     }
 }
 
-fn item_name<C: EventHost>(ctx: &mut C, item: u16) -> String {
+pub(crate) fn item_name<C: EventHost>(ctx: &mut C, item: u16) -> String {
     crate::field::variable_text(ctx, crate::field::VARIABLE_ITEM, item.into()).unwrap_or_default()
 }
 

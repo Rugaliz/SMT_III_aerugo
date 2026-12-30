@@ -315,6 +315,8 @@ pub struct FieldState {
     /// darkens it (from when one is shown until one is removed).
     plain_picture: bool,
     picture_darkens: bool,
+    /// How many pictures there are.
+    pub(crate) pictures: i32,
     /// The base of the field's sound numbers, whether the field is still being entered (music waits), and the field
     /// before.
     sounds: i32,
@@ -409,6 +411,7 @@ impl Default for FieldState {
             moon_in: 0.0,
             plain_picture: false,
             picture_darkens: false,
+            pictures: 0,
             sounds: 0,
             starting: false,
             old_field: 0,
@@ -464,6 +467,10 @@ pub trait FieldView {
     fn show_place(&mut self, screen: Option<&crate::facility::PlaceScreen>);
     /// Show the block puzzle's interface, or take it away.
     fn show_puzzle(&mut self, _screen: Option<&crate::puzzle_game::PuzzleScreen>) {}
+    /// Show the frame pictures of some events stand in, or take it away.
+    fn show_picture_frame(&mut self, _shown: bool) {}
+    /// Show the sums won in a pipe, or take them away.
+    fn show_sums(&mut self, _sums: Option<&[crate::pipe_game::Sum]>) {}
     /// Show the prompt; a prompt already shown keeps its text.
     fn show_prompt(&mut self, text: &str);
     fn hide_prompt(&mut self);
@@ -1027,12 +1034,12 @@ pub fn call_place<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, at: &Place) {
 /// Start the event a door leads to; the field goes on after it.
 fn start_event<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, door: &Door, field: i32) {
     let event = i32::from(door.field);
-    if !(0..PIPES).contains(&event) {
-        return log::warn!("pipe {} from field {field}: the Amala pipes are not ported", event - PIPES);
-    }
     let back = if door.area == 0 && door.back != 0 { i32::from(door.back) } else { field };
     ctx.field().next = (back, event);
     fade_music_out(ctx);
+    if !(0..PIPES).contains(&event) {
+        return crate::pipe_game::call(s, event - PIPES, field);
+    }
     sequence::call(s, event::SEQUENCE, Some(Rc::new(event)), 4, false);
 }
 
@@ -1921,9 +1928,11 @@ impl FieldState {
         }
     }
 
-    /// A picture was removed.
-    pub fn picture_removed(&mut self) {
+    /// A picture was removed; whether it was the last.
+    pub fn picture_removed(&mut self) -> bool {
         self.picture_darkens = false;
+        self.pictures = (self.pictures - 1).max(0);
+        self.pictures == 0
     }
 }
 
