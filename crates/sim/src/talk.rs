@@ -4,6 +4,7 @@
 
 use crate::blocks::Kind;
 use crate::field::{self, FieldState};
+use crate::particles::ParticleEffect;
 use crate::people::{self, MODEL, THOUGHT_BODY};
 use crate::process::Scheduler;
 use crate::scene;
@@ -35,7 +36,50 @@ pub struct Focus {
 struct Form {
     person: usize,
     unit: Option<i32>,
+    /// Its effects, and where they are from the bone.
+    effects: [Option<(i32, [f32; 3])>; 2],
 }
+
+/// The effects around a form (smoke behind it and a glow at it), and the part of its model they stand on.
+const FORM_EFFECTS: [&str; 2] =
+    ["dds3data/fld/f/bin/npc_eff0.D3P.bytes", "dds3data/fld/f/bin/npc_eff1.D3P.bytes"];
+const FORM_EFFECTS_BUNDLE: &str = "f_bin";
+const FORM_BONE: &str = "Plane01";
+/// Where the two effects are from there, by model.
+#[rustfmt::skip]
+const FORM_EFFECT_POINTS: [(&str, [f32; 3], [f32; 3]); 31] = [
+    ("npc_001", [0.8557, -6.5449, -33.693], [0.8557, -6.5449, 1.8027]),
+    ("npc_002", [0.8557, -6.5449, -33.693], [0.8557, -6.5449, -9.5793]),
+    ("npc_003", [0.8557, -6.5449, -33.693], [0.8557, -6.5449, -7.6856]),
+    ("npc_004", [0.8557, -6.5449, -33.693], [11.9591, -6.5449, -9.57]),
+    ("npc_005", [0.8557, -6.5449, -33.693], [0.8557, -6.5449, -8.3048]),
+    ("npc_006", [0.8557, -6.5449, -33.693], [-11.2582, -6.5449, -13.8096]),
+    ("npc_007", [0.8557, -6.5449, -33.693], [0.8557, -6.5449, -8.4551]),
+    ("npc_008", [1.1381, -6.5449, -32.8237], [1.1381, -6.5449, -3.2533]),
+    ("npc_009", [0.8557, -6.5449, -25.0238], [0.8557, -6.5449, -2.7905]),
+    ("npc_010", [0.8557, -6.5449, -28.1447], [0.8557, -6.5449, 0.9835]),
+    ("npc_035", [0.8557, -6.5449, -33.693], [0.8557, -6.5449, -9.5433]),
+    ("npc_036", [0.8557, -6.5449, -33.693], [0.8557, -6.5449, 0.4883]),
+    ("npc_037", [0.8557, -6.5449, -31.268], [2.3816, -6.5449, -0.1087]),
+    ("npc_038", [0.8557, -6.5449, -31.268], [2.3816, -6.5449, -0.1087]),
+    ("npc_039", [0.8557, -6.5449, -33.693], [0.8557, -6.5449, -0.39]),
+    ("npc_040", [0.8557, -6.5449, -33.693], [0.8557, -6.5449, 0.4883]),
+    ("npc_041", [0.8557, -6.5449, -29.4325], [0.8557, -6.5449, -5.0869]),
+    ("npc_042", [0.8557, -6.5449, -33.693], [0.8557, -6.5449, 0.4883]),
+    ("npc_043", [0.8557, -6.5449, -33.693], [0.8557, -6.5449, -0.39]),
+    ("npc_044", [0.8557, -6.5449, -33.693], [0.8557, -6.5449, -28.133]),
+    ("npc_048", [0.8557, -6.5449, -83.6474], [0.8557, -6.5449, -30.0514]),
+    ("npc_049", [0.7131, -6.5449, -20.0619], [0.7131, -6.5449, 4.2117]),
+    ("npc_050", [0.7131, -6.5449, -20.0619], [0.7131, -6.5449, 4.2117]),
+    ("npc_051", [0.7987, -6.5449, -22.4693], [0.7987, -6.5449, 4.7171]),
+    ("npc_052", [0.8557, -6.5449, -49.7028], [0.8557, -6.5449, -38.7552]),
+    ("npc_053", [0.8557, -6.5449, -28.1447], [0.8557, -6.5449, 0.9836]),
+    ("npc_054", [0.8557, -6.5449, -28.1447], [0.8557, -6.5449, 0.9836]),
+    ("npc_055", [0.8557, -6.5449, -28.1447], [0.8557, -6.5449, 0.9836]),
+    ("npc_056", [0.8557, -6.5449, -28.1447], [0.8557, -6.5449, 0.9836]),
+    ("npc_057", [1.1552, -6.5449, -112.9241], [1.1552, -6.5449, -40.5694]),
+    ("npc_058", [0.7131, -6.5449, -20.0619], [0.7131, -6.5449, 4.2117]),
+];
 
 /// The talk's state.
 #[derive(Clone, Debug, PartialEq)]
@@ -280,11 +324,36 @@ fn take_form<C: ScriptProcessHost>(ctx: &mut C, person: usize) {
             s.set_unit_scale(unit, WIDE_FORM.1);
         }
         s.light_as_people(unit, (FORM_LIGHT, FORM_AMBIENT), FORM_LIGHT_WAY);
-        log::warn!("thought body forms: their own effects (npc PB, npc_eff D3P) are not ported");
         unit
     });
+    let points = model.and_then(|m| FORM_EFFECT_POINTS.iter().find(|p| p.0 == m));
+    let effects = points.map_or([None; 2], |&(_, a, b)| {
+        std::array::from_fn(|i| {
+            let d = ctx.scene_file(FORM_EFFECTS_BUNDLE, FORM_EFFECTS[i])?;
+            match ParticleEffect::parse(&d) {
+                Ok(e) => Some((ctx.scene().add_particle_effect(e), [a, b][i])),
+                Err(e) => {
+                    log::warn!("{}: {e:#}", FORM_EFFECTS[i]);
+                    None
+                }
+            }
+        })
+    });
+    let form = Form { person, unit, effects };
     let t = &mut ctx.field().talk;
-    (t.form, t.form_alpha) = (Some(Form { person, unit }), 0);
+    (t.form, t.form_alpha) = (Some(form), 0);
+    follow_form(ctx, form);
+}
+
+/// A form's effects are where its model is.
+fn follow_form<C: ScriptProcessHost>(ctx: &mut C, form: Form) {
+    let Some(id) = form.unit else { return };
+    for (n, at) in form.effects.into_iter().flatten() {
+        let (scene, view) = ctx.scene_view();
+        let Some(unit) = scene.units.iter().find(|u| u.id == id) else { return };
+        let pos = view.bone_point(unit, FORM_BONE, at).unwrap_or(unit.place.pos);
+        ctx.scene().put_particle_effect(n, pos);
+    }
 }
 
 /// A thought body's form ends (when it is the one shown).
@@ -292,6 +361,9 @@ fn end_form<C: ScriptProcessHost>(ctx: &mut C, person: usize) {
     let t = &mut ctx.field().talk;
     let Some(form) = t.form.filter(|f| f.person == person) else { return };
     (t.form, t.now) = (None, Now::Nobody);
+    for (n, _) in form.effects.into_iter().flatten() {
+        ctx.scene().remove_effect_object(n);
+    }
     if let Some(unit) = form.unit {
         scene::remove_unit(ctx, unit);
     }
@@ -399,11 +471,14 @@ pub fn draw<C: ScriptProcessHost>(ctx: &mut C) {
     let deep = (field, area) == DEEP_HAZE.0 && slot == Some(DEEP_HAZE.1);
     let deep = deep && ctx.global().flag(DEEP_HAZE.2);
     let t = &mut ctx.field().talk;
-    if let Some(unit) = t.form.and_then(|f| f.unit) {
+    if let Some(form) = t.form
+        && let Some(unit) = form.unit
+    {
         let look = PLACE_LOOKS.iter().find(|(p, _)| *p == (field, area)).map_or(&OTHER_LOOK, |(_, l)| l);
         let power = t.form_alpha as f32 * look.fade * (1.0 / 128.0) + t.form_wave.sin() * look.wave;
         t.waver_color = look.waver;
         ctx.scene_view().1.set_unit_float(unit, "_BlendPower", power);
+        follow_form(ctx, form);
     }
     let color = ctx.field().talk.waver_color;
     let haze_alpha = if deep { DEEP_HAZE.3 } else { WAVER.haze_alpha };

@@ -2447,6 +2447,13 @@ impl SceneState {
         self.unit_mut(unit).and_then(|u| u.thrown).map_or(scene, |t| t.to.unwrap_or(t.now))
     }
 
+    /// Particle effect `n` is at `pos` now.
+    pub fn put_particle_effect(&mut self, n: i32, pos: [f32; 3]) {
+        if let Some((_, p)) = self.particles.iter_mut().find(|(k, _)| *k == n) {
+            p.place(pos, [0.0, 0.0, 0.0, 1.0]);
+        }
+    }
+
     /// Remove particle effect, script effect or flash shape `n`.
     pub fn remove_effect_object(&mut self, n: i32) {
         self.particles.retain(|(k, _)| *k != n);
