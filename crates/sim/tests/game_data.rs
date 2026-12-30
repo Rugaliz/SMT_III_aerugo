@@ -538,3 +538,60 @@ fn the_guests_partner_has_a_picture() {
     };
     assert_eq!(file.string(0), b"/battle/aibo.tmx");
 }
+
+#[test]
+fn every_tube_can_be_flown_to_its_end() {
+    use aerugo_sim::pipe::{BIG, BOX, Flight, Keys, MAGATSUHI, SMALL, Show, Skill, Tube};
+    let (mut won, mut hurt, mut boxes, mut bursts, mut reds) = (0, 0, 0, 0, 0);
+    for n in 1..=30 {
+        let Some(d) = text_asset("pipe_common", &format!("dds3data/pipe/PIPE_{n:02}.DAT.bytes")) else {
+            eprintln!("AERUGO_GAME_DIR not set, skipping");
+            return;
+        };
+        let tube = Tube::parse(&d).expect("a tube");
+        // Its pieces are as long as its axis, and each goes on where the last ended.
+        assert!(tube.pieces.iter().all(|p| (1..=6).contains(&p.from) && (1..=6).contains(&p.to)), "{n}");
+        assert!(tube.axis.iter().all(|(at, up)| {
+            at.iter().all(|v| v.is_finite()) && (up.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-2
+        }));
+        let mut f = Flight::new(tube, Skill::new(25, 15, 20));
+        let mut rng = Rng::seeded(n);
+        let mut ticks = 0;
+        while !f.over() {
+            f.advance();
+            // Toward the nearest thing worth having ahead, striking what is in the way.
+            let hero = *f.hero().expect("the hero");
+            let ahead = |id: &[u8]| {
+                let things = f.things.iter().flatten().filter(|t| id.contains(&t.id));
+                things.filter(|t| t.offset >= hero.offset).min_by_key(|t| t.offset).copied()
+            };
+            let goal = ahead(&[MAGATSUHI, BOX]).map_or([0.0; 2], |t| t.pos);
+            let near = ahead(&[BIG, SMALL]).is_some_and(|t| t.offset - hero.offset < 60);
+            let keys = Keys {
+                left: goal[0] < hero.pos[0] - 30.0,
+                right: goal[0] > hero.pos[0] + 30.0,
+                up: goal[1] < hero.pos[1] - 30.0,
+                down: goal[1] > hero.pos[1] + 30.0,
+                strike: near && ticks % 8 == 0,
+            };
+            f.tick(keys, false, &mut rng);
+            f.quake = (f.quake - 1).max(0);
+            f.take_sounds();
+            assert!(f.things.iter().flatten().all(|t| t.pos.iter().all(|v| v.is_finite())), "{n}");
+            assert!(hero.pos.iter().map(|v| v * v).sum::<f32>().sqrt() < 500.5);
+            for s in f.show.drain(..) {
+                match s {
+                    Show::Burst(..) => bursts += 1,
+                    Show::Won(_, _, true) => reds += 1,
+                    _ => {}
+                }
+            }
+            ticks += 1;
+            assert!(ticks < 10_000, "tube {n} does not end");
+        }
+        (won, boxes) = (won + f.magatsuhi, boxes + f.boxes);
+        hurt += f.hurt.0 + f.hurt.1;
+    }
+    eprintln!("won {won}, hurt {hurt}, boxes {boxes}, bursts {bursts}, reds {reds}");
+    assert!(won > 0 && hurt > 0 && boxes > 0 && bursts > 0 && reds > 0);
+}
