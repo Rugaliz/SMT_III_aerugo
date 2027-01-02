@@ -10,9 +10,9 @@ use crate::particles::{Ribbons, to_float, vertex_color};
 
 const TEXTURED: u16 = 4;
 /// Models shown by one part are told apart by this much.
-const MODELS_APART: usize = 1 << 12;
+pub(super) const MODELS_APART: usize = 1 << 12;
 
-fn words<const N: usize>(d: &[u8], at: usize) -> Option<[u32; N]> {
+pub(super) fn words<const N: usize>(d: &[u8], at: usize) -> Option<[u32; N]> {
     let mut out = [0; N];
     for (k, w) in out.iter_mut().enumerate() {
         *w = u32::from_le_bytes(d.get(at + 4 * k..at + 4 * k + 4)?.try_into().ok()?);
@@ -588,6 +588,45 @@ impl Needles {
             m.positions.extend([corner(k), at, corner(k + 1)]);
             m.colors.extend([end, tip, end]);
             m.indices.extend([base, base + 1, base + 2]);
+        }
+    }
+}
+
+/// A model and another part that look from where they are at the first the skill reaches (where that was at first).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Aimed {
+    parts: [Shape; 2],
+    first: Option<V3>,
+}
+
+impl Aimed {
+    pub(super) fn parse(
+        d: &[u8],
+        at: usize,
+        records: &[[u32; 3]],
+        rng: &mut Rng,
+        unported: &mut HashSet<u32>,
+    ) -> Option<Self> {
+        let mut part = |k: usize, kind| {
+            let offset = at as u32 + records.get(k)?[1];
+            shape(d, &EffectPart { kind, offset, ..EffectPart::default() }, 0.0, rng, unported)
+        };
+        Some(Self { parts: [part(1, MODEL_PART)?, part(2, PROCEDURE_PARTS[1])?], first: None })
+    }
+
+    pub(super) fn set_pictures(&mut self, file: &dyn Fn(u32) -> Picture) {
+        self.parts.iter_mut().for_each(|s| s.set_pictures(file));
+    }
+
+    pub(super) fn set_models(&mut self, file: &dyn Fn(u32) -> Option<String>) {
+        self.parts.iter_mut().for_each(|s| s.set_models(file));
+    }
+
+    pub(super) fn draw(&mut self, at: V3, color: u32, n: usize, c: &mut Canvas) {
+        self.first = self.first.or(c.first);
+        let rot = self.first.map_or([0.0, 0.0, 0.0, 1.0], |first| looking(normalized(sub(first, at))));
+        for s in &mut self.parts {
+            s.draw((at, rot), color, n, c);
         }
     }
 }

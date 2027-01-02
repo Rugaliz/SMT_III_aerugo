@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 
 use crate::effects::{
     EffectMesh, V3, add, color_blend, color_multiply, cos, cross, normalized, plus_minus, scaled, sin, sub,
-    turn_about,
+    turn_about, turn_back,
 };
 use crate::rng::Rng;
 
@@ -20,6 +20,9 @@ pub const DISC: u32 = 18;
 pub const FADING_SPHERE: u32 = 64;
 pub const FLYING_SPHERE: u32 = 66;
 pub const FADING_RING: u32 = 67;
+/// A disc that grows by steps, and a growing ring turned as its part.
+pub const CIRCLE: u32 = 84;
+pub const TURNED_RING: u32 = 85;
 /// A strip's colour when it starts, and the shape's own colour and scale when made.
 const STRIP_COLOR: u32 = 0x8080_8080;
 const SHAPE_COLOR: u32 = 0x8080_8080;
@@ -191,6 +194,39 @@ impl DiscParams {
             color_in: f.u32()?,
             color_out: f.u32()?,
             radius: f.f32()?,
+            blend: f.u32()?,
+        })
+    }
+}
+
+/// A disc that grows ever faster or slower, some way behind its point as the camera sees it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CircleParams {
+    strips: Strips,
+    fades: Fades,
+    color_in: u32,
+    color_out: u32,
+    radius: f32,
+    grows: f32,
+    gain: f32,
+    behind: f32,
+    blend: u32,
+}
+
+impl CircleParams {
+    fn parse(d: &[u8], at: usize) -> Result<Self> {
+        let mut f = Fields { d, at };
+        f.pos()?;
+        let (number, repeat, life) = (f.u32()?, f.byte()? != 0, f.i32()?);
+        Ok(Self {
+            strips: Strips { number, repeat, life, interval: 1 },
+            fades: Fades { fade_in: f.i32()?, fade_out: f.i32()? },
+            color_in: f.u32()?,
+            color_out: f.u32()?,
+            radius: f.f32()?,
+            grows: f.f32()?,
+            gain: f.f32()?,
+            behind: f.f32()?,
             blend: f.u32()?,
         })
     }
@@ -486,6 +522,8 @@ pub enum Flash {
     FadingSphere { p: SphereParams, fades: Fades },
     Flying(FlyingParams),
     FadingRing { p: RingParams, fades: Fades },
+    Circle(CircleParams),
+    TurnedRing { p: GrowingRingParams, frame: i32 },
 }
 
 /// A shape with its strips, placed at `pos`.
@@ -494,9 +532,13 @@ pub struct FlashShape {
     shape: Flash,
     strips: Vec<Strip>,
     pub pos: V3,
+    /// How a turned ring is turned.
+    pub rot: [f32; 4],
     pub color: u32,
     pub scale: f32,
 }
+
+const UNTURNED: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 impl FlashShape {
     pub fn new(mut shape: Flash, rng: &mut Rng) -> Self {
@@ -506,10 +548,22 @@ impl FlashShape {
             Flash::Disc(p) => &mut p.strips,
             Flash::Flying(p) => &mut p.strips,
             Flash::Pipe(p) => &mut p.strips,
-            Flash::GrowingRing { p, .. } => &mut p.strips,
+            Flash::GrowingRing { p, .. } | Flash::TurnedRing { p, .. } => &mut p.strips,
+            // (Its wedges all begin at once, without a draw.)
+            Flash::Circle(p) => {
+                let strips = vec![Strip::default(); p.strips.number as usize];
+                return Self {
+                    shape,
+                    strips,
+                    pos: [0.0; 3],
+                    rot: UNTURNED,
+                    color: SHAPE_COLOR,
+                    scale: SHAPE_SCALE,
+                };
+            }
         };
         let strips = new_strips(s, rng);
-        Self { shape, strips, pos: [0.0; 3], color: SHAPE_COLOR, scale: SHAPE_SCALE }
+        Self { shape, strips, pos: [0.0; 3], rot: UNTURNED, color: SHAPE_COLOR, scale: SHAPE_SCALE }
     }
 
     /// One tick: the strips age, and those alive are drawn. `view`: from the camera to what it looks at.
@@ -523,6 +577,17 @@ impl FlashShape {
             Flash::FadingRing { p, fades } => self.draw_ring(&p, Some(fades), rng),
             Flash::Pipe(p) => self.draw_pipe(&p, rng),
             Flash::GrowingRing { p, frame } => self.draw_growing_ring(&p, frame, rng),
+            Flash::TurnedRing { p, frame } => {
+                let mut m = self.draw_growing_ring(&p, frame, rng);
+                if let Flash::GrowingRing { frame, .. } = self.shape {
+                    self.shape = Flash::TurnedRing { p, frame };
+                }
+                for at in m.iter_mut().flat_map(|m| &mut m.positions) {
+                    *at = add(self.pos, turn_back(self.rot, sub(*at, self.pos)));
+                }
+                m
+            }
+            Flash::Circle(p) => self.draw_circle(&p, view),
         }
     }
 
@@ -556,6 +621,37 @@ impl FlashShape {
             strip.frame += 1;
         }
         out.mesh_of(self.pos, self.scale, p.blend, WEDGE.len(), &WEDGE)
+    }
+
+    /// Wedges side by side about the view, all reaching further each tick.
+    fn draw_circle(&mut self, p: &CircleParams, view: V3) -> Option<EffectMesh> {
+        let s = &p.strips;
+        let view = normalized(view);
+        let out_way = normalized(cross(DOWN, view));
+        let step = FULL_TURN / s.number as f32;
+        let mut out = Points::default();
+        for (n, strip) in self.strips.iter_mut().enumerate() {
+            let frame = strip.frame;
+            if s.life < frame {
+                continue;
+            }
+            if frame == 0 {
+                (strip.length, strip.rise, strip.color) = (p.radius, p.grows, STRIP_COLOR);
+            } else {
+                strip.length += strip.rise;
+                strip.rise *= p.gain;
+                let angle = n as f32 * step;
+                let edge = |a| scaled(turn_about(a, view, out_way), strip.length);
+                out.positions.extend([edge(angle), edge(angle + step), [0.0; 3]]);
+                let color = color_blend(0, strip.color, fade_rate(frame, s.life, p.fades));
+                let color = color_multiply(color, self.color);
+                let edge = color_multiply(p.color_out & RGB, color);
+                out.colors.extend([edge, edge, color_multiply(p.color_in | INNER_ODD, color)]);
+            }
+            strip.frame = if frame == s.life && s.repeat { 0 } else { frame + 1 };
+        }
+        let at = add(self.pos, scaled(view, p.behind));
+        out.mesh_of(at, self.scale, p.blend, WEDGE.len(), &WEDGE)
     }
 
     fn draw_flying(&mut self, p: &FlyingParams, view: V3, rng: &mut Rng) -> Option<EffectMesh> {
@@ -801,6 +897,8 @@ pub fn parse(kind: u32, d: &[u8], at: usize) -> Option<Result<Flash>> {
         RING => RingParams::parse(d, at).map(Flash::Ring),
         PIPE => PipeParams::parse(d, at).map(Flash::Pipe),
         GROWING_RING => GrowingRingParams::parse(d, at).map(|p| Flash::GrowingRing { p, frame: 0 }),
+        TURNED_RING => GrowingRingParams::parse(d, at).map(|p| Flash::TurnedRing { p, frame: 0 }),
+        CIRCLE => CircleParams::parse(d, at).map(Flash::Circle),
         DISC => DiscParams::parse(d, at).map(Flash::Disc),
         FADING_SPHERE => fading_sphere(d, at),
         FLYING_SPHERE => FlyingParams::parse(d, at).map(Flash::Flying),
@@ -839,6 +937,57 @@ mod tests {
         assert!((far(&m) - 50.0).abs() < 0.1);
         assert!(m.positions.iter().all(|p| p[2].abs() < 1e-3));
         assert!(drawn(DISC, &words, 22).is_none());
+    }
+
+    #[test]
+    fn a_circle_grows_by_steps_some_way_behind_its_point() {
+        let f = f32::to_bits;
+        // Forty wedges, 70 ticks, from 255 on by -2.05 (times 0.995 a tick), 150 nearer the camera.
+        let words = [40, 0, 70, 25, 30, 0x8056_8494, 0x8002_040C, f(255.0), f(-2.05), f(0.995), f(-150.0), 2];
+        assert!(drawn(CIRCLE, &words, 1).is_none());
+        let m = drawn(CIRCLE, &words, 3).unwrap();
+        assert_eq!(m.positions.len(), 120);
+        assert!(m.positions.iter().all(|p| (p[2] + 150.0).abs() < 1e-3));
+        let reach = m.positions[0][0].hypot(m.positions[0][1]);
+        assert!((reach - (255.0 - 2.05 - 2.05 * 0.995)).abs() < 0.01);
+        // (The last tick of its life still shows, in no colour.)
+        assert!(drawn(CIRCLE, &words, 72).is_none());
+    }
+
+    #[test]
+    fn a_turned_ring_lies_as_its_part() {
+        let f = f32::to_bits;
+        let words = [
+            13,
+            0,
+            120,
+            5,
+            0,
+            5,
+            0x8032_142C,
+            0x8046_233C,
+            f(4.2),
+            f(1.0),
+            f(1.0),
+            f(1.0),
+            f(200.0),
+            f(200.0),
+            0,
+            0,
+            f(0.02),
+            2,
+        ];
+        let ring = |rot| {
+            let mut rng = Rng::seeded(3);
+            let shape = parse(TURNED_RING, &settings(&words), 0).unwrap().unwrap();
+            let mut x = FlashShape::new(shape, &mut rng);
+            x.rot = rot;
+            (0..4).map(|_| x.draw(&mut rng, [0.0, 0.0, 1.0])).last().unwrap().unwrap()
+        };
+        let (flat, half) = (ring(UNTURNED), ring([1.0, 0.0, 0.0, 0.0]));
+        for (a, b) in flat.positions.iter().zip(&half.positions) {
+            assert!((a[0] - b[0]).abs() < 1e-3 && (a[1] + b[1]).abs() < 1e-3 && (a[2] + b[2]).abs() < 1e-3);
+        }
     }
 
     #[test]

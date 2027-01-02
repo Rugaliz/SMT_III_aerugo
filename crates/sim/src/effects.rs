@@ -1,6 +1,8 @@
 //! Effects of events: timed parts placed around a point of the stage. The parts ported so far are lightning spheres: arcs
 //! of bands that crawl around a centre, drawn as vertex-coloured meshes. Positions are in the original's units (y down).
 
+mod inner;
+mod led;
 mod paths;
 mod spells;
 
@@ -17,12 +19,15 @@ use crate::particles::{DEGREE, FrameBillboard, ParticleEffect, Picture, SpriteBa
 use crate::rings::{POLYGONS, PolygonRings};
 use crate::rng::Rng;
 use crate::scene::{quat_mul, quat_y};
-use crate::whirl::{GROWING_WHIRLWIND, OPENING_RING, OpeningRing, WHIRL_SPHERE, WHIRLWIND, Whirl};
+use crate::whirl::{FUNNEL, GROWING_WHIRLWIND, OPENING_RING, OpeningRing, WHIRL_SPHERE, WHIRLWIND, Whirl};
 
 /// Kinds of parts that hold a procedure, and the procedure of lightning spheres.
 /// Pictures on a plane of their own.
 const BOARD_PART: u16 = 5;
 const PROCEDURE_PARTS: [u16; 2] = [4, 6];
+/// Particle files that hold a part of another kind (which follows), and where it starts.
+const WRAPPED: u32 = 4;
+const WRAPPED_FROM: u32 = 16;
 const SPHERE: u32 = 57;
 /// Parts that are a frame-animated picture.
 const PICTURE_PART: u16 = 1;
@@ -982,6 +987,12 @@ enum Shape {
     Falling(spells::Falling),
     Needles(Box<spells::Needles>),
     Beam(spells::Beam),
+    Aimed(Box<spells::Aimed>),
+    /// Effects within the effect.
+    Circling(Box<inner::Circling>),
+    Rays(Box<inner::Rays>),
+    Led(Box<inner::Led>),
+    Inner(Box<inner::Inner>),
     /// Swings the stage's light, once.
     LightSwing(bool),
 }
@@ -1047,6 +1058,7 @@ impl Shape {
             Shape::Flash(f) => {
                 f.pos = at;
                 f.color = color;
+                f.rot = turned;
                 c.out.extend(f.draw(c.rng, c.view));
             }
             Shape::Bolts(b) => {
@@ -1122,6 +1134,11 @@ impl Shape {
             Shape::Falling(x) => x.draw(at, color, n, c),
             Shape::Needles(x) => x.draw(at, color, c),
             Shape::Beam(x) => x.draw(at, color, c),
+            Shape::Aimed(x) => x.draw(at, color, n, c),
+            Shape::Circling(x) => x.draw(at, color, n, c),
+            Shape::Rays(x) => x.draw(at, color, n, c),
+            Shape::Led(x) => x.draw((at, turned), color, n, c),
+            Shape::Inner(x) => x.draw((at, turned), color, n, c),
             Shape::LightSwing(done) => c.screen.swing |= !std::mem::replace(done, true),
         }
     }
@@ -1144,6 +1161,8 @@ impl Shape {
             Shape::Radiating(x) => x.scale = s,
             Shape::Cards(x) => x.scale = s,
             Shape::Falling(x) => x.scale = s,
+            Shape::Circling(x) => x.set_scale(s),
+            Shape::Led(x) => x.set_scale(s),
             // (The original does nothing for a breath.)
             Shape::Breath(_)
             | Shape::Bolts(_)
@@ -1154,6 +1173,9 @@ impl Shape {
             | Shape::Fireballs(_)
             | Shape::Needles(_)
             | Shape::Beam(_)
+            | Shape::Aimed(_)
+            | Shape::Rays(_)
+            | Shape::Inner(_)
             | Shape::LightSwing(_) => {}
         }
     }
@@ -1181,7 +1203,8 @@ impl Shape {
             }
             Shape::Fireballs(f) => f.iter_mut().for_each(|f| f.set_pictures(file)),
             Shape::Cards(x) => x.set_pictures(file),
-            _ => {}
+            Shape::Aimed(x) => x.set_pictures(file),
+            _ => self.inner_effects(|e| e.picture_parts(file)),
         }
     }
 
@@ -1191,6 +1214,22 @@ impl Shape {
             Shape::Model(m) => m.prefab = file(m.number),
             Shape::Fireballs(f) => f.iter_mut().for_each(|f| f.set_models(file)),
             Shape::Falling(x) => x.set_models(file),
+            Shape::Aimed(x) => x.set_models(file),
+            _ => {
+                if let Shape::Led(x) = self {
+                    x.set_model(file);
+                }
+                self.inner_effects(|e| e.model_parts(file));
+            }
+        }
+    }
+
+    fn inner_effects(&mut self, f: impl FnMut(&mut Effect)) {
+        match self {
+            Shape::Circling(x) => x.effects().for_each(f),
+            Shape::Rays(x) => x.effects().for_each(f),
+            Shape::Led(x) => x.effects().for_each(f),
+            Shape::Inner(x) => std::iter::once(&mut x.effect).for_each(f),
             _ => {}
         }
     }
@@ -1825,12 +1864,20 @@ impl Effect {
 
     /// Give the particles that use pictures of the effect's own their files, by number.
     pub fn set_pictures(&mut self, file: impl Fn(u32) -> Picture) {
-        self.parts.iter_mut().filter_map(|p| p.shape.as_mut()).for_each(|s| s.set_pictures(&file));
+        self.picture_parts(&file);
+    }
+
+    fn picture_parts(&mut self, file: &dyn Fn(u32) -> Picture) {
+        self.parts.iter_mut().filter_map(|p| p.shape.as_mut()).for_each(|s| s.set_pictures(file));
+    }
+
+    fn model_parts(&mut self, file: &dyn Fn(u32) -> Option<String>) {
+        self.parts.iter_mut().filter_map(|p| p.shape.as_mut()).for_each(|s| s.set_models(file));
     }
 
     /// Give the parts that show a model their files, by number (none: nothing is shown).
     pub fn set_models(&mut self, file: impl Fn(u32) -> Option<String>, unported: &mut HashSet<u32>) {
-        self.parts.iter_mut().filter_map(|p| p.shape.as_mut()).for_each(|s| s.set_models(&file));
+        self.model_parts(&file);
         unported.remove(&part_kind(MODEL_PART));
     }
 
@@ -1853,6 +1900,11 @@ impl Effect {
         let stand = self.stand.as_ref();
         let (aim, from, first) = (stand.map(|s| s.aim), stand.map(|s| s.from), stand.map(|s| s.first));
         let mut c = Canvas { rng, order, view, out, sprites, eye, screen, models, aim, from, first };
+        self.draw_on(color, 0, &mut c);
+    }
+
+    /// Draw this tick's parts in `color`, numbered from `base` on.
+    fn draw_on(&mut self, color: u32, base: usize, c: &mut Canvas) {
         for (n, part) in self.parts.iter_mut().enumerate() {
             if part.timing >= i64::from(self.frame) {
                 continue;
@@ -1865,7 +1917,7 @@ impl Effect {
                 },
             };
             if let Some(s) = &mut part.shape {
-                s.draw((at, turned), color, n, &mut c);
+                s.draw((at, turned), color, base + n, c);
             }
         }
         self.frame += 1;
@@ -1885,6 +1937,12 @@ fn part_kind(kind: u16) -> u32 {
 fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut HashSet<u32>) -> Option<Shape> {
     if p.kind == PARTICLE_PART {
         let data = d.get(p.offset as usize..).unwrap_or_default();
+        if data.get(..4) == Some(&WRAPPED.to_le_bytes()[..]) {
+            // Another kind of part, in a particle file.
+            let kind = u16::from_le_bytes(data.get(4..6)?.try_into().ok()?);
+            let part = EffectPart { kind, offset: p.offset + WRAPPED_FROM, ..*p };
+            return if kind == PARTICLE_PART { None } else { shape(d, &part, alpha, rng, unported) };
+        }
         if data.get(..4) == Some(&POLYGONS.to_le_bytes()[..]) {
             let r = PolygonRings::parse(data).inspect_err(|e| log::warn!("effect part: {e:#}"));
             return r.ok().map(Shape::Rings);
@@ -1955,10 +2013,11 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
     }
     match proc.kind {
         k if is_screen(k) => return ScreenPart::parse(k, d, params).map(Shape::Screen),
-        WHIRLWIND | WHIRL_SPHERE | GROWING_WHIRLWIND => {
+        WHIRLWIND | WHIRL_SPHERE | GROWING_WHIRLWIND | FUNNEL => {
             let picture = at + proc.records.get(1).map_or(0, |r| r[1] as usize);
             return Whirl::parse(proc.kind, d, params, picture, rng).map(|w| Shape::Whirl(Box::new(w)));
         }
+        FILE_ARCS => return ArcParams::parse(d, params).ok().map(|p| Shape::Arcs(Arcs::new(p, alpha))),
         THIN_ARCS => return ArcParams::parse(d, params).ok().map(|p| Shape::Arcs(Arcs::thin(p, alpha))),
         WEDGES => return Wedges::parse(d, params).map(Shape::Wedges),
         BREATH => {
@@ -1993,6 +2052,27 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
             unported.insert(part_kind(MODEL_PART));
             return spells::Falling::parse(d, at, &proc.records, rng).map(Shape::Falling);
         }
+        AIMED => {
+            let x = spells::Aimed::parse(d, at, &proc.records, rng, unported);
+            return x.map(|x| Shape::Aimed(Box::new(x)));
+        }
+        CIRCLING | RISING => {
+            let x = inner::Circling::parse(d, at, &proc.records, proc.kind == RISING, rng, unported);
+            return x.map(|x| Shape::Circling(Box::new(x)));
+        }
+        RAYS => {
+            let x = inner::Rays::parse(d, at, &proc.records, rng, unported);
+            return x.map(|x| Shape::Rays(Box::new(x)));
+        }
+        LED | TURNED_LED => {
+            unported.insert(part_kind(MODEL_PART));
+            let x = inner::Led::parse(d, at, &proc.records, proc.kind == TURNED_LED, rng, unported);
+            return x.map(|x| Shape::Led(Box::new(x)));
+        }
+        INNER => {
+            let x = inner::Inner::parse(d, at, &proc.records, rng, unported);
+            return x.map(|x| Shape::Inner(Box::new(x)));
+        }
         OPENING_RING => return OpeningRing::parse(d, params).map(Shape::Opening),
         BANDED_RING => return Band3::parse(d, params).map(Shape::Ring),
         _ => {}
@@ -2014,6 +2094,8 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
 /// blinking blur, and a swing of the stage's light.
 const ARCS: u32 = 0;
 const THIN_ARCS: u32 = 77;
+/// The first again, with settings of the file's own.
+const FILE_ARCS: u32 = 76;
 const WEDGES: u32 = 65;
 const FIRES: u32 = 39;
 const BREATH: u32 = 36;
@@ -2029,6 +2111,16 @@ const FIREBALL: u32 = 44;
 const THREE_FIREBALLS: u32 = 71;
 const CARDS: u32 = 37;
 const FALLING: u32 = 4;
+/// Effects within the effect: around a circle, rising around one, at the ends of lightning, behind the points of a model (which
+/// may turn with the part), and by itself.
+const CIRCLING: u32 = 72;
+const RISING: u32 = 78;
+const RAYS: u32 = 74;
+const LED: u32 = 83;
+const TURNED_LED: u32 = 105;
+const INNER: u32 = 104;
+/// A model and another part that look at the first target.
+const AIMED: u32 = 86;
 /// Needles that fly in, rolling around their way, and the near and far parts of six beams from eyes.
 const NEEDLES: u32 = 45;
 const EYE_BEAMS: [u32; 12] = [46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 60, 61];

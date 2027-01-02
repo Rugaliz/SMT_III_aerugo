@@ -14,6 +14,8 @@ use crate::rng::Rng;
 pub const WHIRLWIND: u32 = 59;
 pub const WHIRL_SPHERE: u32 = 63;
 pub const GROWING_WHIRLWIND: u32 = 68;
+/// The third kind stacked in rings, each wider or narrower than the next, that change colour.
+pub const FUNNEL: u32 = 75;
 pub const OPENING_RING: u32 = 58;
 const COLOR: u32 = 0x8080_8080;
 const RGB: u32 = 0xFF_FFFF;
@@ -85,6 +87,10 @@ pub struct Whirl {
     roll: f32,
     roll_gain: f32,
     tint: u32,
+    /// The colour it ends in.
+    tint_end: u32,
+    /// Strips stacked to this height, and how much further out each lies than the next.
+    stack: Option<[f32; 2]>,
     /// How often the picture repeats along and across a strip.
     tiles: [u32; 2],
     alphas: Vec<u32>,
@@ -133,10 +139,18 @@ impl Whirl {
         let faces = f.u32(o + 0x10)?;
         let wait = f.i32(o + 0x14)?.max(1);
         let sweep = f.pair(o + 0x20)?;
+        // The stacked ones have their height and slant where the others have the climb, and a second colour.
+        let (stacked, mut stack) = (kind == FUNNEL, None);
         // What follows, by kind: width, roll, first reach, and the last fields' start.
         let (kind, width, roll, reach, last) = if sphere {
             let kind = Kind::Sphere { growth: f.f32(0x50)?, gain: f.f32(0x54)?, from: f.i32(0x58)? };
             (kind, f.pair(0x38)?, f.pair(0x40)?, f.pair(0x48)?, 0x5C)
+        } else if stacked {
+            stack = Some(f.pair(0x7C)?);
+            let (incline, up, up_gain) = (f.f32(0x78)?, f.f32(0x8C)?, f.f32(0x90)?);
+            let (growth, gain) = (f.pair(0xA8)?, f.f32(0xB0)?);
+            let kind = Kind::GrowingWind { climb: 0.0, incline, up, up_gain, growth, gain };
+            (kind, f.pair(0x84)?, f.pair(0x98)?, f.pair(0xA0)?, 0xB4)
         } else {
             let (climb, incline, up, up_gain) = (f.f32(0x78)?, f.f32(0x7C)?, f.f32(0x88)?, f.f32(0x8C)?);
             let rest = f.pair(0xA4)?;
@@ -170,7 +184,13 @@ impl Whirl {
             roll: roll[0],
             roll_gain: roll[1],
             tint: f.u32(last)?,
-            tiles: [f.u32(last + 4)?, f.u32(last + 8)?],
+            tint_end: f.u32(if stacked { last + 4 } else { last })?,
+            stack,
+            tiles: if stacked {
+                [f.u32(last + 8)?, f.u32(last + 12)?]
+            } else {
+                [f.u32(last + 4)?, f.u32(last + 8)?]
+            },
             alphas: alphas(faces),
             frame: 0,
             picture: Picture::Own(block_number(d, picture_at, PICTURES)),
@@ -190,7 +210,7 @@ impl Whirl {
     }
 
     fn start(&mut self, n: usize, rng: &mut Rng) {
-        let pairs = self.alphas.len() / 2;
+        let (pairs, number) = (self.alphas.len() / 2, self.strips.len() as f32);
         let random = |[v, r]: [f32; 2], rng: &mut Rng| spread(rng, r) * v;
         let s = &mut self.strips[n];
         s.angle = rng.next_f32() * TURN;
@@ -218,9 +238,13 @@ impl Whirl {
             }
         };
         s.rot = [rng.next_f32() * incline, 0.0, 0.0];
+        let base = self.stack.map_or(0.0, |[height, slant]| {
+            s.reach += (number - n as f32) * slant;
+            height / number * n as f32
+        });
         for k in 0..pairs {
             let a = s.angle + k as f32 * s.step;
-            let (x, y, z) = (cos(a) * s.reach, k as f32 * climb, sin(a) * s.reach);
+            let (x, y, z) = (cos(a) * s.reach, base + k as f32 * climb, sin(a) * s.reach);
             s.points[2 * k] = turn_xyz(s.rot, [x, y, z]);
             s.points[2 * k + 1] = turn_xyz(s.rot, [x, y - s.width, z]);
         }
@@ -268,7 +292,6 @@ impl Whirl {
         if together && self.life < self.frame {
             return None;
         }
-        let whole = color_multiply(self.color, self.tint);
         let left = Fades { fade_in: 0, ..self.fades };
         for n in 0..self.strips.len() {
             let frame = self.strips[n].frame;
@@ -285,6 +308,12 @@ impl Whirl {
                 } else {
                     fade_rate(frame, self.life, self.fades)
                 };
+                let tint = if self.tint == self.tint_end {
+                    self.tint
+                } else {
+                    color_blend(self.tint, self.tint_end, frame as f32 / self.life as f32)
+                };
+                let whole = color_multiply(self.color, tint);
                 self.strips[n].color = color_blend(whole & RGB, whole, rate);
                 self.step(n);
             }
