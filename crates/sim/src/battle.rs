@@ -514,6 +514,8 @@ fn analysis<C: EventHost>(ctx: &mut C, u: &crate::global::Unit) -> battle_panel:
 /// Points on demons' bodies: the middle, the top, and one more for numbers.
 const POINT_MIDDLE: u8 = 0;
 const POINT_CLOSE_UP: u8 = 1;
+/// Where one boss is looked at as it strikes.
+const POINT_STRIKING: u8 = 20;
 const POINT_TOP: u8 = 2;
 const POINT_NUMBERS: u8 = 10;
 
@@ -1068,6 +1070,11 @@ fn fight<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId, b: &mut
         }
     }
     f.marks = b.forms.iter().take(battle_flow::PLACES).map(|form| point(ctx, form, POINT_CLOSE_UP)).collect();
+    f.striking_mark = b
+        .forms
+        .get(battle_flow::FIRST_ENEMY)
+        .filter(|f| f.demon == crate::battle_shots::NOAH)
+        .and_then(|f| point(ctx, f, POINT_STRIKING));
     f.fall_plays = {
         let (sounds, backend) = ctx.sounds();
         sounds.fall_plays(backend)
@@ -1109,8 +1116,9 @@ fn fight<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId, b: &mut
     }
     talk(ctx, b, &mut rng, &mut ev);
     let Some(f) = &mut b.fight else { return false };
-    if let Some((target, direction, distance)) = f.view.take() {
+    if let Some((target, direction, distance, fovy)) = f.view.take() {
         b.camera.look(target, direction, distance);
+        b.camera.fovy = fovy;
     }
     ctx.scene().random = rng;
     for e in ev {

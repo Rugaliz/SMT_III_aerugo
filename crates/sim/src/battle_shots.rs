@@ -7,6 +7,12 @@ use crate::battle_camera::{ALL_DIRECTION, ALL_TARGET, atan};
 use crate::rng::Rng;
 use crate::skill_shot_tables::SKILL_SHOTS;
 
+/// The boss with a point of its own to be looked at as it strikes.
+pub const NOAH: u16 = 0x124;
+
+mod boss_views;
+mod bosses;
+
 type V = [f32; 3];
 
 /// Shots, by number (as the battle asks for them).
@@ -157,6 +163,8 @@ pub struct Info {
     pub calling: bool,
     /// How far apart the enemies stand.
     pub interval: f32,
+    /// Where the first enemy is looked at as it strikes.
+    pub striking_mark: Option<V>,
 }
 
 /// The boss that splits: once it has, the party stands further back, and this is looked at from so far.
@@ -210,6 +218,8 @@ pub struct Shots {
     pub target: V,
     pub direction: V,
     pub distance: f32,
+    /// The angle seen from top to bottom.
+    pub fovy: f32,
     /// The shot, its ticks, and whether its pose counts (not before the first shot).
     pub state: u8,
     frame: u32,
@@ -227,6 +237,7 @@ pub struct Shots {
     hero_frame: u32,
     dice: Dice,
     stand_in: bool,
+    own: bosses::Own,
     /// A flight along the enemies, when a shot is one.
     flight: Option<Flight>,
 }
@@ -427,45 +438,6 @@ fn only(b: &mut [Body], of: usize, kept: impl Fn(usize) -> bool) {
     }
 }
 
-/// A boss whose shot at the start of a skill is its own.
-fn own_start(user: &Body, skill: usize) -> bool {
-    match user.id {
-        0x102 | 0x103 | 0x108 | 0x123..=0x125 => true,
-        0x158 => matches!(skill, 0x10E | 0x111),
-        _ => false,
-    }
-}
-
-/// A boss whose shot of a skill's effect is its own.
-fn own_skill(user: &Body, skill: usize) -> bool {
-    match user.id {
-        0x100 => FORNEUS_SKILLS.contains(&skill),
-        0x102 => skill == 0xAE,
-        0x103 | 0x124 => matches!(skill, 0xA9 | 0xAA | 0xEA),
-        0x108 => matches!(skill, 0xDB..=0xDD),
-        0x10D => skill == 0xE9,
-        0x115 => skill == 0x9B,
-        0x11F => matches!(skill, 0 | 0xA5 | 0xF2),
-        0x120 => skill == 0xC9,
-        0x123 => skill == 0xAB,
-        0x125 => matches!(skill, 0xAC | 0xF1 | 0xFE),
-        0x146..=0x148 => skill == 0,
-        0x156 => skill == 0xEB,
-        0x157 => skill == 0x103,
-        0x158 => skill == 0x111,
-        0x161 => skill == 0x9F,
-        _ => false,
-    }
-}
-
-/// Whether a shot `kind` with a boss and the other side is that boss's alone: as the user, and as the first target.
-fn own_across(user: &Body, target: &Body, kind: i32) -> bool {
-    let of_user = matches!(user.id, 0x102 | 0x103 | 0x108 | 0x11F | 0x123..=0x125 | 0x141 | 0x156..=0x158);
-    let of_target =
-        matches!(target.id, 0x102 | 0x103 | 0x108 | 0x10D | 0x11F | 0x123..=0x125 | 0x156..=0x158);
-    of_user && matches!(kind, 0 | 1) || of_target
-}
-
 /// A boss so tall that the shots it shares with the other side are another kind.
 fn tall_boss(f: &Body) -> bool {
     f.id >= 0x100 && f.height() > 500.0
@@ -634,14 +606,14 @@ impl Shots {
 
     fn start(&mut self, b: &mut [Body], i: &Info, rng: &mut Rng) -> Option<u8> {
         (self.stand_in, self.flight) = (false, None);
-        self.on = true;
+        (self.on, self.fovy) = (true, FOVY);
         match self.state {
             COMMAND | COMMAND_BAD => self.command(b, i),
             TARGETS => {
                 self.choosing(b, i);
                 self.floor();
             }
-            ATTACK => self.attack_start(b, i),
+            ATTACK => self.attack_start(b, i, rng),
             SKILL_START => {
                 self.skill_info(b, i, rng);
                 return Some(CUT_USER);
@@ -883,7 +855,7 @@ impl Shots {
         }
         let own = i.formation == 9 && boss.is_some_and(|n| b[n].id == 0x123);
         if own || i.formation == 13 {
-            return self.stand_in(b, "this boss's command view");
+            return boss.into_iter().for_each(|n| self.before_a_boss(b, a, n));
         }
         let Some(low) = heights(side(b, true)) else { return };
         let n = side(b, true).count() as f32;
@@ -989,11 +961,11 @@ impl Shots {
         (0..b.len()).find(|n| i.targets & 1 << n != 0).unwrap_or(i.user)
     }
 
-    fn attack_start(&mut self, b: &mut [Body], i: &Info) {
+    fn attack_start(&mut self, b: &mut [Body], i: &Info, rng: &mut Rng) {
         let t = Self::first(b, i);
         let across = b[i.user].enemy != b[t].enemy;
-        if own_skill(&b[i.user], i.skill) {
-            return self.stand_in(b, "a boss's own shot");
+        if self.boss_acts(b, i, rng) {
+            return;
         }
         pop(b, true, false);
         if i.targets.count_ones() != 1 {
@@ -1238,8 +1210,11 @@ impl Shots {
     fn user_start(&mut self, b: &mut [Body], i: &Info, rng: &mut Rng) {
         pop(b, true, true);
         self.hero_frame = 0;
-        if own_start(&b[i.user], i.skill) || guest_shots(&b[i.user], i.skill) {
-            return self.stand_in(b, "a boss's own shot");
+        if guest_shots(&b[i.user], i.skill) {
+            return self.stand_in(b, "the guest's own shot");
+        }
+        if self.boss_opens(b, i, rng) {
+            return;
         }
         if self.hero_run(b, i, rng) {
             return;
@@ -1256,7 +1231,7 @@ impl Shots {
                 self.closing = Closing { target: self.target, distance: self.distance, rate: 1.0, add: 0.0 };
                 self.target = lerp(b[i.user].point(), self.target, 0.5);
             }
-            2 | 10 => self.attack_start(b, i),
+            2 | 10 => self.attack_start(b, i, rng),
             3 => self.over(b, i, t, i.user, DEG_20),
             4 => self.targets_side(b, i),
             8 => {
@@ -1268,7 +1243,7 @@ impl Shots {
     }
 
     fn user_run(&mut self, b: &mut [Body], i: &Info, rng: &mut Rng) {
-        if self.hero_run(b, i, rng) {
+        if self.boss_opening(b, i) || self.hero_run(b, i, rng) {
             return;
         }
         if self.is_heros(b, i) && self.info.table == 6 {
@@ -1344,12 +1319,13 @@ impl Shots {
         if b[u].id == FORNEUS && self.forneus(b, i) || CROWD.contains(&b[u].id) && self.crowd(b, i, t) {
             return;
         }
-        let own = b[u].id != FORNEUS && own_skill(&b[u], i.skill);
-        let own = own || across && own_across(&b[u], &b[t], self.info.targets.into());
-        if own || guest_shots(&b[u], i.skill) {
-            return self.stand_in(b, "a boss's own shot");
+        if guest_shots(&b[u], i.skill) {
+            return self.stand_in(b, "the guest's own shot");
         }
-        if across && self.with_a_boss(b, i, t) {
+        if self.boss_acts(b, i, rng) {
+            return;
+        }
+        if across && (self.boss_strikes(b, i, rng, t) || self.with_a_boss(b, i, rng, t)) {
             return;
         }
         if self.is_heros(b, i) && HERO_SKILLS.iter().any(|h| h.0 == i.skill) {
@@ -1399,7 +1375,7 @@ impl Shots {
     }
 
     fn targets_run(&mut self, b: &mut [Body], i: &Info, rng: &mut Rng) {
-        if self.crowd_run(b, i) || self.hero_run(b, i, rng) {
+        if self.crowd_run(b, i) || self.boss_goes_on(b, i, rng) || self.hero_run(b, i, rng) {
             return;
         }
         match self.info.targets {
@@ -1496,7 +1472,7 @@ impl Shots {
 
     /// The targets' whole side from the front.
     /// The shots with a tall boss and the other side. Whether one was taken.
-    fn with_a_boss(&mut self, b: &mut [Body], i: &Info, t: usize) -> bool {
+    fn with_a_boss(&mut self, b: &mut [Body], i: &Info, rng: &mut Rng, t: usize) -> bool {
         let (u, one) = (i.user, i.targets.count_ones() < 2);
         let kind = i32::from(self.info.targets);
         if (b[u].id, kind) == (0x114, 10) || (b[u].id, kind, one) == (0x116, 1, false) {
@@ -1518,6 +1494,9 @@ impl Shots {
                 10 => self.over_a_side(b, u, t),
                 _ => return false,
             }
+            return true;
+        }
+        if self.boss_struck(b, i, rng, t) {
             return true;
         }
         let struck = tall_boss(&b[t]) && matches!(kind, 9 | 11);
@@ -1923,23 +1902,21 @@ mod tests {
     }
 
     #[test]
-    fn bosses_keep_the_usual_shots_but_for_their_own_skills() {
+    fn a_boss_grown_tall_shares_other_shots() {
         let mut b = stage();
         b[4].id = FORNEUS;
-        assert!(!own_start(&b[4], 0) && !own_skill(&b[4], 0) && own_skill(&b[4], 10));
-        assert!(!own_across(&b[4], &b[0], 1) && !own_across(&b[0], &b[4], 1) && !tall_boss(&b[4]));
-        // Grown tall, it shares other shots with the party.
+        assert!(!tall_boss(&b[4]));
         b[4].h = 1200.0;
         assert!(tall_boss(&b[4]));
         for kind in [0, 1, 9, 10, 11] {
             let mut s = Shots::new([1, 2, 3, 4]);
             s.info.targets = kind;
-            assert!(s.with_a_boss(&mut b, &info(4, 1, 0), 0), "{kind}");
+            assert!(s.with_a_boss(&mut b, &info(4, 1, 0), &mut Rng::seeded(1), 0), "{kind}");
             assert!(s.distance > 0.0 && len(s.direction) > 0.5);
         }
         let mut s = Shots::new([1, 2, 3, 4]);
         s.info.targets = 2;
-        assert!(!s.with_a_boss(&mut b, &info(0, 1 << 4, 0), 4));
+        assert!(!s.with_a_boss(&mut b, &info(0, 1 << 4, 0), &mut Rng::seeded(1), 4));
     }
 
     #[test]

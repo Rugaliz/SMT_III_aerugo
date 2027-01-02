@@ -1,9 +1,9 @@
 //! Points on demons' bodies: the model's bone each hangs from and where it is from there. Generated; do not edit.
 
 /// Points of demons by number and kind: 0 where the target cursor stands, 1 where close-ups look, 2 the top (where numbers rise from), 10 another for
-/// numbers.
+/// numbers, 20 where the one boss it is given for is looked at as it strikes.
 #[rustfmt::skip]
-pub static POINTS: [(u16, u8, &str, [f32; 3]); 1380] = [
+pub static POINTS: [(u16, u8, &str, [f32; 3]); 1381] = [
     (0, 0, "Bip01 Pelvis", [1.1037616, 0.097770765, -0.36250585]),
     (0, 1, "Bip01 脊椎2", [10.35242, -0.14241621, 1.4707432]),
     (0, 2, "Bip01 Head", [31.175638, 0.06603344, -2.4402552]),
@@ -1384,4 +1384,5 @@ pub static POINTS: [(u16, u8, &str, [f32; 3]); 1380] = [
     (367, 1, "Bip01 脊椎2", [10.35242, -0.14241621, 1.4707432]),
     (367, 2, "Bip01 Head", [31.175638, 0.06603344, -2.4402552]),
     (367, 10, "Bip01 L Hand", [8.136036, 2.4668756, 1.3286682]),
+    (292, 20, "b head", [653.3187, -3.4359255, -702.6863]),
 ];

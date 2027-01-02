@@ -1174,7 +1174,9 @@ pub struct Fight {
     /// skill was sent back or drained.
     shots: Shots,
     pub marks: Vec<Option<[f32; 3]>>,
-    pub view: Option<([f32; 3], [f32; 3], f32)>,
+    /// Where the first enemy is looked at as it strikes, if it has such a point.
+    pub striking_mark: Option<[f32; 3]>,
+    pub view: Option<([f32; 3], [f32; 3], f32, f32)>,
     returned: bool,
     icons_lost: bool,
     menu_stays: u8,
@@ -1685,6 +1687,7 @@ impl Fight {
             returned: self.returned,
             calling: action.is_some_and(|a| a.stock.is_some()),
             interval: self.enemy_gap,
+            striking_mark: self.striking_mark,
         };
         if !self.shots.seeded() {
             // The original seeds this generator by the clock; here it follows the battle's, without drawing from it.
@@ -1710,7 +1713,7 @@ impl Fight {
             }
         }
         if self.shots.on {
-            self.view = Some((self.shots.target, self.shots.direction, self.shots.distance));
+            self.view = Some((self.shots.target, self.shots.direction, self.shots.distance, self.shots.fovy));
         }
     }
 
