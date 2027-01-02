@@ -115,6 +115,8 @@ pub mod sky;
 mod sky_tables;
 pub mod sound;
 pub mod sound_ids;
+pub mod sound_packs;
+pub mod steps;
 pub mod talk;
 pub mod talk_tables;
 pub mod terminal;

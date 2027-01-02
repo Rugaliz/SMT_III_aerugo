@@ -252,6 +252,15 @@ impl Animator {
         (len > 0.0).then(|| (l.current.time / len, len, clip.looping))
     }
 
+    /// The layer's current state (when fading, the one it leaves): how many times it has played through, its clip's
+    /// length and whether that loops.
+    pub fn current(&self, layer: usize) -> Option<(f32, f32, bool)> {
+        let now = self.layers.get(layer)?.current;
+        let clip = self.clip(layer, now.state)?;
+        let len = clip.length();
+        (len > 0.0).then(|| (now.time / len, len, clip.looping))
+    }
+
     /// Run the layer made for a part of the scenery as scripts want it (asked every tick): `state` is the part's own
     /// state and clip. A layer with nothing to play takes the state up; one that plays the part's clip has all of the
     /// animator run at `speed`; `go` lets it on to the state its motion parameter leads to. Without speed, the

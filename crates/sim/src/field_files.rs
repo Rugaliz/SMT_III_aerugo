@@ -62,6 +62,8 @@ pub struct Door {
     pub camera_lens: u8,
     pub camera: String,
     pub music: u8,
+    /// The sound of steps beyond it, from 1 (0: as before).
+    pub steps: u8,
     /// Bit 1: a script runs after arriving.
     pub after_flag: u8,
     pub after_script: String,
@@ -127,6 +129,7 @@ pub fn parse_doors(d: &[u8]) -> Result<Vec<Door>> {
             camera_lens: r[69],
             camera: name(&r[70..70 + NAME_BYTES]),
             music: r[82],
+            steps: r[83],
             after_flag: r[84],
             after_script: name(&r[85..DOOR_BYTES]),
         })

@@ -903,6 +903,10 @@ pub trait SceneView {
     fn motion_ended(&self, id: i32) -> bool;
     /// The frame the unit's motion `motion` is at, unless it is still blending into it.
     fn motion_frame(&self, id: i32, motion: i32) -> Option<i32>;
+    /// The frame of whatever motion the unit is in.
+    fn frame(&self, _id: i32) -> i32 {
+        0
+    }
     /// Start motion `motion` (none: the one it starts with) of group `group` of a unit, blending over `blend`
     /// seconds.
     fn play_group(&mut self, id: i32, group: usize, motion: Option<i32>, blend: f32);
@@ -2155,7 +2159,8 @@ impl SceneState {
             e.event == self.event && (e.cameras.is_empty() || e.cameras.contains(&name))
         });
         self.camera_shadow = shadow.copied().or(self.camera_shadow);
-        self.effects.tick(self.event, camera.as_deref());
+        let stage = self.field.as_ref().map_or("", |f| f.prefab.as_str());
+        self.effects.tick(self.event, camera.as_deref(), stage);
         self.draw_effects();
     }
 
@@ -2665,6 +2670,11 @@ impl Unit {
     /// Whether a script has set its motion since the last call.
     pub fn take_scripted(&mut self) -> bool {
         std::mem::take(&mut self.scripted)
+    }
+
+    /// The motion it is in.
+    pub fn motion(&self) -> i32 {
+        self.motion
     }
 
     /// Its motion is changed from outside.

@@ -79,7 +79,7 @@ const NO_INPUT: i32 = 8;
 const STOP_TICKS: i32 = 2;
 
 /// The player's motions.
-mod motion {
+pub(crate) mod motion {
     pub const RUN: i32 = 1;
     pub const WALK: i32 = 4;
     pub const RIGHT: i32 = 5;
@@ -145,6 +145,8 @@ pub struct Walk {
     /// How far the camera turns along by itself (0..1).
     auto_turn: f32,
     stopping: i32,
+    /// The motion last asked for.
+    pub wanted: i32,
     /// The motion (0: a script's) and the last one walking changed to.
     motion: i32,
     changed: i32,
@@ -463,6 +465,10 @@ impl Walk {
     }
 
     /// The encounter pack of the encounter area the last step was on (0: none).
+    pub fn ground(&self) -> u8 {
+        self.body.ground
+    }
+
     pub fn encounter_area(&self) -> i32 {
         self.body.encounters
     }
@@ -579,6 +585,7 @@ impl Walk {
             *s = if (*s - p).abs() < 1.0 { p } else { *s + (p - *s) / 3.0 };
         }
         self.turn(wrapped(goal), careful);
+        self.wanted = motion;
         if self.fixed.is_some() || self.locked {
             return if free { self.change_motion(motion) } else { None };
         }

@@ -42,6 +42,8 @@ use crate::script_process::{self, ScriptProcessHost};
 use crate::sequence::{self, CallData, SequenceHooks};
 use crate::shop;
 use crate::sky;
+use crate::sound_packs;
+use crate::steps;
 use crate::talk::{self, Talk};
 use crate::terminal;
 use crate::title::color_tag;
@@ -316,10 +318,13 @@ pub struct FieldState {
     plain_picture: bool,
     picture_darkens: bool,
     /// How many pictures there are.
-    pub(crate) pictures: i32,
+    pub pictures: i32,
     /// The base of the field's sound numbers, whether the field is still being entered (music waits), and the field
     /// before.
     sounds: i32,
+    /// The kind of ground beyond the last door that named one, and the frame of the player's motion a tick ago.
+    door_steps: i32,
+    step_frame: i32,
     starting: bool,
     old_field: i32,
     /// The area (from 0) this one was entered from.
@@ -413,6 +418,8 @@ impl Default for FieldState {
             picture_darkens: false,
             pictures: 0,
             sounds: 0,
+            door_steps: 0,
+            step_frame: 0,
             starting: false,
             old_field: 0,
             old_area: -1,
@@ -642,6 +649,9 @@ fn go_through<C: ScriptProcessHost>(
         ctx.field().music = i32::from(door.music);
     }
     let f = ctx.field();
+    if door.steps != 0 {
+        f.door_steps = i32::from(door.steps) - 1;
+    }
     f.dark = door.zone != 0;
     f.walk.lens = door.camera_lens.into();
     if door.after_flag != 0 {
@@ -2112,6 +2122,10 @@ fn start<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, back: bool, data: Opti
         log::info!("field {} area {} at {}", entry.field, entry.area, entry.point);
         (f.entry, f.restoring, f.restore_heading, f.passage) = (entry, false, None, None);
     }
+    let field = ctx.field().entry.field;
+    for key in sound_packs::of_field(field) {
+        ctx.sounds().0.load_effects(&key);
+    }
     let f = ctx.field();
     f.phase = 0;
     s.start(PROCESS, PRIORITY, 0, 0, Some(ProcessFn(run::<C>)), None, None);
@@ -2602,6 +2616,7 @@ fn walk<C: ScriptProcessHost>(ctx: &mut C) {
             let still = ctx.field().field == STILL_ON_STAIRS;
             let change = ctx.field().walk.walk_on(way, still);
             show_walked(ctx);
+            footsteps(ctx, None);
             return change_motion(ctx, change);
         }
         Some(Passage::Ladder(step)) => {
@@ -2620,7 +2635,7 @@ fn walk<C: ScriptProcessHost>(ctx: &mut C) {
         u.place.pos = std::array::from_fn(|k| u.place.pos[k] + by[k]);
     }
     if !ctx.field().pad {
-        return;
+        return footsteps(ctx, None);
     }
     let input = ctx.walk_input();
     let free = ctx.scene().following;
@@ -2636,7 +2651,31 @@ fn walk<C: ScriptProcessHost>(ctx: &mut C) {
         automap::walked_onto(&mut ctx.global().automap, field, area, i32::from(b));
     }
     show_walked(ctx);
+    let wanted = ctx.field().walk.wanted;
+    footsteps(ctx, Some(wanted));
     change_motion(ctx, change);
+}
+
+/// The player's steps are heard; `wanted`: the motion walking asks for (none: a script moves them).
+fn footsteps<C: ScriptProcessHost>(ctx: &mut C, wanted: Option<i32>) {
+    let (scene, view) = ctx.scene_view();
+    let (eye, target) = scene.view_from();
+    let Some(u) = scene.player_unit() else { return };
+    let (motion, frame) = (u.motion(), view.frame(u.id));
+    let away = (0..3).map(|i| (eye[i] - target[i]).powi(2)).sum::<f32>().sqrt();
+    let f = ctx.field();
+    let frames = [std::mem::replace(&mut f.step_frame, frame), frame];
+    let ground = (f.walk.ground(), f.door_steps);
+    let away = f.walk.fixed().map(|_| away);
+    let wanted = wanted.unwrap_or(motion);
+    for (n, loud) in steps::heard((motion, wanted), frames, ground, away, &mut ctx.scene().random) {
+        let f = ctx.field();
+        let (field, area, base) = (f.field, f.area - 1, f.sounds);
+        let Some((is_id, v)) = field_music::sound(field, area, base, n, ctx.global()) else { continue };
+        let (sounds, backend) = ctx.sounds();
+        let id = if is_id { v } else { sounds.effect_id(v) };
+        sounds.play_effect_loud(backend, id, loud as f32 / 128.0);
+    }
 }
 
 /// One tick of the camera following the player.

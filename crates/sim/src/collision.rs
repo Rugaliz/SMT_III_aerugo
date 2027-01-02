@@ -15,6 +15,8 @@ const PLACE_NAME: u32 = 0x1000;
 const AREA_NAME: u32 = 0x800;
 /// Areas that put an encounter pack in force.
 const ENCOUNTERS: u32 = 0x2000;
+/// Areas that say what the ground is made of.
+const GROUND: u32 = 0x200;
 /// Areas checked before the area names and slopes, which they rule out: encounters, footsteps, sky and water,
 /// and a kind with no effect here; and one checked between the area names and the slopes.
 const BEFORE_NAMES: u32 = 0x2000 | 0x200 | 0x8000 | 0x400;
@@ -234,6 +236,8 @@ pub struct Body {
     pub blocks: Vec<u8>,
     /// The encounter pack of the last encounter area the last move was on (0: none; kept while not moving).
     pub encounters: i32,
+    /// The kind of ground it is on (0: none is named; found anew by every check).
+    pub ground: u8,
 }
 
 /// A name's number, if it is one.
@@ -259,6 +263,8 @@ impl Body {
             self.place = name(u32::from(f.names.place));
         } else if a & ENCOUNTERS != 0 {
             self.encounters = i32::from(f.names.encounters);
+        } else if a & GROUND != 0 {
+            self.ground = f.names.ground;
         } else if a & BEFORE_NAMES == 0 && a & AREA_NAME != 0 {
             self.blocks.push(f.names.block);
             if f.names.area != 0 {
@@ -384,6 +390,7 @@ impl Collision {
     /// Move a body to `to` (the feet). Where it ends up when it touches something.
     pub fn check(&self, body: &mut Body, to: Vec3) -> Option<Vec3> {
         (body.floor, body.slope, body.place) = (None, None, None);
+        body.ground = 0;
         body.blocks.clear();
         let mut pos = to;
         pos[1] -= BODY_HEIGHT;

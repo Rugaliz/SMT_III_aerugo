@@ -9,6 +9,7 @@ use crate::scene;
 use crate::script::Script;
 use crate::script_process::{self, EVENT_SCRIPT_PRIORITY, ScriptProcessHost};
 use crate::sequence::{CallData, SequenceHooks};
+use crate::sound_packs;
 
 /// Sequence number of events.
 pub const SEQUENCE: i32 = 8;
@@ -159,6 +160,9 @@ fn load<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Optio
         }
         4 => {
             let special = special_loads(no);
+            for key in sound_packs::of_event(no) {
+                ctx.sounds().0.load_effects(key);
+            }
             let e = ctx.event();
             e.step = if special.is_empty() { 6 } else { 5 };
             e.special = special;

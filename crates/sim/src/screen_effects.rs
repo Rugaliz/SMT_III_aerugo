@@ -368,6 +368,9 @@ struct DistortionParams {
 
 /// The opening event, which tunes every effect.
 const OPENING: i32 = 601;
+/// The flags of what has happened before in events 655 and 723.
+pub const MET_FLAG: i32 = 68;
+pub const CHOSEN_FLAG: i32 = 0xE80;
 /// Its first camera.
 const OPENING_CAMERA: &str = "cam01";
 /// A turn, as rotations are given in radians and drawn in half turns of 3.14.
@@ -471,6 +474,14 @@ pub struct ScreenEffects {
     blur_params: BlurParams,
     blur_target: BlurParams,
     blur_base: BlurParams,
+    /// How long, and how strongly, single events' blurs have been on; and what has happened before in two of them.
+    blur_ticks: i32,
+    blur_rise: f32,
+    pub met_before: bool,
+    pub chosen_before: bool,
+    /// How far the screen is faded and how bright the fade's colour is, and whether framed pictures show.
+    pub fade: (f32, f32),
+    pub framed: bool,
     /// The ripple: switch, shown, set by scripts, change start, and its parts' times (made at first use).
     ripple: Switch,
     ripple_params: RippleParams,
@@ -708,7 +719,7 @@ impl ScreenEffects {
     }
 
     /// One tick in `event`, seen from `camera`.
-    pub fn tick(&mut self, event: i32, camera: Option<&str>) {
+    pub fn tick(&mut self, event: i32, camera: Option<&str>, stage: &str) {
         self.screen_blur.step();
         let m = self.multi.step();
         if let Some(r) = m.swap {
@@ -746,14 +757,24 @@ impl ScreenEffects {
         let first = camera == Some(OPENING_CAMERA);
         let filter = self.draw_filter();
         // The filter drawn last tick is what the disc looks at.
-        let multi = if self.multi.on { self.draw_multi(opening, first) } else { Layer::default() };
+        let multi = if self.multi.on {
+            self.draw_multi(event, first, camera.unwrap_or_default(), stage)
+        } else {
+            Layer::default()
+        };
         let distortion = match self.field_distortion.take() {
             Some(d) => self.draw_field_distortion(&d),
-            None if self.distortion.on => self.draw_distortion(opening, first),
+            None if self.distortion.on => {
+                self.draw_distortion(event, first, camera.unwrap_or_default(), stage)
+            }
             None => Distortion::default(),
         };
         let blur = if self.blur.on {
-            self.draw_blur()
+            let mut l = self.draw_blur(event);
+            if event != 0 {
+                self.blur_of_event(&mut l, event, camera.unwrap_or_default(), stage);
+            }
+            l
         } else if opening && camera.is_some() && !first {
             self.draw_extra()
         } else {
@@ -812,7 +833,7 @@ impl ScreenEffects {
         d.hold_filter = std::mem::take(&mut e.hold_filter);
     }
 
-    fn draw_multi(&mut self, opening: bool, first: bool) -> Layer {
+    fn draw_multi(&mut self, event: i32, first: bool, camera: &str, stage: &str) -> Layer {
         let p = self.multi_params;
         let c = self.multi.color();
         let mut l = Layer {
@@ -825,7 +846,8 @@ impl ScreenEffects {
             offset: [0.0; 2],
             aside: 0.0,
         };
-        if !opening {
+        if event != OPENING {
+            self.multi_of_event(&mut l, event, camera, stage);
             return l;
         }
         if first {
@@ -851,7 +873,7 @@ impl ScreenEffects {
         l
     }
 
-    fn draw_distortion(&mut self, opening: bool, first: bool) -> Distortion {
+    fn draw_distortion(&mut self, event: i32, first: bool, camera: &str, stage: &str) -> Distortion {
         let p = self.distortion_params;
         let c = self.distortion.color();
         let alpha = (self.distortion.alpha as f32 / 128.0 * 2.4).min(0.8);
@@ -871,7 +893,10 @@ impl ScreenEffects {
             haze_size: 1.0,
         };
         let mut haze_speed = HAZE_SPEED;
-        if opening {
+        let mut speed = p.speed * 4.0;
+        if event != OPENING {
+            self.distortion_of_event(&mut d, (&mut speed, &mut haze_speed), event, camera, stage);
+        } else {
             d.strength[0] *= 1.5;
             d.strength[1] *= 2.0;
             if first {
@@ -889,11 +914,12 @@ impl ScreenEffects {
             }
         }
         // Weak distortion also moves less.
+        let alpha = d.color[3];
         if alpha < 0.2 {
             d.strength = d.strength.map(|s| s * alpha * 5.0);
         }
         self.distortion_time += 0.005;
-        d.time = self.distortion_time * p.speed * 4.0;
+        d.time = self.distortion_time * speed;
         self.haze_rotation -= haze_speed;
         d.haze_rotation = self.haze_rotation - haze_speed;
         d
@@ -933,7 +959,8 @@ impl ScreenEffects {
     }
 
     /// The opening event's faint trails after its first camera.
-    fn draw_blur(&self) -> Layer {
+    fn draw_blur(&self, event: i32) -> Layer {
+        let in_event = event != 0;
         let p = self.blur_params;
         let mut rotation = p.rotate / TURN;
         if rotation.abs() < STILL {
@@ -944,6 +971,11 @@ impl ScreenEffects {
         let mut blend = Blend::Alpha;
         // Colours over full brightness are scaled down and added instead.
         let over = match p.blend {
+            // (But for two events.)
+            1 | 0x44 if [661, 693].contains(&event) => {
+                (0..3).for_each(|i| c[i] /= most.max(1.0));
+                None
+            }
             1 | 0x44 => (most > 1.0).then(|| {
                 blend = Blend::Add;
                 ALPHA_OVER
@@ -959,15 +991,291 @@ impl ScreenEffects {
             c[3] += (most - base) * 0.5;
         }
         c[3] = c[3].max(0.0);
+        // In events it turns in or out less, and is stronger.
+        let scale = match p.scale {
+            s if !in_event => s,
+            s if s < 1.0 => 1.0 - (1.0 - s) / 3.0,
+            s => (s - 1.0) * 0.4 + 1.0,
+        };
+        if in_event {
+            c[3] = (c[3] * 1.1).min(1.0);
+        }
         Layer {
             blend,
             rotation,
-            scale: p.scale,
+            scale,
             color: c,
             center: [0.5, 0.5],
             area: 0.0,
             offset: p.center.map(|v| v as f32),
             aside: 0.0,
+        }
+    }
+
+    /// What single events change about the multiple blur.
+    fn multi_of_event(&mut self, l: &mut Layer, event: i32, camera: &str, stage: &str) {
+        let (alpha, area) = (&mut l.color[3], &mut l.area);
+        let mut by = |a: f32, r: f32| (*alpha, *area) = (*alpha * a, *area * r);
+        match event {
+            634 if stage == "f634_050" => match camera {
+                "cam01" | "cam02" => {
+                    l.center = [l.center[0] - 0.01, l.center[1] - 0.025];
+                }
+                "cam03" => {
+                    by(1.2, 1.2);
+                    l.center[1] *= 1.2;
+                }
+                _ => {}
+            },
+            651 if stage == "f651_001" && ["cam10", "cam11"].contains(&camera) => by(0.6, 1.0),
+            661 if stage == "f661_010" => match camera {
+                "cam06" | "cam07" => by(0.8, 1.2),
+                "cam08" | "cam09" => {
+                    by(0.8, 1.4);
+                    l.center[1] *= 1.2;
+                }
+                "cam10" => {
+                    by(0.6, 1.2);
+                    l.center = [0.5, 0.556];
+                }
+                _ => {}
+            },
+            674 if l.blend == Blend::Add && ["cam09c", "cam12"].contains(&camera) => by(0.8, 1.0),
+            674 if l.blend == Blend::Add && camera != "cam09" => {
+                by(1.0, 1.3);
+                (l.color[0], l.color[1]) = (l.color[0] * 0.5, l.color[1] * 0.8);
+            }
+            681 if ["cam02", "cam08"].contains(&camera) => {
+                by(1.3, 3.5);
+                l.blend = Blend::Add;
+                l.center[1] = if camera == "cam02" { 0.7 } else { 0.83 };
+            }
+            681 if camera == "cam07" => l.blend = Blend::Add,
+            731 if !self.chosen_before => {
+                by(1.0, 1.5);
+                l.color[0] *= 0.6;
+            }
+            750 => by(1.0, 2.5),
+            _ => {}
+        }
+    }
+
+    /// What single events change about the distortion and its haze: with it, how fast it moves and the haze turns.
+    fn distortion_of_event(
+        &mut self,
+        d: &mut Distortion,
+        (speed, haze_speed): (&mut f32, &mut f32),
+        event: i32,
+        camera: &str,
+        stage: &str,
+    ) {
+        let (fade, bright) = self.fade;
+        let mut by = |a: f32, one: f32, two: f32| {
+            d.color[3] *= a;
+            d.strength = [d.strength[0] * one, d.strength[1] * two];
+        };
+        match event {
+            614 | 704 | 705 => {
+                by(3.0, 1.2, 4.0);
+                (d.blend, d.haze_alpha, *speed) = (Blend::Alpha, 1.0, 0.5);
+            }
+            615 => {
+                let a = d.color[3];
+                d.haze_alpha = a * -0.1;
+                d.strength = d.strength.map(|s| s * a * 1.1);
+            }
+            617 => d.color[3] = (d.color[3] * 0.8).min(0.4),
+            628 => by(0.6, 0.8, 0.8),
+            629 => (*speed, d.strength) = (0.5, [0.25, 0.055]),
+            634 => by(1.0, 0.6, 0.6),
+            646 if stage == "f646_004" => {
+                (*speed, d.strength, d.haze_alpha, d.color[3]) = (0.7, [0.3, 1.0], -0.2, 0.3);
+            }
+            651 => {
+                d.color[3] = (d.color[3] * 0.8).min(0.66);
+                let share = d.color[3] / 0.66;
+                d.strength = d.strength.map(|s| s * share);
+                *speed *= 1.4 * share;
+                if camera == "cam11" {
+                    d.haze_alpha = share * 0.2;
+                }
+            }
+            671 => {
+                by(0.6, 1.5, 2.0);
+                *speed = 1.5;
+                d.haze_alpha = d.color[3] * if stage == "f671_030" { -0.1 } else { -0.45 };
+            }
+            674 if d.blend != Blend::Add => by(1.0, 0.3, 0.8),
+            674 if camera == "cam25" => {
+                by(0.4, 0.5, 1.0);
+                (d.color[1], d.color[2]) = (d.color[1] * 0.2, d.color[2] * 0.2);
+                (d.center, d.offset, d.haze_alpha) = ([0.5; 2], [0.0; 2], 1.0);
+            }
+            682 => {
+                by(1.0, 1.5, 2.0);
+                *speed = 1.5;
+                (d.color[0], d.color[2]) = (d.color[0] * 0.6, d.color[2] * 0.6);
+            }
+            693 => {
+                by(0.8, 0.4, 0.6);
+                *speed *= 0.8;
+                d.haze_alpha = -0.1;
+            }
+            710..=722 => {
+                d.haze_alpha = match fade {
+                    f if f <= 0.1 => 0.0,
+                    f if bright > 0.5 => f * 0.4,
+                    f => f * -0.4,
+                };
+                if !self.framed {
+                    by(0.8, 0.2, 0.8);
+                }
+                let first = ["01cam_01", "01cam_02", "01cam_03"].contains(&camera);
+                if event == 718 && (first || ["01cam_04", "01cam_05"].contains(&camera)) {
+                    d.color = [d.color[0] * 0.8, d.color[1] * 0.8, d.color[2] * 0.8, d.color[3] * 0.6];
+                    d.strength = d.strength.map(|s| s * 1.2);
+                    *speed *= 1.5;
+                    *haze_speed *= 1.2;
+                    (d.haze_alpha, d.haze_size) = (if first { -0.25 } else { -0.2 }, 0.7);
+                }
+                if event == 719 && ["01cam_04", "01cam_12", "01cam_13", "01cam_14"].contains(&camera) {
+                    d.color[3] *= 0.6;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What single events change about the blur, by the camera and the stage they show.
+    fn blur_of_event(&mut self, l: &mut Layer, event: i32, camera: &str, stage: &str) {
+        let given = self.blur_params;
+        let add = l.blend == Blend::Add;
+        let c = &mut l.color;
+        let by = |c: &mut [f32; 4], k: [f32; 4]| (0..4).for_each(|i| c[i] *= k[i]);
+        match event {
+            // (The opening's own centre is a little below the middle.)
+            601 if add => {
+                l.scale = 0.98;
+                (l.center, l.offset) = ([0.5, 0.53], [0.0; 2]);
+            }
+            614 | 704 => l.scale = 0.995,
+            617 => {
+                l.scale = 0.99;
+                c[3] *= 0.7;
+            }
+            628 if !add => {
+                c[3] *= 0.7;
+                // It ends after a while with this camera.
+                if camera != "c02" {
+                    self.blur_ticks = 0;
+                } else if self.blur_ticks == 44 {
+                    c[3] = 0.0;
+                } else {
+                    self.blur_ticks += 1;
+                }
+            }
+            634 if add && stage == "f634_050" && camera == "cam11" => c[3] *= 0.7,
+            646 if stage == "f646_004" => {
+                l.scale = 1.01;
+                c[3] *= 0.4;
+            }
+            651 if stage == "f651_001" && ["cam10", "cam11"].contains(&camera) => c[3] *= 0.7,
+            655 if self.met_before => {
+                if add {
+                    c[3] *= 1.2;
+                }
+            }
+            655 if !add => {
+                (l.rotation, l.scale) = (0.0, 1.0);
+                c[3] *= 0.3;
+            }
+            655 if camera == "cam03" => c[3] *= 0.7,
+            661 if stage == "f661_010" => match camera {
+                "cam06" => by(c, [1.0, 1.0, 0.7, 0.7]),
+                "cam07" => {
+                    (l.center, l.offset) = ([0.36, 0.8], [0.0; 2]);
+                    c[3] *= 0.7;
+                }
+                "cam09" => c[3] *= 1.2,
+                "cam10" => c[3] = (c[3] * 1.3).min(0.85),
+                "cam11" => {
+                    l.rotation = -0.02;
+                    c[3] *= 1.2;
+                }
+                _ => {}
+            },
+            671 => l.blend = Blend::Alpha,
+            674 if add && camera == "cam25" => by(c, [1.0, 0.6, 0.6, 0.4]),
+            682 if [1, 0x44].contains(&given.blend) => l.blend = Blend::Off,
+            693 if stage == "f693_020" => {
+                l.scale = 0.998;
+                *c = [0.8, 0.9, 1.0, 0.5];
+            }
+            697 => c[3] *= if camera == "cam01" { 0.5 } else { 0.7 },
+            703 if stage == "f676_030" => {
+                l.scale *= 0.99;
+                l.blend = Blend::Alpha;
+                c[3] *= 1.3;
+            }
+            705 if add => {
+                l.scale -= 0.01;
+                by(c, [0.7, 0.7, 1.0, 0.6 * 0.9]);
+            }
+            705 => c[3] *= 0.6 * 0.9,
+            699 => match stage {
+                "f699_010" => by(c, [1.0, 0.5, 0.5, 1.0]),
+                "f699_020" | "f699_030" | "f699_040" => by(c, [1.0, 0.5, 0.5, 0.4]),
+                _ => c[3] *= 0.9,
+            },
+            715 => by(c, [0.8, 0.8, 1.0, 0.35]),
+            718 | 719 => by(c, [0.6, 0.6, 0.6, 0.4]),
+            723 if self.chosen_before => {
+                c[3] *= 0.7;
+                (c[1], c[2]) = (c[1].max(0.89), c[2].max(0.4));
+                match camera {
+                    "Camera03" | "Camera04" | "Camera05" | "Camera06" => c[3] *= 1.1,
+                    "Camera07" => {
+                        c[1] = 0.95;
+                        by(c, [1.0, 1.0, 0.6, 1.1]);
+                    }
+                    _ => {}
+                }
+            }
+            723 if ["camera02", "camera03", "camera04"].contains(&camera) => by(c, [1.0, 0.8, 1.0, 1.3]),
+            723 => c[3] *= 0.7,
+            726 if stage == "f726_010" => {
+                l.scale *= 0.99;
+                by(c, [1.2, 1.2, 1.2, 1.0]);
+            }
+            726 => {
+                if add && c[3] < 0.4 {
+                    c[3] *= 2.0;
+                }
+                if l.scale == 1.0 {
+                    l.scale = 0.99;
+                }
+            }
+            750 => {
+                c[3] *= 0.5;
+                l.scale = given.scale;
+            }
+            740..=749 => {
+                if event == 748 {
+                    self.blur_rise =
+                        if camera == "01cam_10" { (self.blur_rise + 0.02).min(1.0) } else { 0.6 };
+                    c[3] *= self.blur_rise;
+                }
+                if c[3] > 0.7 {
+                    if ![741, 742].contains(&event) {
+                        c[3] = 0.7;
+                    }
+                    l.scale = given.scale;
+                }
+                if l.scale >= 1.0 {
+                    c[3] *= 0.85;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1140,10 +1448,10 @@ mod tests {
         let mut e = ScreenEffects::default();
         assert_eq!((e.screen_blur.on, e.screen_blur.alpha, e.screen_blur.scale), (false, 0x60, 0x10));
         e.screen_blur.set(4, 0, 0x20);
-        e.tick(0, None);
+        e.tick(0, None, "");
         assert_eq!((e.screen_blur.on, e.screen_blur.alpha, e.screen_blur.scale), (true, 0x48, 0x14));
         for _ in 0..3 {
-            e.tick(0, None);
+            e.tick(0, None, "");
         }
         assert_eq!((e.screen_blur.alpha, e.screen_blur.scale), (0, 0x20));
         e.blurs_off();
@@ -1154,15 +1462,15 @@ mod tests {
     fn bright_alpha_blurs_turn_additive() {
         let mut e = ScreenEffects::default();
         e.show_blur([0x80, 0x80, 0x80, 0x60], 0x44, 0.0, 0.986, [-6, 26], true);
-        e.tick(0, None);
+        e.tick(0, None, "");
         let b = e.drawn().blur;
         assert_eq!((b.blend, b.color, b.offset), (Blend::Alpha, [1.0, 1.0, 1.0, 0.75], [-6.0, 26.0]));
         e.show_blur([0xC0, 0x60, 0x60, 0x40], 0x44, 0.0, 1.0, [0, 0], true);
-        e.tick(0, None);
+        e.tick(0, None, "");
         let b = e.drawn().blur;
         assert_eq!((b.blend, b.color), (Blend::Add, [1.0, 0.5, 0.5, 0.5]));
         e.blur_off(0);
-        e.tick(0, None);
+        e.tick(0, None, "");
         assert_eq!(e.drawn().blur.blend, Blend::Off);
     }
 
@@ -1173,16 +1481,16 @@ mod tests {
         e.set_ripple_color([128, 128, 128, 148]);
         e.set_ripple_area(448, [0, -224]);
         e.ripple_on(0);
-        e.tick(0, None);
+        e.tick(0, None, "");
         let r = e.drawn().ripple;
         assert_eq!((r.drops[0], r.drops[1][3], r.power), ([0.5, 1.0, 2.0, 0.5], 0.0, 0.8));
-        e.tick(0, None);
-        e.tick(0, None);
+        e.tick(0, None, "");
+        e.tick(0, None, "");
         // The first part is drawn past 1, then starts again; the second follows 0.2 behind.
         let d = e.drawn().ripple.drops;
         assert_eq!((d[0][3], d[1][3]), (1.5, 1.3));
         e.ripple_off(0);
-        e.tick(0, None);
+        e.tick(0, None, "");
         assert_eq!(e.drawn().ripple, Ripple::default());
     }
 
@@ -1195,11 +1503,11 @@ mod tests {
         e.set_blur(0.0, 0.5, 1);
         e.set_blur_color([128, 128, 128, 0]);
         e.blur_swap(4);
-        e.tick(0, None);
+        e.tick(0, None, "");
         let b = e.drawn().blur;
         assert_eq!((b.blend, b.color[3]), (Blend::Alpha, 57.0 / 128.0));
         assert!((b.scale - 0.8).abs() < 1e-6);
-        (0..3).for_each(|_| e.tick(0, None));
+        (0..3).for_each(|_| e.tick(0, None, ""));
         assert_eq!(e.drawn().blur.blend, Blend::Off);
     }
 
@@ -1209,15 +1517,37 @@ mod tests {
         e.set_filter(0);
         e.set_filter_color([255, 255, 255, 255]);
         e.filter_on(60);
-        e.tick(0, None);
+        e.tick(0, None, "");
         assert_eq!(e.drawn().filter.color, [1.0, 1.0, 1.0, 4.0 / 128.0]);
         for _ in 0..59 {
-            e.tick(0, None);
+            e.tick(0, None, "");
         }
         assert_eq!(e.drawn().filter.color[3], 1.0);
         e.filter_off(0);
-        e.tick(0, None);
+        e.tick(0, None, "");
         assert_eq!(e.drawn().filter.blend, Blend::Off);
+    }
+
+    #[test]
+    fn blurs_are_tamed_in_events() {
+        let mut e = ScreenEffects::default();
+        e.set_blur(0.0, 0.9, 1);
+        e.set_blur_color([128, 128, 128, 75]);
+        e.blur_on(0);
+        e.tick(0, None, "");
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        let b = e.drawn().blur;
+        assert!(near(b.scale, 0.9) && near(b.color[3], 0.586) && b.blend == Blend::Add);
+        e.tick(600, None, "");
+        let b = e.drawn().blur;
+        assert!(near(b.scale, 0.9667) && near(b.color[3], 0.6445));
+        e.tick(718, None, "");
+        let b = e.drawn().blur;
+        assert!(near(b.color[0], 0.6) && near(b.color[3], 0.2578));
+        // A stage and a camera of one event.
+        e.tick(661, Some("cam06"), "f661_010");
+        let b = e.drawn().blur;
+        assert!(near(b.color[2], 0.7) && near(b.color[3], 0.4512));
     }
 
     #[test]
@@ -1227,17 +1557,17 @@ mod tests {
         e.set_multi_blur_color([128, 128, 128, 95]);
         e.set_multi_blur_area(360, [3, -30]);
         e.multi_blur_on(0);
-        e.tick(601, Some("cam01"));
+        e.tick(601, Some("cam01"), "");
         let m = e.drawn().multi;
         assert_eq!((m.blend, m.center[1]), (Blend::Alpha, 0.75));
         assert!((m.area - 360.0 / 224.0 * 0.6).abs() < 1e-6);
         assert!((m.color[3] - 95.0 / 128.0 * 1.1).abs() < 1e-6);
         assert_eq!(e.drawn().blur.blend, Blend::Off);
-        e.tick(601, Some("cam02"));
+        e.tick(601, Some("cam02"), "");
         assert_eq!(e.drawn().multi.center[1], 0.778);
         assert_eq!(e.drawn().blur.blend, Blend::Add);
         e.blurs_off();
-        e.tick(601, Some("cam02"));
+        e.tick(601, Some("cam02"), "");
         assert_eq!(e.drawn().multi.blend, Blend::Off);
     }
 }

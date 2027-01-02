@@ -1297,6 +1297,15 @@ fn screen_blur(scene: &SceneState, (w, h): (u32, u32)) -> ScreenBlur {
     }
 }
 
+/// The frame a clip is at that has played through `time` times.
+fn frame_of((time, length, loops): (f32, f32, bool)) -> Option<i32> {
+    let frames = (length * aerugo_sim::GAME_TICK_HZ as f32) as i32;
+    if frames == 0 {
+        return None;
+    }
+    Some(if loops || time < 1.0 { (time * frames as f32) as i32 % frames } else { frames - 1 })
+}
+
 impl SceneView for SceneScreen {
     fn show_field(&mut self, field: &FieldModel) {
         match self.load(&field.bundle, &field.dir, &field.prefab) {
@@ -1431,12 +1440,12 @@ impl SceneView for SceneScreen {
     fn motion_frame(&self, id: i32, motion: i32) -> Option<i32> {
         let name = format!("{motion:02}");
         let mut states = self.units.get(&id)?.instance.animators.iter();
-        let (time, length, loops) = states.find_map(|(_, a)| a.settled_in(0, &name))?;
-        let frames = (length * aerugo_sim::GAME_TICK_HZ as f32) as i32;
-        if frames == 0 {
-            return None;
-        }
-        Some(if loops || time < 1.0 { (time * frames as f32) as i32 % frames } else { frames - 1 })
+        frame_of(states.find_map(|(_, a)| a.settled_in(0, &name))?)
+    }
+
+    fn frame(&self, id: i32) -> i32 {
+        let Some(u) = self.units.get(&id) else { return 0 };
+        u.instance.animators.iter().find_map(|(_, a)| a.current(0)).and_then(frame_of).unwrap_or(0)
     }
 
     fn play_group(&mut self, id: i32, group: usize, motion: Option<i32>, blend: f32) {

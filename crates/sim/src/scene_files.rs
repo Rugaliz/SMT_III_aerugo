@@ -240,6 +240,8 @@ pub struct FaceNames {
     pub area: u8,
     pub block: u8,
     pub encounters: i16,
+    /// The kind of ground, for the sound of steps.
+    pub ground: u8,
 }
 
 /// The shape of an area on the ground, around its point.
@@ -306,6 +308,7 @@ const FACE: usize = 0x24;
 const FACE_CORNERS: usize = 0x0C;
 /// Where a face's floor, place and area names are.
 const FACE_FLOOR: usize = 4;
+const FACE_GROUND: usize = 5;
 const FACE_PLACE: usize = 8;
 const FACE_AREA: usize = 11;
 const FACE_BLOCK: usize = 10;
@@ -589,6 +592,7 @@ impl FieldObjects {
                 area: *d.get(o + FACE_AREA).context("collision face")?,
                 block: *d.get(o + FACE_BLOCK).context("collision face")?,
                 encounters: u16_at(d, o + FACE_ENCOUNTERS)? as i16,
+                ground: *d.get(o + FACE_GROUND).context("collision face")?,
             };
             let mut face = FieldFace { attributes: u32_at(d, o)?, names, corners: Vec::new() };
             for c in 0..corners {

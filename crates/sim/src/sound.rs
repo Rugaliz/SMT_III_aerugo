@@ -367,7 +367,8 @@ impl Sounds {
         self.play_effect_loud(b, id, 1.0);
     }
 
-    fn play_effect_loud(&mut self, b: &mut dyn SoundBackend, id: i32, loud: f32) {
+    /// Play the effect with this id this loud (1: as it is).
+    pub fn play_effect_loud(&mut self, b: &mut dyn SoundBackend, id: i32, loud: f32) {
         let id = self.english_id(id);
         let Some((def, clip)) = self.effects.get(&id) else {
             log::debug!("sound effect {id:#x} is not loaded");
@@ -378,6 +379,7 @@ impl Sounds {
             return;
         };
         let group = if MUSIC_GROUP_EFFECTS.contains(&id) { Group::Music } else { Group::Effect };
+        log::debug!("sound effect {id:#x}, loudness {loud:.2}");
         c.playing = clip.as_ref().map(|clip| b.play(clip, group, def.looping, loud, 0.0));
         c.id = id;
     }

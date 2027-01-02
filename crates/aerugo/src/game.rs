@@ -18,6 +18,7 @@ use aerugo_sim::name_entry::{NameEntry, NameEntryHost, NameEntryView};
 use aerugo_sim::names::{NameKind, Names};
 use aerugo_sim::save::{Place, SaveFile, Slot};
 use aerugo_sim::scene::{SceneHost, SceneState, SceneView};
+use aerugo_sim::screen_effects;
 use aerugo_sim::script_process::ScriptProcessHost;
 use aerugo_sim::sequence::{self, SequenceHooks, SequenceHost};
 use aerugo_sim::settings::{self, Settings};
@@ -453,6 +454,11 @@ impl KernelHost for Game {
             self.scene.lip_event(&e, english, &mut self.scene_screen);
         }
         self.scene.speech = self.message_manager.speech(self.sounds.voice_playing());
+        let before = [screen_effects::MET_FLAG, screen_effects::CHOSEN_FLAG].map(|f| self.global.flag(f));
+        [self.scene.effects.met_before, self.scene.effects.chosen_before] = before;
+        let [r, g, b, a] = self.fade.layer().map(|v| (f32::from(v) / 128.0).min(1.0));
+        self.scene.effects.fade = (a, (r + g + b) / 3.0);
+        self.scene.effects.framed = self.field.pictures > 0;
         self.scene.tick(&mut self.scene_screen);
         // The encounter blur runs every tick, with a scene or without.
         self.scene.effects.tick_encounter();
