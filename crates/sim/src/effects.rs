@@ -13,6 +13,7 @@ use crate::flash::{self, Fades, FlashShape, fade_rate};
 use crate::particles::{DEGREE, FrameBillboard, ParticleEffect, Picture, SpriteBatch, rotation, spread};
 use crate::rings::{POLYGONS, PolygonRings};
 use crate::rng::Rng;
+use crate::scene::{quat_mul, quat_y};
 use crate::whirl::{GROWING_WHIRLWIND, OPENING_RING, OpeningRing, WHIRL_SPHERE, WHIRLWIND, Whirl};
 
 /// Kinds of parts that hold a procedure, and the procedure of lightning spheres.
@@ -966,6 +967,10 @@ enum Shape {
     Wedges(Wedges),
     Fires(Box<Fires>),
     Radiating(Box<Radiating>),
+    /// A lightning sphere that grows.
+    Swelling(Box<Swelling>),
+    /// Bolts that strike all around.
+    Storm(Vec<(V3, Bolts)>),
     /// Swings the stage's light, once.
     LightSwing(bool),
 }
@@ -976,6 +981,8 @@ struct ModelPart {
     number: u32,
     prefab: Option<String>,
     scale: f32,
+    /// Turned about the vertical by this much more.
+    turn: f32,
 }
 
 /// A model an effect draws this tick.
@@ -1065,7 +1072,7 @@ impl Shape {
                 key: (0, n),
                 prefab,
                 pos: at,
-                rot: turned,
+                rot: quat_mul(turned, quat_y(m.turn)),
                 scale: m.scale,
                 color,
             })),
@@ -1084,6 +1091,14 @@ impl Shape {
             }
             Shape::Fires(f) => f.draw(at, turned, color, n, c),
             Shape::Radiating(r) => r.draw(at, turned, color, n, c),
+            Shape::Swelling(s) => s.draw(at, color, c),
+            Shape::Storm(bolts) => {
+                for (from, b) in bolts {
+                    b.set_position(add(at, *from));
+                    b.color = color;
+                    c.out.extend(b.draw(c.rng, c.view));
+                }
+            }
             Shape::LightSwing(done) => c.screen.swing |= !std::mem::replace(done, true),
         }
     }
@@ -1109,6 +1124,8 @@ impl Shape {
             | Shape::Bolts(_)
             | Shape::Screen(_)
             | Shape::Fires(_)
+            | Shape::Swelling(_)
+            | Shape::Storm(_)
             | Shape::LightSwing(_) => {}
         }
     }
@@ -1254,6 +1271,158 @@ impl Breath {
         self.frame += 1;
         Some(((add(at, scaled(ahead, self.reach)), [0.0, half.sin(), 0.0, half.cos()]), color))
     }
+}
+
+/// A lightning sphere that grows, stays, and grows once more as it fades.
+#[derive(Clone, Debug, PartialEq)]
+struct Swelling {
+    arcs: Arcs,
+    /// The ticks it grows for and how large it starts and by how much it grows; when it grows again, likewise; and how many
+    /// ticks it takes to fade from there.
+    grows: (i32, f32, f32),
+    again: (i32, f32, f32),
+    fades: i32,
+    frame: i32,
+}
+
+/// How long the second growth takes.
+const AGAIN: i32 = 15;
+
+impl Swelling {
+    fn new(greater: bool) -> Self {
+        let p = ArcParams {
+            blend: 2,
+            number: 8,
+            repeat: 1,
+            width: if greater { 1150.0 } else { 250.0 },
+            height: if greater { 1150.0 } else { 250.0 },
+            refraction: 0.15,
+            interval: 8,
+            refresh: 8,
+            split: 13,
+            width_center: 2.555,
+            color_center: 0xFFFF_FFFF,
+            width_border: if greater { 1.025 } else { 0.775 },
+            color_border: 0xE1FF_5640,
+            width_edge: if greater { 4.75 } else { 4.25 },
+            color_edge: 0x0080_2000,
+            ..ArcParams::default()
+        };
+        let (grows, again, fades) = if greater {
+            ((45, 200.0, 950.0), (60, 1050.0, 150.0), 15)
+        } else {
+            ((30, 100.0, 150.0), (45, 250.0, 150.0), 35)
+        };
+        Self { arcs: Arcs::new(p, 0.0), grows, again, fades, frame: 0 }
+    }
+
+    fn draw(&mut self, at: V3, color: u32, c: &mut Canvas) {
+        let n = self.frame;
+        self.frame += 1;
+        let (ticks, from, by) = self.grows;
+        let (start, large, more) = self.again;
+        let size = if n <= ticks {
+            Some(n as f32 / ticks as f32 * by + from)
+        } else if (start..=start + AGAIN).contains(&n) {
+            Some((n - start) as f32 / AGAIN as f32 * more + large)
+        } else {
+            None
+        };
+        if let Some(s) = size {
+            (self.arcs.p.width, self.arcs.p.height) = (s, s);
+        }
+        self.arcs.p.pos[..3].copy_from_slice(&at);
+        self.arcs.color =
+            if n >= start { color_blend(color, 0, (n - start) as f32 / self.fades as f32) } else { color };
+        c.out.extend(self.arcs.draw(c.rng, c.view));
+    }
+}
+
+/// Storms of bolts that rise from around a point and lean outward: how many, how far apart two and two stand around it, how
+/// far from it along and across, the most they lean beyond the least, and how often they are drawn anew.
+struct StormKind {
+    number: usize,
+    step: f32,
+    reach: [f32; 2],
+    lean: f32,
+    interval: i32,
+    refresh: i32,
+}
+
+/// The least a bolt leans, and how high it is at most.
+const LEAST_LEAN: f32 = 0.087_266_46;
+const BOLT_HEIGHT: f32 = 500.0;
+/// Bolts shorter than this have fewer, smaller bends.
+const SHORT_BOLT: f32 = 300.0;
+
+fn storm(kind: u32, alpha: f32, rng: &mut Rng) -> Option<Vec<(V3, Bolts)>> {
+    let sixth = std::f32::consts::FRAC_PI_3;
+    let k = match kind {
+        21 => StormKind {
+            number: 12,
+            step: sixth,
+            reach: [100.0; 2],
+            lean: 0.872_664_63,
+            interval: 4,
+            refresh: 10,
+        },
+        22 => StormKind {
+            number: 30,
+            step: 0.418_879_06,
+            reach: [500.0, 250.0],
+            lean: 0.959_931_1,
+            interval: 4,
+            refresh: 10,
+        },
+        23 => StormKind {
+            number: 12,
+            step: sixth,
+            reach: [100.0; 2],
+            lean: 0.959_931_1,
+            interval: 1,
+            refresh: 3,
+        },
+        _ => return None,
+    };
+    let mut out = Vec::with_capacity(k.number);
+    let (mut turn, mut way) = (0.0f32, [0.0f32; 2]);
+    for n in 0..k.number {
+        if n % 2 == 0 {
+            way = [cos(turn), sin(turn)];
+            turn += k.step;
+        }
+        let width = spread(rng, 0.5);
+        let foot = if kind == 22 {
+            let x = spread(rng, 0.25) * k.reach[0] * way[0];
+            [x, 0.0, spread(rng, 0.25) * k.reach[1] * way[1]]
+        } else {
+            let far = spread(rng, 0.25);
+            [way[0] * far * k.reach[0], 0.0, way[1] * far * k.reach[1]]
+        };
+        let lean = rng.next_f32() * k.lean + LEAST_LEAN;
+        let height = spread(rng, 0.65) * BOLT_HEIGHT;
+        let top = turn_about(-lean, [way[1], 0.0, -way[0]], [0.0, -height, 0.0]);
+        let (refraction, split) = if height < SHORT_BOLT {
+            (plus_minus(rng) * 2.5 + 5.0, rng.next_u32() % 5 + 5)
+        } else {
+            (plus_minus(rng) * 5.0 + 10.0, rng.next_u32() % 6 + 15)
+        };
+        let p = BoltParams {
+            ends: [[top[0] + foot[0], top[1], top[2] + foot[2]], foot],
+            blend: 2,
+            number: 1,
+            life: 1,
+            refraction,
+            interval: k.interval,
+            refresh: k.refresh,
+            split: split as u16,
+            width_border: width * 1.25,
+            width_edge: width * 12.5,
+            colors: [0x0080_2000, 0xFF80_2020, 0xFFFF_FFFF],
+        };
+        out.push((foot, Bolts::new(p, alpha, rng)));
+    }
+    Some(out)
 }
 
 /// Fireballs one after another, each of parts that start one after another, set out across the view.
@@ -1705,7 +1874,7 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
         // (Unported until the effect says which files its models are.)
         unported.insert(part_kind(MODEL_PART));
         let number = block_number(d, p.offset as usize, MODELS);
-        return Some(Shape::Model(ModelPart { number, prefab: None, scale: 1.0 }));
+        return Some(Shape::Model(ModelPart { number, prefab: None, scale: 1.0, turn: 0.0 }));
     }
     if !PROCEDURE_PARTS.contains(&p.kind) {
         unported.insert(part_kind(p.kind));
@@ -1728,6 +1897,12 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
         if proc.kind == BLINKING_BLUR {
             return ScreenPart::blinking(proc.param).map(Shape::Screen);
         }
+        if matches!(proc.kind, GREAT_SPHERE | GREATEST_SPHERE) {
+            return Some(Shape::Swelling(Box::new(Swelling::new(proc.kind == GREATEST_SPHERE))));
+        }
+        if let Some(s) = storm(proc.kind, alpha, rng) {
+            return Some(Shape::Storm(s));
+        }
         if proc.kind == LIGHT_SWING {
             return Some(Shape::LightSwing(false));
         }
@@ -1749,6 +1924,14 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
         BREATH => {
             let b = Breath::parse(d, at, &proc.records, rng, unported);
             return b.map(|b| Shape::Breath(Box::new(b)));
+        }
+        ICE => {
+            // A model that stands turned at random, about one way or the other.
+            let number = block_number(d, params, MODELS);
+            let half = std::f32::consts::PI;
+            let turn = plus_minus(rng) * 0.872_664_63 + if rng.next_u32() & 1 != 0 { half } else { 0.0 };
+            unported.insert(part_kind(MODEL_PART));
+            return Some(Shape::Model(ModelPart { number, prefab: None, scale: 1.0, turn }));
         }
         FIRES => {
             return Fires::parse(d, at, &proc.records, rng, unported).map(|f| Shape::Fires(Box::new(f)));
@@ -1784,6 +1967,10 @@ const BREATH: u32 = 36;
 const RADIATING: u32 = 62;
 const BLINKING_BLUR: u32 = 10;
 const LIGHT_SWING: u32 = 43;
+/// Two lightning spheres that grow, and a model of ice.
+const GREAT_SPHERE: u32 = 34;
+const GREATEST_SPHERE: u32 = 35;
+const ICE: u32 = 40;
 
 /// Where a part goes around the effect's centre (None for placements not ported).
 fn place(centre: V3, rot: [f32; 4], p: PartPlace) -> Option<V3> {
@@ -1834,7 +2021,7 @@ mod tests {
     fn a_breath_faces_the_targets_then_sweeps() {
         let angle = 100.0 * DEGREE;
         let mut b = Breath {
-            smoke: Shape::Model(ModelPart { number: 0, prefab: None, scale: 1.0 }),
+            smoke: Shape::Model(ModelPart { number: 0, prefab: None, scale: 1.0, turn: 0.0 }),
             start: 10,
             life: 60,
             fade: 10,
@@ -2013,6 +2200,41 @@ mod tests {
         assert_eq!(color_blend(0x00FF_FFFF, 0x80FF_FFFF, 0.5), 0x40FF_FFFF);
         assert_eq!(color_multiply(0x8080_8080, 0x8080_8080), 0x8080_8080);
         assert_eq!(color_multiply(0x4080_8080, 0x8080_8080), 0x4080_8080);
+    }
+
+    #[test]
+    fn storms_lean_outward_and_spheres_grow() {
+        let mut rng = Rng::seeded(5);
+        for (kind, number) in [(21, 12), (22, 30), (23, 12)] {
+            let s = storm(kind, 0.0, &mut rng).expect("a storm");
+            assert_eq!(s.len(), number);
+            for (foot, b) in &s {
+                let top = b.ends[0];
+                let out = |v: V3| (v[0] * v[0] + v[2] * v[2]).sqrt();
+                assert!(top[1] < -100.0 && out(top) > out(*foot) && (5..=20).contains(&b.p.split), "{top:?}");
+            }
+        }
+        assert!(storm(24, 0.0, &mut rng).is_none());
+        let mut s = Swelling::new(false);
+        let (mut out, mut sprites, mut order) = (Vec::new(), Vec::new(), Rng::seeded(2));
+        let (eye, mut screen, mut models) = (Eye::default(), Overlay::default(), Vec::new());
+        let mut sizes = Vec::new();
+        for _ in 0..61 {
+            let mut c = Canvas {
+                rng: &mut rng,
+                order: &mut order,
+                view: [0.0, 0.0, 1.0],
+                out: &mut out,
+                sprites: &mut sprites,
+                eye: &eye,
+                screen: &mut screen,
+                models: &mut models,
+                aim: None,
+            };
+            s.draw([0.0; 3], COLOR, &mut c);
+            sizes.push(s.arcs.p.width);
+        }
+        assert_eq!([sizes[0], sizes[30], sizes[40], sizes[60]], [100.0, 250.0, 250.0, 400.0]);
     }
 
     #[test]

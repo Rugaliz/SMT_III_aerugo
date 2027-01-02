@@ -11,6 +11,7 @@ use crate::battle_panel::{self, Gauge};
 use crate::battle_rewards::{self, Ask, Results};
 use crate::battle_script;
 use crate::battle_shadows;
+use crate::battle_shots::{self, guest_cameras::GUEST_CAMERAS};
 use crate::battle_talk;
 use crate::battle_tint::Tint;
 use crate::battle_units::{self, Form, Load};
@@ -243,6 +244,8 @@ struct Battle {
     path_light: Option<i32>,
     /// The model the camera goes with, and the points it looks at and stands at.
     model_camera: Option<(i32, [usize; 2])>,
+    /// The guest's skill whose cameras run.
+    guest_camera: Option<GuestCameras>,
     /// What the banner says before the turns start; the party stands further back until then.
     notice: battle_panel::Banner,
     stands_back: bool,
@@ -974,6 +977,87 @@ fn prepare_enemies<C: EventHost>(ctx: &mut C, fight: &mut Fight) {
     }
 }
 
+/// The bundle with skills' models.
+const SKILL_MODELS: &str = "sobed_pb";
+
+/// The cameras of a skill of the guest's: how long it has run, and the camera running with its model's unit.
+#[derive(Clone, Copy, Debug)]
+struct GuestCameras {
+    skill: usize,
+    user: usize,
+    ticks: i32,
+    running: Option<(usize, i32)>,
+}
+
+/// One tick of the cameras of the guest's skill: the latest begun shows, from points of its model, which stands where the
+/// guest does.
+fn run_guest_cameras<C: EventHost>(
+    ctx: &mut C,
+    (cameras, camera): (&mut Option<GuestCameras>, &mut BattleCamera),
+    placed: &[Form],
+    f: &mut Fight,
+    old_view: &mut Option<BattleCamera>,
+) {
+    let Some(mut g) = cameras.take() else { return };
+    let n = g.ticks;
+    g.ticks += 1;
+    let now =
+        GUEST_CAMERAS.iter().rposition(|c| c.skill == g.skill && (c.from..c.from + c.ticks).contains(&n));
+    let over = !GUEST_CAMERAS.iter().any(|c| c.skill == g.skill && n < c.from + c.ticks);
+    let acts = (battle_shots::ATTACK..=battle_shots::CUT_SECOND).contains(&f.shots.state);
+    let changed = g.running.map(|r| r.0) != now;
+    if changed && let Some((_, id)) = g.running.take() {
+        scene::remove_unit(ctx, id);
+    }
+    if over || !acts {
+        if let Some((_, id)) = g.running {
+            scene::remove_unit(ctx, id);
+        }
+        return;
+    }
+    *cameras = Some(g);
+    let Some(k) = now else { return };
+    let c = &GUEST_CAMERAS[k];
+    let target = f.target_of_action().and_then(|t| placed.get(t)).map_or(0, |t| t.demon);
+    let others = match battle_shots::guest_sees(c.skill, target) {
+        battle_shots::GuestView::Own => return,
+        battle_shots::GuestView::Fixed => {
+            if n == c.from {
+                let x = |p: usize| placed.get(p).map_or(0.0, |f| f.pos[0]);
+                f.shots.guest_view(x(g.user) < f.target_of_action().map_or(0.0, x));
+            }
+            return;
+        }
+        battle_shots::GuestView::Model { others } => others,
+    };
+    let id = match g.running {
+        Some((_, id)) => id,
+        None => {
+            let key = format!("so{:03x}", c.skill);
+            let prefab = format!("{key}_{}", c.model);
+            let id = scene::add_unit_model(ctx, SKILL_MODELS, &format!("dds3data/sobed_pb/{key}"), &prefab);
+            ctx.scene().start_motion(id, 0, 0, 0, 2);
+            g.running = Some((k, id));
+            *cameras = Some(g);
+            id
+        }
+    };
+    let forms = standing(placed, f);
+    let (pos, rot) = (forms[g.user].pos, forms[g.user].rot);
+    if let Some(u) = ctx.scene().unit_mut(id) {
+        (u.place.pos, u.place.rot) = (pos, rot);
+    }
+    let (scene, view) = ctx.scene_view();
+    let unit = scene.units.iter().find(|u| u.id == id);
+    let point = |n: usize| view.bone_point(unit?, &format!("node{n:03}"), [0.0; 3]);
+    let [at, eye] = if others { c.others } else { c.points };
+    if let (Some(at), Some(eye)) = (point(at), point(eye)) {
+        *old_view = None;
+        camera.look_between(at, eye);
+        camera.fovy = if c.skill < 0x10B { 50f32 } else { 55.0 }.to_radians();
+    }
+}
+
 /// The turns: started once both sides stand, run each tick, and the party's units handed back at the end. Whether
 /// the battle is over.
 fn fight<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId, b: &mut Battle) -> bool {
@@ -1073,7 +1157,7 @@ fn fight<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId, b: &mut
     f.striking_mark = b
         .forms
         .get(battle_flow::FIRST_ENEMY)
-        .filter(|f| f.demon == crate::battle_shots::NOAH)
+        .filter(|f| f.demon == battle_shots::NOAH)
         .and_then(|f| point(ctx, f, POINT_STRIKING));
     f.fall_plays = {
         let (sounds, backend) = ctx.sounds();
@@ -1120,6 +1204,7 @@ fn fight<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId, b: &mut
         b.camera.look(target, direction, distance);
         b.camera.fovy = fovy;
     }
+    run_guest_cameras(ctx, (&mut b.guest_camera, &mut b.camera), &b.forms, f, &mut b.old_view);
     ctx.scene().random = rng;
     for e in ev {
         match e {
@@ -1403,6 +1488,12 @@ fn fight<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId, b: &mut
                 // Where the turns have put everyone.
                 let forms = standing(&b.forms, f);
                 b.playground.start(ctx, &forms, what, (place, ticks), (user, on_enemies));
+                if let battle_flow::Effect::Skill { skill, on_target: false } = what
+                    && GUEST_CAMERAS.iter().any(|c| c.skill == skill)
+                    && !forms[user].enemy
+                {
+                    b.guest_camera = Some(GuestCameras { skill, user, ticks: 0, running: None });
+                }
             }
             Event::Joins(demon) => {
                 let g = ctx.global();

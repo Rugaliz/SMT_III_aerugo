@@ -1172,7 +1172,7 @@ pub struct Fight {
     pub banner: Banner,
     /// The camera's shots, the points close-ups look at by place, where the camera stands now, and whether the last
     /// skill was sent back or drained.
-    shots: Shots,
+    pub shots: Shots,
     pub marks: Vec<Option<[f32; 3]>>,
     /// Where the first enemy is looked at as it strikes, if it has such a point.
     pub striking_mark: Option<[f32; 3]>,
@@ -1656,6 +1656,11 @@ impl Fight {
                 }
             })
             .collect()
+    }
+
+    /// The first target of the action under way.
+    pub fn target_of_action(&self) -> Option<usize> {
+        self.actions.last().filter(|a| a.select != 0).map(|a| a.select.trailing_zeros() as usize)
     }
 
     /// One tick of the shot on, with the units it moves, turns, shows and hides.

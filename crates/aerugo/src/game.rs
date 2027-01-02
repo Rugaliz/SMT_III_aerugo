@@ -371,6 +371,11 @@ impl Game {
         for flag in numbers("AERUGO_FLAGS") {
             if flag < 0 { self.global.clear_flag(-flag) } else { self.global.set_flag(flag) }
         }
+        // `AERUGO_SKILLS=<skill>,...`: what the hero knows, to look at skills.
+        let skills = numbers("AERUGO_SKILLS");
+        if let Some(hero) = self.global.party.iter_mut().find(|u| u.id == 0).filter(|_| !skills.is_empty()) {
+            hero.skills = skills;
+        }
         // `AERUGO_SCRIPT=<procedure>`: one of the field's scripts to try.
         self.field.tried_script = std::env::var("AERUGO_SCRIPT").ok();
         if battle.is_some() {

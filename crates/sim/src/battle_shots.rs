@@ -12,6 +12,8 @@ pub const NOAH: u16 = 0x124;
 
 mod boss_views;
 mod bosses;
+pub mod guest_cameras;
+pub use bosses::{GuestView, guest_sees};
 
 type V = [f32; 3];
 
@@ -236,7 +238,6 @@ pub struct Shots {
     closing_end: V,
     hero_frame: u32,
     dice: Dice,
-    stand_in: bool,
     own: bosses::Own,
     /// A flight along the enemies, when a shot is one.
     flight: Option<Flight>,
@@ -514,11 +515,6 @@ const FORNEUS_VIEWS: [(V, V); 4] = [
     ([764.5, -706.7, 639.2], [-0.6054, 0.3837, -0.6973]),
 ];
 
-/// Guests with shots of their own for these skills.
-fn guest_shots(user: &Body, skill: usize) -> bool {
-    matches!(user.id, 0xC0 | 0x153..=0x155) && matches!(skill, 263 | 264 | 267 | 269)
-}
-
 /// Views from high over the field: the point looked at and the way, for users left and right of the middle.
 type High = [(V, V); 2];
 const TOP_ENEMY: High = [
@@ -596,16 +592,8 @@ impl Shots {
         next
     }
 
-    /// The view of the whole stage, for shots that are not ported.
-    fn stand_in(&mut self, b: &mut [Body], what: &str) {
-        log::debug!("battle: {what} is not ported: the usual view stands in");
-        show_all(b, true);
-        (self.target, self.direction, self.distance) = (ALL_TARGET, ALL_DIRECTION, 1.0);
-        (self.on, self.stand_in) = (true, true);
-    }
-
     fn start(&mut self, b: &mut [Body], i: &Info, rng: &mut Rng) -> Option<u8> {
-        (self.stand_in, self.flight) = (false, None);
+        self.flight = None;
         (self.on, self.fovy) = (true, FOVY);
         match self.state {
             COMMAND | COMMAND_BAD => self.command(b, i),
@@ -649,9 +637,6 @@ impl Shots {
     }
 
     fn run(&mut self, b: &mut [Body], i: &Info, rng: &mut Rng) {
-        if self.stand_in {
-            return;
-        }
         match self.state {
             COMMAND | COMMAND_BAD if self.turn != i.turn => self.command(b, i),
             TALK_BOTH => self.both_run(b, i),
@@ -1210,9 +1195,6 @@ impl Shots {
     fn user_start(&mut self, b: &mut [Body], i: &Info, rng: &mut Rng) {
         pop(b, true, true);
         self.hero_frame = 0;
-        if guest_shots(&b[i.user], i.skill) {
-            return self.stand_in(b, "the guest's own shot");
-        }
         if self.boss_opens(b, i, rng) {
             return;
         }
@@ -1319,10 +1301,7 @@ impl Shots {
         if b[u].id == FORNEUS && self.forneus(b, i) || CROWD.contains(&b[u].id) && self.crowd(b, i, t) {
             return;
         }
-        if guest_shots(&b[u], i.skill) {
-            return self.stand_in(b, "the guest's own shot");
-        }
-        if self.boss_acts(b, i, rng) {
+        if self.guest_acts(b, i, t) || self.boss_acts(b, i, rng) {
             return;
         }
         if across && (self.boss_strikes(b, i, rng, t) || self.with_a_boss(b, i, rng, t)) {
@@ -1375,7 +1354,11 @@ impl Shots {
     }
 
     fn targets_run(&mut self, b: &mut [Body], i: &Info, rng: &mut Rng) {
-        if self.crowd_run(b, i) || self.boss_goes_on(b, i, rng) || self.hero_run(b, i, rng) {
+        if self.crowd_run(b, i)
+            || self.guest_goes_on(b, i)
+            || self.boss_goes_on(b, i, rng)
+            || self.hero_run(b, i, rng)
+        {
             return;
         }
         match self.info.targets {

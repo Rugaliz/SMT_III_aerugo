@@ -96,6 +96,38 @@ fn along(t: f32) -> f32 {
     t.min(1.0)
 }
 
+/// The guest's skills with cameras of their own: a combination of blows, another, a shot, and one more.
+const GUEST_COMBO: usize = 0x107;
+const GUEST_SHOT: usize = 0x10B;
+
+fn guest_skill(user: &Body, i: &Info) -> bool {
+    let guest = matches!(user.id, 0xC0 | 0x153..=0x155) && matches!(i.skill, 0x107 | 0x108 | 0x10B | 0x10D);
+    guest && !i.poisoned && !i.returned
+}
+
+/// How a camera of the guest's skills sees target `id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestView {
+    /// From its usual points, or the others.
+    Model { others: bool },
+    /// From a fixed view.
+    Fixed,
+    /// Not at all: the shot goes its own way.
+    Own,
+}
+
+pub fn guest_sees(skill: usize, id: u16) -> GuestView {
+    match skill {
+        GUEST_COMBO if matches!(id, KAGUTSUCHI | KAGUTSUCHI_2 | LUCIFER) => GuestView::Own,
+        GUEST_SHOT if matches!(id, 0x102 | 0x123 | LUCIFER) => GuestView::Fixed,
+        0x108 => GuestView::Model { others: id == LUCIFER },
+        0x10D => {
+            GuestView::Model { others: matches!(id, 0x100 | 0x102 | 0x108 | 0x109 | 0x123 | 0x125 | LUCIFER) }
+        }
+        _ => GuestView::Model { others: false },
+    }
+}
+
 /// The boss keeps its pose where others' shots would go on moving.
 pub(super) fn holds(user: &Body, skill: usize) -> bool {
     match user.id {
@@ -189,6 +221,85 @@ impl Shots {
             self.fovy = degrees(50.0);
         }
         b[a].face(target);
+    }
+
+    /// The guest's skills that come with cameras of their own: those struck are shown without their strikers, and the guest
+    /// takes their place. Whether it is one.
+    pub(super) fn guest_acts(&mut self, b: &mut [Body], i: &Info, t: usize) -> bool {
+        let u = i.user;
+        if !guest_skill(&b[u], i) {
+            return false;
+        }
+        let (ours, theirs) = (b[u].enemy, b[t].enemy);
+        for f in b.iter_mut().filter(|f| f.there) {
+            if f.enemy == theirs {
+                f.shown = Some(true);
+            } else if f.enemy == ours {
+                f.shown = Some(false);
+            }
+        }
+        match i.skill {
+            GUEST_COMBO if matches!(b[t].id, METATRON | super::NOAH | 0x103) => {
+                let at = b[u].pos;
+                b[t].face(at);
+            }
+            GUEST_COMBO => {
+                let (at, to) = (b[u].pos, b[t].pos);
+                if !rooted(b[t].id) {
+                    b[t].face_within(at, degrees(5.0));
+                }
+                // Right behind the one struck.
+                let far = b[t].sr() + b[u].scale * b[u].scale * b[u].reach;
+                let (s, c) = b[t].heading.sin_cos();
+                b[u].pos = [to[0] - s * far, at[1], to[2] - c * far];
+                b[u].face(to);
+            }
+            GUEST_SHOT => b[u].pos[2] += if b[u].enemy { 300.0 } else { -300.0 },
+            _ => {}
+        }
+        true
+    }
+
+    /// The guest's skills against the biggest bosses, which the cameras of those skills do not show. Whether the usual moves
+    /// are left out.
+    pub(super) fn guest_goes_on(&mut self, b: &[Body], i: &Info) -> bool {
+        if !guest_skill(&b[i.user], i) {
+            return false;
+        }
+        let n = self.frame;
+        match (i.skill, b[Self::first(b, i)].id) {
+            (GUEST_COMBO, KAGUTSUCHI | KAGUTSUCHI_2) if n < 70 => {
+                self.between(
+                    ([764.57, -204.63, -578.03], [-0.44, -0.1, 0.89]),
+                    ([-807.44, -260.23, -645.38], [0.43, 0.01, 0.9]),
+                    along(n as f32 / 101.0),
+                );
+                self.fovy = FOVY;
+            }
+            (GUEST_COMBO, KAGUTSUCHI | KAGUTSUCHI_2) if n == 70 => {
+                self.look([524.72, -51.5, -409.74], [-0.36, -0.19, 0.91]);
+            }
+            (GUEST_COMBO, LUCIFER) => {
+                self.between(
+                    ([-955.19, -42.79, -948.07], [0.66, -0.32, 0.68]),
+                    ([580.34, -57.76, -834.14], [-0.36, -0.19, 0.91]),
+                    along(n as f32 / 180.0),
+                );
+                self.fovy = DEG_45;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// The guest's shot at a boss its camera does not show: a fixed view, by the side the guest stands on.
+    pub fn guest_view(&mut self, left: bool) {
+        if left {
+            self.look([766.27, -455.13, -1641.74], [-0.28, -0.05, 0.96]);
+        } else {
+            self.look([-709.82, -40.3, -1284.5], [0.44, -0.24, 0.87]);
+        }
+        self.fovy = DEG_45;
     }
 
     /// A boss begins a skill. Whether it has a shot of its own.
