@@ -63,7 +63,14 @@ impl Fight {
             ev.push(Event::Motion { place: CALLER, motion: MOTION, mode: 2, speed: 1.0 });
             ev.push(Event::SkillStart(SKILL));
             let what = Effect::Pack { event: PACK, item: EFFECT };
-            ev.push(Event::Effect { what, place: CALLER, ticks: 0, user: CALLER, on_enemies: true });
+            ev.push(Event::Effect {
+                what,
+                place: CALLER,
+                ticks: 0,
+                user: CALLER,
+                on_enemies: true,
+                target: CALLER,
+            });
             self.banner.show_for(Label::Skill(SKILL as u16), NAME_TICKS);
             for (place, demon, _) in CALLED {
                 if self.forms[place].stat & F_USED == 0 {

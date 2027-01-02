@@ -218,7 +218,14 @@ impl Fight {
                 if step == Step::Falling {
                     if t == LANDS_AT {
                         let what = Effect::Own(ARRIVAL);
-                        ev.push(Event::Effect { what, place: boss, ticks: 0, user: boss, on_enemies: true });
+                        ev.push(Event::Effect {
+                            what,
+                            place: boss,
+                            ticks: 0,
+                            user: boss,
+                            on_enemies: true,
+                            target: boss,
+                        });
                         ev.push(Event::Se(ARRIVAL_SOUND));
                     }
                     if t == SHAKE_AT {

@@ -286,7 +286,7 @@ impl Fight {
     fn scene_effect(&self, w: &Change, form: usize, ev: &mut Vec<Event>) {
         if let Some(item) = w.effects[form] {
             let (what, place) = (Effect::Pack { event: w.pack, item }, ENEMY.start);
-            ev.push(Event::Effect { what, place, ticks: 0, user: place, on_enemies: true });
+            ev.push(Event::Effect { what, place, ticks: 0, user: place, on_enemies: true, target: place });
         }
     }
 

@@ -155,7 +155,7 @@ impl Fight {
 
     fn lights(&self, s: &Parts, item: i32, place: usize, ev: &mut Vec<Event>) {
         let what = Effect::Pack { event: s.pack(), item };
-        ev.push(Event::Effect { what, place, ticks: 0, user: place, on_enemies: true });
+        ev.push(Event::Effect { what, place, ticks: 0, user: place, on_enemies: true, target: place });
     }
 
     /// The unit at `place`, unseen until now, is there.

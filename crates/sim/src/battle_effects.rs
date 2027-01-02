@@ -62,6 +62,8 @@ struct Playing {
     place: usize,
     user: usize,
     on_enemies: bool,
+    /// The first the skill reaches.
+    target: usize,
     left: i32,
     /// The event and number of an effect of an event's files.
     item: Option<(i32, i32)>,
@@ -189,6 +191,8 @@ fn stand<C: EventHost>(ctx: &mut C, forms: &[Form], p: &Playing) -> Option<Stand
         look,
         player: !f.enemy,
         aim: atan2(to[0] - from[0], to[2] - from[2]),
+        from,
+        first: forms.get(p.target).map_or(to, middle),
     })
 }
 
@@ -212,9 +216,10 @@ impl Playground {
         forms: &[Form],
         what: What,
         (place, ticks): (usize, i32),
-        (user, on_enemies): (usize, bool),
+        (user, on_enemies, target): (usize, bool, usize),
     ) {
-        let mut p = Playing { id: 0, place, user, on_enemies, left: ticks + 1, item: None, shake: None };
+        let mut p =
+            Playing { id: 0, place, user, on_enemies, target, left: ticks + 1, item: None, shake: None };
         let Some(stand) = stand(ctx, forms, &p) else { return };
         let mut unported = std::collections::HashSet::new();
         let effect = match what {

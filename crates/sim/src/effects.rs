@@ -1,6 +1,9 @@
 //! Effects of events: timed parts placed around a point of the stage. The parts ported so far are lightning spheres: arcs
 //! of bands that crawl around a centre, drawn as vertex-coloured meshes. Positions are in the original's units (y down).
 
+mod paths;
+mod spells;
+
 use std::collections::HashSet;
 
 use crate::bolt_table::{BOLTS, SPHERES};
@@ -784,6 +787,9 @@ pub struct Stand {
     pub player: bool,
     /// The way from the skill's user to the middle of its targets, about the vertical.
     pub aim: f32,
+    /// The middle of the skill's user, and of the first it reaches.
+    pub from: V3,
+    pub first: V3,
 }
 
 /// A side of the battle as effects see it: its middle, its foremost depth, its middle and greatest height (y down), and
@@ -971,6 +977,11 @@ enum Shape {
     Swelling(Box<Swelling>),
     /// Bolts that strike all around.
     Storm(Vec<(V3, Bolts)>),
+    Fireballs(Vec<spells::Fireball>),
+    Cards(Box<spells::Cards>),
+    Falling(spells::Falling),
+    Needles(Box<spells::Needles>),
+    Beam(spells::Beam),
     /// Swings the stage's light, once.
     LightSwing(bool),
 }
@@ -1010,6 +1021,9 @@ struct Canvas<'a> {
     models: &'a mut Vec<EffectModel>,
     /// The way to the targets (none: not a skill).
     aim: Option<f32>,
+    /// Where the skill's user and the first it reaches stand.
+    from: Option<V3>,
+    first: Option<V3>,
 }
 
 impl Shape {
@@ -1099,6 +1113,15 @@ impl Shape {
                     c.out.extend(b.draw(c.rng, c.view));
                 }
             }
+            Shape::Fireballs(f) => {
+                for (k, f) in f.iter_mut().enumerate() {
+                    f.draw(at, turned, color, (n, k), c);
+                }
+            }
+            Shape::Cards(x) => x.draw(at, turned, color, n, c),
+            Shape::Falling(x) => x.draw(at, color, n, c),
+            Shape::Needles(x) => x.draw(at, color, c),
+            Shape::Beam(x) => x.draw(at, color, c),
             Shape::LightSwing(done) => c.screen.swing |= !std::mem::replace(done, true),
         }
     }
@@ -1119,6 +1142,8 @@ impl Shape {
             Shape::Whirl(x) => x.scale = s,
             Shape::Opening(x) => x.scale = s,
             Shape::Radiating(x) => x.scale = s,
+            Shape::Cards(x) => x.scale = s,
+            Shape::Falling(x) => x.scale = s,
             // (The original does nothing for a breath.)
             Shape::Breath(_)
             | Shape::Bolts(_)
@@ -1126,6 +1151,9 @@ impl Shape {
             | Shape::Fires(_)
             | Shape::Swelling(_)
             | Shape::Storm(_)
+            | Shape::Fireballs(_)
+            | Shape::Needles(_)
+            | Shape::Beam(_)
             | Shape::LightSwing(_) => {}
         }
     }
@@ -1151,6 +1179,18 @@ impl Shape {
             Shape::Radiating(r) => {
                 r.rays.iter_mut().flat_map(|r| &mut r.feet).for_each(|s| s.set_pictures(file))
             }
+            Shape::Fireballs(f) => f.iter_mut().for_each(|f| f.set_pictures(file)),
+            Shape::Cards(x) => x.set_pictures(file),
+            _ => {}
+        }
+    }
+
+    /// Give it its models' files, by number.
+    fn set_models(&mut self, file: &dyn Fn(u32) -> Option<String>) {
+        match self {
+            Shape::Model(m) => m.prefab = file(m.number),
+            Shape::Fireballs(f) => f.iter_mut().for_each(|f| f.set_models(file)),
+            Shape::Falling(x) => x.set_models(file),
             _ => {}
         }
     }
@@ -1790,11 +1830,7 @@ impl Effect {
 
     /// Give the parts that show a model their files, by number (none: nothing is shown).
     pub fn set_models(&mut self, file: impl Fn(u32) -> Option<String>, unported: &mut HashSet<u32>) {
-        for p in &mut self.parts {
-            if let Some(Shape::Model(m)) = &mut p.shape {
-                m.prefab = file(m.number);
-            }
-        }
+        self.parts.iter_mut().filter_map(|p| p.shape.as_mut()).for_each(|s| s.set_models(&file));
         unported.remove(&part_kind(MODEL_PART));
     }
 
@@ -1814,8 +1850,9 @@ impl Effect {
     ) {
         // Parts are turned as the effect, half a turn about y.
         let color = if self.end > 0 { cut_color(self.frame as i32, self.end) } else { COLOR };
-        let aim = self.stand.as_ref().map(|s| s.aim);
-        let mut c = Canvas { rng, order, view, out, sprites, eye, screen, models, aim };
+        let stand = self.stand.as_ref();
+        let (aim, from, first) = (stand.map(|s| s.aim), stand.map(|s| s.from), stand.map(|s| s.first));
+        let mut c = Canvas { rng, order, view, out, sprites, eye, screen, models, aim, from, first };
         for (n, part) in self.parts.iter_mut().enumerate() {
             if part.timing >= i64::from(self.frame) {
                 continue;
@@ -1906,6 +1943,9 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
         if proc.kind == LIGHT_SWING {
             return Some(Shape::LightSwing(false));
         }
+        if let Some(n) = EYE_BEAMS.iter().position(|&k| k == proc.kind) {
+            return Some(Shape::Beam(spells::Beam::new(n, alpha, rng)));
+        }
         unported.insert(proc.kind);
         return None;
     };
@@ -1940,6 +1980,19 @@ fn shape(d: &[u8], p: &EffectPart, alpha: f32, rng: &mut Rng, unported: &mut Has
             let r = Radiating::parse(d, at, &proc.records, rng, unported);
             return r.map(|r| Shape::Radiating(Box::new(r)));
         }
+        NEEDLES => return spells::Needles::parse(d, params, rng).map(|x| Shape::Needles(Box::new(x))),
+        FIREBALL | THREE_FIREBALLS => {
+            let three = proc.kind == THREE_FIREBALLS;
+            return spells::fireballs(d, at, &proc.records, three, rng, unported).map(Shape::Fireballs);
+        }
+        CARDS => {
+            let x = spells::Cards::parse(d, at, &proc.records, rng, unported);
+            return x.map(|x| Shape::Cards(Box::new(x)));
+        }
+        FALLING => {
+            unported.insert(part_kind(MODEL_PART));
+            return spells::Falling::parse(d, at, &proc.records, rng).map(Shape::Falling);
+        }
         OPENING_RING => return OpeningRing::parse(d, params).map(Shape::Opening),
         BANDED_RING => return Band3::parse(d, params).map(Shape::Ring),
         _ => {}
@@ -1971,6 +2024,14 @@ const LIGHT_SWING: u32 = 43;
 const GREAT_SPHERE: u32 = 34;
 const GREATEST_SPHERE: u32 = 35;
 const ICE: u32 = 40;
+/// Fireballs that fly in, cards that gather in a spiral, and models that come down in one.
+const FIREBALL: u32 = 44;
+const THREE_FIREBALLS: u32 = 71;
+const CARDS: u32 = 37;
+const FALLING: u32 = 4;
+/// Needles that fly in, rolling around their way, and the near and far parts of six beams from eyes.
+const NEEDLES: u32 = 45;
+const EYE_BEAMS: [u32; 12] = [46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 60, 61];
 
 /// Where a part goes around the effect's centre (None for placements not ported).
 fn place(centre: V3, rot: [f32; 4], p: PartPlace) -> Option<V3> {
@@ -2075,6 +2136,8 @@ mod tests {
                 },
             ],
             aim: 0.0,
+            from: [0.0; 3],
+            first: [0.0; 3],
             eye: [100.0, -80.0, -600.0],
             look: [0.0, 0.0, 1.0],
             player: false,
@@ -2230,6 +2293,8 @@ mod tests {
                 screen: &mut screen,
                 models: &mut models,
                 aim: None,
+                from: None,
+                first: None,
             };
             s.draw([0.0; 3], COLOR, &mut c);
             sizes.push(s.arcs.p.width);

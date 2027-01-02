@@ -633,7 +633,7 @@ struct RibbonList {
 
 /// Ribbons behind the particles: width, blend mode, and each particle's list.
 #[derive(Clone, Debug, PartialEq)]
-struct Ribbons {
+pub(crate) struct Ribbons {
     /// Points across: the edges, or an edge, the middle and the other edge.
     across: usize,
     width: f32,
@@ -659,15 +659,15 @@ pub(crate) fn strip_mesh(
     if alpha_ratio != 0.0 {
         blend[3] *= alpha_ratio;
     }
-    let colors = colors[..points.len()]
-        .iter()
-        .map(|&c| {
-            let rgb = |i: usize| (c >> (8 * i) & 0xFF) as f32 * 0.003_921_569 * blend[i];
-            [rgb(0), rgb(1), rgb(2), ((c >> 24) as f32 * 0.007_812_5 * blend[3]).min(1.0)]
-        })
-        .collect();
+    let colors = colors[..points.len()].iter().map(|&c| vertex_color(c, blend)).collect();
     let indices = (0..faces as u32).flat_map(|f| RIBBON_FACE.map(|i| i + 2 * f)).collect();
     Some(EffectMesh { material: mode, positions: points.to_vec(), colors, indices, ..EffectMesh::default() })
+}
+
+/// A point's colour: its red, green and blue a 255th, its alpha a 128th, times `blend`.
+pub(crate) fn vertex_color(c: u32, blend: [f32; 4]) -> [f32; 4] {
+    let rgb = |i: usize| (c >> (8 * i) & 0xFF) as f32 * 0.003_921_569 * blend[i];
+    [rgb(0), rgb(1), rgb(2), ((c >> 24) as f32 * 0.007_812_5 * blend[3]).min(1.0)]
 }
 
 /// Colour bytes as fractions (128 is one).
@@ -697,7 +697,14 @@ type Trail = VecDeque<[f32; 3]>;
 
 impl Ribbons {
     /// `colors`: of the middle and of the edges, when the ribbon has a middle.
-    fn new(number: usize, length: u16, width: f32, colors: [u32; 2], middle: bool, mode: u16) -> Self {
+    pub(crate) fn new(
+        number: usize,
+        length: u16,
+        width: f32,
+        colors: [u32; 2],
+        middle: bool,
+        mode: u16,
+    ) -> Self {
         let across = if middle { 3 } else { 2 };
         let rows = usize::from(length) + 1;
         let mut list = RibbonList {
@@ -710,14 +717,14 @@ impl Ribbons {
         Self { across, width, mode, lists: vec![list; number] }
     }
 
-    fn reset(&mut self, n: usize) {
+    pub(crate) fn reset(&mut self, n: usize) {
         let l = &mut self.lists[n];
         (l.count, l.color) = (0, LIST_RESET);
     }
 
     /// Particle `n` moved from `old` to `new` in colour `abgr`, seen along `look`: points either side of `old` (and there),
     /// across its motion and the view.
-    fn set(&mut self, n: usize, (old, new): ([f32; 3], [f32; 3]), abgr: u32, look: [f32; 3]) {
+    pub(crate) fn set(&mut self, n: usize, (old, new): ([f32; 3], [f32; 3]), abgr: u32, look: [f32; 3]) {
         let way: [f32; 3] = std::array::from_fn(|i| new[i] - old[i]);
         let off = normalized_xyz(cross(way, look)).map(|v| v * self.width);
         let (l, across) = (&mut self.lists[n], self.across);
@@ -748,7 +755,7 @@ impl Ribbons {
     }
 
     /// The ribbons as meshes.
-    fn draw(&self, out: &mut Vec<EffectMesh>) {
+    pub(crate) fn draw(&self, out: &mut Vec<EffectMesh>) {
         for l in &self.lists {
             let count = l.count.min(l.points.len());
             if self.across == 2 {

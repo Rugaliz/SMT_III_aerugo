@@ -1484,10 +1484,10 @@ fn fight<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId, b: &mut
                 b.playground.lights_off();
             }
             Event::EncounterReset => crate::encounter::reset(ctx.global()),
-            Event::Effect { what, place, ticks, user, on_enemies } => {
+            Event::Effect { what, place, ticks, user, on_enemies, target } => {
                 // Where the turns have put everyone.
                 let forms = standing(&b.forms, f);
-                b.playground.start(ctx, &forms, what, (place, ticks), (user, on_enemies));
+                b.playground.start(ctx, &forms, what, (place, ticks), (user, on_enemies, target));
                 if let battle_flow::Effect::Skill { skill, on_target: false } = what
                     && GUEST_CAMERAS.iter().any(|c| c.skill == skill)
                     && !forms[user].enemy
@@ -1989,7 +1989,7 @@ fn intro<C: EventHost>(ctx: &mut C, b: &mut Battle) {
                         sounds.play_effect(backend, ARRIVAL_SOUND);
                         let forms = b.forms.clone();
                         let what = battle_flow::Effect::Own(ARRIVAL);
-                        b.playground.start(ctx, &forms, what, (place, 0), (place, true));
+                        b.playground.start(ctx, &forms, what, (place, 0), (place, true, place));
                     }
                     None => b.intro = Some(Intro::Party),
                 }

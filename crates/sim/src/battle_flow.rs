@@ -800,6 +800,8 @@ pub enum Event {
         ticks: i32,
         user: usize,
         on_enemies: bool,
+        /// The first the skill reaches.
+        target: usize,
     },
     /// The demon `0` talked to joins the party's stock.
     Joins(u16),
@@ -3045,7 +3047,14 @@ impl Fight {
             ev.push(Event::Motion { place, motion: APART_MOTION, mode: 2, speed: 1.0 });
             for &item in s.pack.map_or(&[][..], |p| p.1) {
                 let what = Effect::Pack { event: s.pack.map_or(0, |p| p.0), item };
-                ev.push(Event::Effect { what, place, ticks: 0, user: place, on_enemies: true });
+                ev.push(Event::Effect {
+                    what,
+                    place,
+                    ticks: 0,
+                    user: place,
+                    on_enemies: true,
+                    target: place,
+                });
             }
             if let Some((white, ticks)) = s.white {
                 self.add(white, 0, K_FADE_OUT, 0, place, ticks, 0);
@@ -5242,7 +5251,8 @@ impl Fight {
         let user = a.map_or(p.place, |a| a.actor);
         let select = a.map_or(0, |a| a.select);
         let on_enemies = if select == 0 { p.place >= PLAYER.end } else { select & 0xF == 0 };
-        Event::Effect { what, place: p.place, ticks: p.len, user, on_enemies }
+        let target = if select == 0 { user } else { select.trailing_zeros() as usize };
+        Event::Effect { what, place: p.place, ticks: p.len, user, on_enemies, target }
     }
 
     fn hurt(&mut self, d: usize, falling: bool, ev: &mut Vec<Event>) {
