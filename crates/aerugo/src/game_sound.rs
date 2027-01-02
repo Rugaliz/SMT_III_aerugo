@@ -24,6 +24,9 @@ const ENGLISH_LIST_BUNDLE: &str = "common";
 const ENGLISH_LIST_SCRIPT: &str = "LangSoundList";
 const CLIP_EXTENSION: &str = "wav";
 
+/// Decoded effects are let go, the oldest first, beyond this (bytes).
+const MOST_KEPT: usize = 128 << 20;
+
 /// A decoded clip and its loop region in frames.
 type Clip = (Arc<Decoded>, Option<(u64, u64)>);
 /// A clip, once decoded (`None`: it could not be).
@@ -51,7 +54,7 @@ pub struct GameSound {
     headers: Arc<SetupHeaders>,
     mixer: SharedMixer,
     clips: HashMap<ClipRef, ClipInfo>,
-    /// Effects stay decoded.
+    /// Effects stay decoded, the latest at least.
     kept: Vec<Arc<Slot>>,
     sounds: HashMap<u64, State>,
     next: u64,
@@ -215,6 +218,13 @@ impl SoundBackend for GameSound {
             Ok(slot) => {
                 if group == Group::Effect && !self.kept.iter().any(|k| Arc::ptr_eq(k, &slot)) {
                     self.kept.push(slot.clone());
+                    // (Those still being decoded count for nothing yet.)
+                    let size =
+                        |s: &Arc<Slot>| s.get().and_then(Option::as_ref).map_or(0, |c| c.0.pcm.len() * 4);
+                    let mut total: usize = self.kept.iter().map(size).sum();
+                    while total > MOST_KEPT && self.kept.len() > 1 {
+                        total -= size(&self.kept.remove(0));
+                    }
                 }
                 log::debug!("sound {} ({group:?})", clip.path);
                 self.sounds.insert(id, State::Waiting { slot, group, looping, volume, start });

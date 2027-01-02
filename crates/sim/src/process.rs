@@ -588,6 +588,11 @@ impl<C> Scheduler<C> {
         self.walk_all().find(|&id| priority >= 0 && self.p(id).priority as i64 == priority as i64)
     }
 
+    /// The processes whose data is a `T`.
+    pub fn holding<T: Any>(&self) -> Vec<ProcessId> {
+        self.walk_all().filter(|&id| self.data(id).is_some_and(|d| d.is::<T>())).collect()
+    }
+
     /// First process with this unique number.
     pub fn find_by_unique_id(&self, unique: i32) -> Option<ProcessId> {
         self.walk_all().find(|&id| self.p(id).id == unique)

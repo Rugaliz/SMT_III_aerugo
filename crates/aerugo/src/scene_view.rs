@@ -27,6 +27,9 @@ use crate::assets::Assets;
 
 /// The layer only the overview's second camera draws, flat and over all else: half the height it shows, its near
 /// and far plane, the part of the depth range it gets here and how much later it is drawn.
+/// Textures not drawn for this many frames are let go while all take more than this (bytes).
+const FRAMES_KEPT: u64 = 600;
+const MOST_TEXTURES: u64 = 512 << 20;
 const OVER_LAYER: u32 = 19;
 const OVER_HALF_HEIGHT: f32 = 8.4;
 const OVER_NEAR: f32 = 0.16;
@@ -91,7 +94,9 @@ pub struct SceneScreen {
     assets: Rc<RefCell<Assets>>,
     field: Option<ModelInstance>,
     units: HashMap<i32, UnitModel>,
-    textures: HashMap<TextureRef, Option<TextureId>>,
+    /// The textures uploaded, and the frame each was last asked for in.
+    textures: HashMap<TextureRef, (Option<TextureId>, u64)>,
+    frames: u64,
     toon: Option<TextureId>,
     distortion: Option<TextureId>,
     ripple_wave: Option<TextureId>,
@@ -164,6 +169,7 @@ impl SceneScreen {
             field: None,
             units: HashMap::new(),
             textures: HashMap::new(),
+            frames: 0,
             toon: None,
             distortion: None,
             ripple_wave: None,
@@ -246,7 +252,8 @@ impl SceneScreen {
     }
 
     fn texture(&mut self, gfx: &mut Gfx, r: &TextureRef) -> Option<TextureId> {
-        if let Some(t) = self.textures.get(r) {
+        if let Some((t, used)) = self.textures.get_mut(r) {
+            *used = self.frames;
             return *t;
         }
         let t = self
@@ -254,8 +261,40 @@ impl SceneScreen {
             .and_then(|t| gfx.upload_scene_texture(&t, Sampling { wrap: t.wrap, point: t.point }))
             .inspect_err(|e| log::error!("texture {} of {}: {e:#}", r.path_id, r.file))
             .ok();
-        self.textures.insert(r.clone(), t);
+        self.textures.insert(r.clone(), (t, self.frames));
         t
+    }
+
+    /// Let go of textures not drawn for long when there are too many.
+    fn release_old_textures(&mut self, gfx: &mut Gfx) {
+        self.frames += 1;
+        if !self.frames.is_multiple_of(FRAMES_KEPT) {
+            return;
+        }
+        let bytes = |t: TextureId| gfx.texture_bytes(t);
+        let mut total: u64 = self.textures.values().filter_map(|t| t.0).map(bytes).sum();
+        let mut old: Vec<(u64, TextureRef, TextureId)> = self
+            .textures
+            .iter()
+            .filter(|t| t.1.1 + FRAMES_KEPT <= self.frames)
+            .filter_map(|(r, &(t, used))| Some((used, r.clone(), t?)))
+            .collect();
+        old.sort_by_key(|t| t.0);
+        let mut gone = Vec::new();
+        for (_, r, t) in old {
+            if total <= MOST_TEXTURES {
+                break;
+            }
+            total -= bytes(t);
+            self.textures.remove(&r);
+            gone.push(t);
+        }
+        if !gone.is_empty() {
+            log::debug!("{} textures released, {} MB kept", gone.len(), total >> 20);
+        }
+        if let Err(e) = gfx.release_textures(&gone) {
+            log::error!("textures: {e:#}");
+        }
     }
 
     fn read_texture(&self, r: &TextureRef) -> Result<Texture2D> {
@@ -319,6 +358,7 @@ impl SceneScreen {
         ticked: bool,
         look: Look,
     ) -> Option<SceneFrame> {
+        self.release_old_textures(gfx);
         // An encounter's blur goes on drawing the held image between scenes.
         let encounter = scene.effects.encounter.on;
         if !scene.active() && !encounter {

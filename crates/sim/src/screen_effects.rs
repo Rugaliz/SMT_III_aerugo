@@ -514,6 +514,14 @@ impl ScreenEffects {
     pub fn set_multi_blur_area(&mut self, area: i32, pos: [i32; 2]) {
         (self.multi_target.area, self.multi_target.pos) = (area, pos);
     }
+    /// The multiple blur as a cut shows it: turn, scale, blend, area and centre; its colour and whether it shows.
+    pub fn set_cut_multi_blur(&mut self, rotation: f32, scale: f32, blend: Blend, area: i32, pos: [i32; 2]) {
+        self.multi_params = MultiParams { rotation, scale, blend, area, pos };
+    }
+    pub fn show_multi_blur(&mut self, rgba: [u8; 4], on: bool) {
+        self.multi.show(rgba);
+        self.multi.on = on;
+    }
     pub fn multi_blur_on(&mut self, ticks: i32) {
         self.multi.on(ticks);
         if ticks == 0 {
@@ -1051,6 +1059,11 @@ impl ScreenEffects {
                 l.center[1] = if camera == "cam02" { 0.7 } else { 0.83 };
             }
             681 if camera == "cam07" => l.blend = Blend::Add,
+            699 | 705 => match stage.rsplit('_').next() {
+                Some("005") => by(0.8, 1.0),
+                Some("010" | "020" | "030" | "040") => by(0.7, 1.0),
+                _ => {}
+            },
             731 if !self.chosen_before => {
                 by(1.0, 1.5);
                 l.color[0] *= 0.6;

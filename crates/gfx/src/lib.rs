@@ -130,6 +130,8 @@ pub struct Gfx {
     sampler: vk::Sampler,
     desc_pool: vk::DescriptorPool,
     textures: Vec<GpuTexture>,
+    /// Places in `textures` whose texture was released; their descriptor sets are used again.
+    released: Vec<usize>,
     videos: Vec<video::VideoTarget>,
     video_pipeline: Option<video::VideoPipeline>,
     text: Option<text::TextPipeline>,
@@ -374,6 +376,7 @@ impl Gfx {
             sampler: vk::Sampler::null(),
             desc_pool: vk::DescriptorPool::null(),
             textures: vec![],
+            released: Vec::new(),
             videos: vec![],
             video_pipeline: None,
             text: None,
@@ -780,12 +783,15 @@ impl Gfx {
                 view_info = view_info.components(s);
             }
             let view = d.create_image_view(&view_info, None)?;
-            let layouts = [self.set_layout];
-            let set = d.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(self.desc_pool)
-                    .set_layouts(&layouts),
-            )?[0];
+            let place = self.released.pop();
+            let set = match place {
+                Some(i) => self.textures[i].set,
+                None => d.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(self.desc_pool)
+                        .set_layouts(&[self.set_layout]),
+                )?[0],
+            };
             let img_info = [vk::DescriptorImageInfo::default()
                 .sampler(sampler)
                 .image_view(view)
@@ -795,17 +801,41 @@ impl Gfx {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&img_info)];
             d.update_descriptor_sets(&write, &[]);
-            self.textures.push(GpuTexture {
-                image,
-                view,
-                alloc: Some(alloc),
-                set,
-                sampler,
-                width: tex.width,
-                height: tex.height,
-            });
+            let (width, height) = (tex.width, tex.height);
+            let texture = GpuTexture { image, view, alloc: Some(alloc), set, sampler, width, height };
+            if let Some(i) = place {
+                self.textures[i] = texture;
+                return Ok(TextureId(i));
+            }
+            self.textures.push(texture);
         }
         Ok(TextureId(self.textures.len() - 1))
+    }
+
+    /// Give textures back. Nothing may be drawn with them afterwards; their ids name later textures.
+    pub fn release_textures(&mut self, ids: &[TextureId]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: the device is idle, so nothing uses them any more; each is destroyed once, as its handles are
+        // taken out.
+        unsafe {
+            self.device.device_wait_idle()?;
+            for id in ids {
+                let t = &mut self.textures[id.0];
+                let Some(a) = t.alloc.take() else { continue };
+                self.device.destroy_image_view(std::mem::take(&mut t.view), None);
+                self.device.destroy_image(std::mem::take(&mut t.image), None);
+                self.allocator.free(a)?;
+                self.released.push(id.0);
+            }
+        }
+        Ok(())
+    }
+
+    /// How much memory a texture takes, in bytes.
+    pub fn texture_bytes(&self, id: TextureId) -> u64 {
+        self.textures[id.0].alloc.as_ref().map_or(0, Allocation::size)
     }
 
     pub fn texture_size(&self, id: TextureId) -> (u32, u32) {

@@ -89,6 +89,18 @@ impl std::fmt::Debug for Platform {
     }
 }
 
+impl Drop for Platform {
+    fn drop(&mut self) {
+        // The output's source would go before its stream, which may be asking it for sound right then.
+        if let Some(a) = &mut self.audio {
+            let _ = a.pause();
+            if let Some(mut output) = a.lock() {
+                output.source = None;
+            }
+        }
+    }
+}
+
 impl Platform {
     pub fn new(title: &str, width: u32, height: u32) -> Result<Self> {
         let sdl = sdl3::init().map_err(|e| anyhow!("SDL init: {e}"))?;

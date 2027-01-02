@@ -4,7 +4,9 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::cut_files::{CutBlur, CutDistortion, CutFilter, CutFog, CutKey, CutLight, CutScript, CutStage};
+use crate::cut_files::{
+    CutBlur, CutDistortion, CutFilter, CutFog, CutKey, CutLight, CutMultiBlur, CutScript, CutStage,
+};
 use crate::effects::{self, Effect};
 use crate::magatsuhi::Magatsuhi;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
@@ -15,6 +17,8 @@ use crate::sky;
 use crate::sound;
 
 /// Kinds of keys.
+/// Seconds music fades in over.
+const MUSIC_FADE_IN: f32 = 1.0;
 const UNIT: u16 = 1;
 const CAMERA: u16 = 2;
 const EFFECT: u16 = 3;
@@ -26,7 +30,10 @@ const SCENE_LIGHT: u16 = 10;
 const FOG: u16 = 11;
 const SKY: u16 = 12;
 const BLUR: u16 = 13;
+const MULTI_BLUR: u16 = 14;
 const DISTORTION: u16 = 15;
+/// Turns on a haze nothing draws.
+const HAZE: u16 = 22;
 const FILTER: u16 = 16;
 const BED_EFFECT: u16 = 18;
 /// Magatsuhi trails, and those whose balls are looked at again each frame.
@@ -47,14 +54,16 @@ fn span(kind: u16) -> Span {
     match kind {
         EFFECT | 20 | 21 => Span::EndInData(1),
         BED_EFFECT => Span::EndInData(0),
-        LIGHT_LINK | SKY | 22 => Span::Reached,
+        LIGHT_LINK | SKY | HAZE => Span::Reached,
         10 | 11 | 13..=17 | 23 => Span::Between,
         _ => Span::Length,
     }
 }
 
 /// Kinds of keys the port acts on.
-const PORTED: [u16; 16] = [
+const PORTED: [u16; 18] = [
+    HAZE,
+    MULTI_BLUR,
     TRAILS,
     MOVING_TRAILS,
     UNIT,
@@ -72,6 +81,9 @@ const PORTED: [u16; 16] = [
     FILTER,
     BED_EFFECT,
 ];
+
+/// Events whose sounds are loaded when one of their cuts starts, whatever event shows it.
+const SOUNDS_WITH_CUTS: [i32; 4] = [676, 804, 805, 806];
 
 /// The scene's light and fog before the first key, and the softness of shading.
 const DEFAULT_LIGHT: CutLight =
@@ -95,6 +107,14 @@ const DEFAULT_DISTORTION: CutDistortion = CutDistortion {
 /// The blur before the first key (alpha blending, turning 0.02 a frame, shrinking a little, just off the middle).
 const DEFAULT_BLUR: CutBlur =
     CutBlur { color: [0x80, 0x80, 0x80, 0], blend: 0x44, rotate: 0.02, scale: 0.986, center: [-6, 26] };
+const DEFAULT_MULTI_BLUR: CutMultiBlur = CutMultiBlur {
+    area: 150,
+    color: [0x80, 0x80, 0x80, 0],
+    blend: 0x44,
+    rotate: 0.07,
+    scale: 0.926,
+    center: [0, 0],
+};
 const DEFAULT_FILTER: CutFilter =
     CutFilter { color: [0x80, 0x80, 0x80, 0], blend: 0x48, corners: [[0, 0]; 2] };
 /// The lowest alpha bytes at which a blur or distortion, and a filter, show.
@@ -188,6 +208,9 @@ fn run<C: ScriptProcessHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -
                 s.request_end(id);
             }
         } else {
+            if SOUNDS_WITH_CUTS.contains(&cut.event) {
+                ctx.sounds().0.load_effects(&format!("e{:03}", cut.event));
+            }
             set_stage(ctx, &mut cut);
             cut.started = true;
             cut.now = first;
@@ -353,6 +376,7 @@ fn act<C: ScriptProcessHost>(
         }
         SCENE_LIGHT => scene_light(ctx, cut, f, next, now),
         BLUR => blur(ctx, cut, f, next, now),
+        MULTI_BLUR => multi_blur(ctx, cut, f, next, now),
         DISTORTION => distortion(ctx, cut, f, next, now),
         BED_EFFECT => effect(ctx, cut, i, f, now),
         TRAILS | MOVING_TRAILS => trails(ctx, cut, i, f, now),
@@ -373,6 +397,8 @@ fn act<C: ScriptProcessHost>(
                 (0, Some(n)) => sounds.play_music(backend, n),
                 (2, Some(n)) => sounds.fade_out_music_number(backend, n),
                 (3, n) => sounds.change_music(backend, if f.half(1) < 0 { -1 } else { n.unwrap_or(-1) }),
+                (1, Some(n)) => sounds.fade_in_music_number(backend, n, MUSIC_FADE_IN),
+                (k @ (4 | 5), _) => sounds.set_music_quiet(k == 4),
                 (6, _) => sounds.stop_music_number(backend, -1),
                 (k, _) => log::warn!("music keys of kind {k} are not ported"),
             }
@@ -460,6 +486,19 @@ fn distortion<C: ScriptProcessHost>(ctx: &mut C, cut: &Cut, f: &CutKey, next: Op
     effects.set_cut_distortion(width, mix(a.speed, b.speed), mix(a.distortion, b.distortion), blend);
     effects.set_cut_distortion_area(mix(a.area as f32, b.area as f32) as i32, center);
     effects.show_distortion(color, color[3] >= DISTORTION_SHOWN);
+}
+
+fn multi_blur<C: ScriptProcessHost>(ctx: &mut C, cut: &Cut, f: &CutKey, next: Option<&CutKey>, now: i32) {
+    let (a, b, r) = table_keys(cut, &cut.script.multi_blurs, f, next, now);
+    let (a, b) = (a.unwrap_or(DEFAULT_MULTI_BLUR), b.unwrap_or(DEFAULT_MULTI_BLUR));
+    let mix = |x: f32, y: f32| x * (1.0 - r) + y * r;
+    let color = mix_color(a.color, b.color, r);
+    let center = std::array::from_fn(|i| mix(a.center[i] as f32, b.center[i] as f32) as i32);
+    let area = mix(a.area as f32, b.area as f32) as i32;
+    let blend = Blend::from_distortion_code(a.blend).unwrap_or_default();
+    let effects = &mut ctx.scene().effects;
+    effects.set_cut_multi_blur(mix(a.rotate, b.rotate), mix(a.scale, b.scale), blend, area, center);
+    effects.show_multi_blur(color, color[3] >= DISTORTION_SHOWN);
 }
 
 fn filter<C: ScriptProcessHost>(ctx: &mut C, cut: &Cut, f: &CutKey, next: Option<&CutKey>, now: i32) {

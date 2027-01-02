@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use crate::config::ConfigHost;
 use crate::field;
+use crate::global::GlobalWork;
 use crate::process::{ProcessFn, ProcessId, Scheduler};
 use crate::scene;
 use crate::script::Script;
@@ -177,8 +178,8 @@ fn load<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Optio
         6 => {
             // The event's text (already loaded above), its sound keys and voices.
             ctx.load_event_text(&tkey, &akey.to_uppercase());
-            if no == 0x2C1 {
-                log::warn!("event {no}: its flag fix-ups are not ported yet");
+            if no == CHOICE_OF_ENDINGS {
+                give_an_ending(ctx.global());
             }
             let path = ctx.event().path.clone();
             match ctx.event_file(&akey, &format!("{path}.bytes")).map(|d| Script::parse(&d)) {
@@ -195,6 +196,23 @@ fn load<C: EventHost>(ctx: &mut C, s: &mut Scheduler<C>, id: ProcessId) -> Optio
         _ => {}
     }
     None
+}
+
+/// The event that leads to the endings, the flags of the ways it goes on, and the two it falls back to: the usual one, and
+/// the one taken when both these things have happened.
+const CHOICE_OF_ENDINGS: i32 = 705;
+const ENDINGS: [i32; 6] = [0x126, 0x95, 0x94, 0x92, 0x93, 0x91];
+const USUAL_ENDING: i32 = 0x94;
+const OTHER_ENDING: i32 = 0x95;
+const FOR_THE_OTHER: [i32; 2] = [0x4E, 0x71];
+
+/// When nothing has decided how the game ends, decide it.
+fn give_an_ending(g: &mut GlobalWork) {
+    if ENDINGS.iter().any(|&f| g.flag(f)) {
+        return;
+    }
+    let other = FOR_THE_OTHER.iter().all(|&f| g.flag(f));
+    g.set_flag(if other { OTHER_ENDING } else { USUAL_ENDING });
 }
 
 /// The special loads an event needs before its script starts.
@@ -243,5 +261,24 @@ fn special_load_step<C: EventHost>(ctx: &mut C) -> bool {
             e.special_phase = 0;
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_game_always_has_an_ending() {
+        let after = |flags: &[i32]| {
+            let mut g = GlobalWork::default();
+            flags.iter().for_each(|&f| g.set_flag(f));
+            give_an_ending(&mut g);
+            ENDINGS.into_iter().filter(|&f| g.flag(f)).collect::<Vec<_>>()
+        };
+        assert_eq!(after(&[]), [USUAL_ENDING]);
+        assert_eq!(after(&[0x4E]), [USUAL_ENDING]);
+        assert_eq!(after(&[0x4E, 0x71]), [OTHER_ENDING]);
+        assert_eq!(after(&[0x91, 0x4E, 0x71]), [0x91]);
     }
 }

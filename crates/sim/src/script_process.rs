@@ -507,6 +507,16 @@ struct Runner<'a, C> {
 }
 
 impl<C: ScriptProcessHost> Runner<'_, C> {
+    /// All scripts end: the game goes elsewhere. The others at once, the running one when it returns.
+    fn end_scripts(&mut self) {
+        for id in self.s.holding::<Data>() {
+            if id != self.me {
+                self.s.kill(self.ctx, id, 0);
+            }
+        }
+        self.s.request_end(self.me);
+    }
+
     fn messages<R>(&mut self, f: impl FnOnce(&mut MessageManager, &mut MessageEnv) -> R) -> R {
         self.ctx.with_messages(f)
     }
@@ -1638,7 +1648,7 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 let area = work.int_arg(self, 0);
                 let point = String::from_utf8_lossy(work.str_arg(1)).trim_end_matches('\0').to_string();
                 field::call_area(self.ctx, self.s, area, point);
-                self.s.request_end(self.me);
+                self.end_scripts();
                 true
             }
             cmd::FLAG_CLEAR => {
@@ -1737,27 +1747,27 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
             cmd::PLAY_PUZZLE => {
                 let level = work.int_arg(self, 0);
                 field::call_puzzle(self.ctx, self.s, level);
-                self.s.request_end(self.me);
+                self.end_scripts();
                 true
             }
             cmd::CALL_EVENT => {
                 let event = work.int_arg(self, 0);
                 field::call_event(self.s, event);
-                self.s.request_end(self.me);
+                self.end_scripts();
                 true
             }
             cmd::CALL_FIELD => {
                 let (field, area) = (work.int_arg(self, 0), work.int_arg(self, 1));
                 let point = String::from_utf8_lossy(work.str_arg(2)).trim_end_matches('\0').to_string();
                 field::call_field(self.ctx, self.s, field, area, point);
-                self.s.request_end(self.me);
+                self.end_scripts();
                 true
             }
             cmd::FALL => {
                 let area = work.int_arg(self, 0);
                 let point = String::from_utf8_lossy(work.str_arg(1)).trim_end_matches('\0').to_string();
                 field::fall(self.ctx, self.s, area, point);
-                self.s.request_end(self.me);
+                self.end_scripts();
                 true
             }
             cmd::FELL => {
@@ -1856,7 +1866,7 @@ impl<C: ScriptProcessHost> ScriptHost for Runner<'_, C> {
                 let encounter = work.int_arg(self, 0);
                 let event = if index == cmd::BATTLE_THEN_EVENT { work.int_arg(self, 1) } else { 0 };
                 field::script_battle(self.ctx, self.s, encounter, event, index == cmd::BATTLE_IN_FIELD);
-                self.s.request_end(self.me);
+                self.end_scripts();
                 true
             }
             cmd::PATH_SHARE | cmd::PATH_BACK => {

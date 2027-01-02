@@ -22,6 +22,7 @@ const FIELD_OBJECTS: i32 = 11;
 const SCENE_LIGHTS: i32 = 13;
 const FOGS: i32 = 14;
 const BLURS: i32 = 15;
+const MULTI_BLURS: i32 = 16;
 const DISTORTIONS: i32 = 17;
 const FILTERS: i32 = 18;
 
@@ -169,6 +170,18 @@ pub struct CutBlur {
     pub center: [i32; 2],
 }
 
+/// A multiple blur at a key.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CutMultiBlur {
+    pub area: i32,
+    /// Bytes: red, green, blue, alpha.
+    pub color: [u8; 4],
+    pub blend: i32,
+    pub rotate: f32,
+    pub scale: f32,
+    pub center: [i32; 2],
+}
+
 /// A screen distortion at a key.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CutDistortion {
@@ -205,6 +218,7 @@ pub struct CutScript {
     pub lights: Vec<CutLight>,
     pub fogs: Vec<CutFog>,
     pub blurs: Vec<CutBlur>,
+    pub multi_blurs: Vec<CutMultiBlur>,
     pub distortions: Vec<CutDistortion>,
     pub filters: Vec<CutFilter>,
 }
@@ -255,6 +269,20 @@ impl CutScript {
                             rotate: f32_at(d, o + 8)?,
                             scale: f32_at(d, o + 12)?,
                             center: [i32_at(d, o + 16)?, i32_at(d, o + 20)?],
+                        });
+                    }
+                }
+                // (The corners after these follow from the area and the centre.)
+                MULTI_BLURS => {
+                    for o in items {
+                        let c = d.get(o + 4..o + 8).context("cut file too short")?;
+                        out.multi_blurs.push(CutMultiBlur {
+                            area: i32_at(d, o)?,
+                            color: [c[0], c[1], c[2], c[3]],
+                            blend: i32_at(d, o + 8)?,
+                            rotate: f32_at(d, o + 12)?,
+                            scale: f32_at(d, o + 16)?,
+                            center: [i32_at(d, o + 20)?, i32_at(d, o + 24)?],
                         });
                     }
                 }
